@@ -271,6 +271,13 @@ fn bounded_count(b: &[u8], body: usize) -> Result<usize> {
     Ok(count)
 }
 
+fn spend(budget: &mut usize, size: u32) -> Result<()> {
+    *budget = budget
+        .checked_sub(size.max(1) as usize)
+        .ok_or_else(|| anyhow!("samples exceed the size of the buffer"))?;
+    Ok(())
+}
+
 fn parse_senc(b: &[u8], x: &BoxRef, iv_size: usize) -> Result<Vec<SampleEnc>> {
     let flags = be32(b, x.body)? & 0xff_ffff;
     let count = bounded_count(b, x.body)?;
@@ -293,7 +300,12 @@ fn parse_senc(b: &[u8], x: &BoxRef, iv_size: usize) -> Result<Vec<SampleEnc>> {
     Ok(out)
 }
 
-pub fn parse_fragment(b: &[u8], moof: &BoxRef, track: &TrackInit) -> Result<Vec<Sample>> {
+pub fn parse_fragment(
+    b: &[u8],
+    moof: &BoxRef,
+    track: &TrackInit,
+    budget: &mut usize,
+) -> Result<Vec<Sample>> {
     let mut out = Vec::new();
     let protection = track.protection.as_ref();
     for traf in boxes(b, moof.body, moof.end)
@@ -354,6 +366,7 @@ pub fn parse_fragment(b: &[u8], moof: &BoxRef, track: &TrackInit) -> Result<Vec<
                         default_size
                     };
                     p += 4 * ((flags & 0x400 != 0) as usize + (flags & 0x800 != 0) as usize);
+                    spend(budget, size)?;
                     entries.push((dur, size));
                 }
                 runs.push((data_offset, entries));

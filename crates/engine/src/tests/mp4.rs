@@ -1,4 +1,4 @@
-use super::{FIXTURE, fixture_segments};
+use super::{FIXTURE, fixture_segments, in_child};
 use crate::buffer::SourceBufferNative;
 use crate::mp4::{self, Protection, SampleEnc};
 
@@ -235,5 +235,73 @@ fn parses_cbcs_protection_pssh_and_per_sample_subsamples() {
             iv: vec![1; 8],
             subsamples: vec![(2, 6)]
         })
+    );
+}
+
+fn clear_init(default_size: u32) -> Vec<u8> {
+    let (mut init, _) = fixture_segments();
+    let trex = init.windows(4).position(|w| w == b"trex").unwrap();
+    init[trex + 20..trex + 24].copy_from_slice(&default_size.to_be_bytes());
+    init
+}
+
+fn assert_rejected_within_256_mib(test: &str, init: Vec<u8>, media: Vec<u8>) {
+    let test = format!("tests::mp4::{test}");
+    let child = in_child(&test, &["prlimit", "--as=268435456"], || {
+        let mut sb = SourceBufferNative::new("audio/mp4".into(), usize::MAX);
+        sb.append(&init, 0.0).unwrap();
+        let error = sb.append(&media, 0.0).err().map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("samples exceed the size of the buffer")
+        );
+    });
+    if let Some(c) = child {
+        assert!(c.status.success(), "{:?}\n{}", c.status, c.stderr);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_samples_repeated_across_runs_are_rejected_within_a_memory_limit() {
+    let trun = bx("trun", &[&[0; 4], &60_000u32.to_be_bytes()]);
+    let traf = bx("traf", &[&trun.repeat(4_000)]);
+    let media = [bx("moof", &[&traf]), bx("mdat", &[])].concat();
+    assert_rejected_within_256_mib(
+        "empty_samples_repeated_across_runs_are_rejected_within_a_memory_limit",
+        clear_init(0),
+        media,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn runs_that_reuse_the_same_bytes_are_rejected_within_a_memory_limit() {
+    let trun = bx("trun", &[&[0; 4], &1u32.to_be_bytes()]);
+    let traf = bx("traf", &[&trun.repeat(16_000)]);
+    let media = [bx("moof", &[&traf]), bx("mdat", &[])].concat();
+    assert_rejected_within_256_mib(
+        "runs_that_reuse_the_same_bytes_are_rejected_within_a_memory_limit",
+        clear_init(200_000),
+        media,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fragments_that_reuse_the_same_bytes_are_rejected_within_a_memory_limit() {
+    let media: Vec<u8> = (0..6_000u64)
+        .flat_map(|i| {
+            let tfhd = bx("tfhd", &[&[0, 0, 0, 1], &1u32.to_be_bytes(), &[0; 8]]);
+            let tfdt = bx("tfdt", &[&[1, 0, 0, 0], &(i * 1024).to_be_bytes()]);
+            let trun = bx("trun", &[&[0; 4], &1u32.to_be_bytes()]);
+            let traf = bx("traf", &[&tfhd, &tfdt, &trun]);
+            [bx("moof", &[&traf]), bx("mdat", &[])].concat()
+        })
+        .collect();
+    assert_rejected_within_256_mib(
+        "fragments_that_reuse_the_same_bytes_are_rejected_within_a_memory_limit",
+        clear_init(400_000),
+        media,
     );
 }

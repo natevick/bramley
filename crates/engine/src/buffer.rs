@@ -111,6 +111,7 @@ impl SourceBufferNative {
         let buf = std::mem::take(&mut self.pending);
         let tops = mp4::boxes(&buf, 0, complete);
         let mut consumed = 0usize;
+        let mut sample_budget = buf.len();
         let mut result = AppendResult {
             init_segment: false,
             media_frames: 0,
@@ -141,7 +142,7 @@ impl SourceBufferNative {
                     .ok_or_else(|| anyhow!("media segment before init segment"))?;
                 let ts = init.timescale;
                 let (window_start, window_end) = self.append_window_us;
-                let frames: Vec<Frame> = mp4::parse_fragment(&buf, b, &init)?
+                let frames: Vec<Frame> = mp4::parse_fragment(&buf, b, &init, &mut sample_budget)?
                     .into_iter()
                     .map(|s| Frame {
                         pts_us: mp4::ticks_to_us(s.dts, ts).saturating_add(offset_us),
