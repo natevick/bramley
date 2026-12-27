@@ -1,0 +1,266 @@
+namespace engine
+
+priv const IDLE_PLAY: str = r#"
+const a = fresh();
+audio.src = URL.createObjectURL(a.ms);
+await fill(a.ms, a.opened, bytes);
+await audio.play();
+"#
+
+test "a paused element sleeps until the next timer and a playing one until its next news" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let _ = lab.run(IDLE_PLAY)?
+        let playing = lab.first_idle_wait()
+        assert playing > 5.0 && playing <= 250.0
+        lab.e.run_script("pause.js", "audio.pause(); setTimeout(() => {}, 400);")?
+        let wait = lab.first_idle_wait()
+        assert wait > 300.0 && wait <= 400.0
+    }
+}
+
+priv fn Lab.heard_s(lab: Lab) -> f64 { std.hot.with_box<Native, f64>(lab.e.native) { n => secs_of(n.medias[0].time_us()) } }
+
+priv fn polls_from(script: str, last_s: f64) needs { std.sys.Clock, std.sys.Fs, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads }
+    fails { js.Error, std.sys.IoError } {
+    let lab = new_lab()?
+    defer Lab.free(move lab)
+    lab.with_media()?
+    let _ = lab.run("$IDLE_PLAY $script")?
+    let end = lab.e.eval_json("audio.buffered.end(0)")?.as_f64() ?? 0.0
+    assert end > 4.0
+    let rested: u64 = 0
+    let polled: u64 = 0
+    while end - lab.heard_s() > 0.2 {
+        let wait = lab.first_idle_wait()
+        let left = end - lab.heard_s()
+        if left > last_s + 0.1 && wait > 5.0 { rested += 1 }
+        if left < last_s - 0.1 {
+            assert wait == 5.0
+            polled += 1
+        }
+        lab.advance()
+    }
+    assert rested > 50 && polled > 50
+}
+
+test "a playing element polls again when its sound runs low, or its last second begins" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        polls_from("", 3.0)?
+        polls_from("a.ms.endOfStream();", 1.0)?
+    }
+}
+
+test "a playing engine that sleeps as long as it is told keeps its sound and its news" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let _ = lab.run("audio.addEventListener('timeupdate', () => L('news')); $IDLE_PLAY")?
+        let end = lab.e.eval_json("audio.buffered.end(0)")?.as_f64() ?? 0.0
+        let before = lab.log()?.len()
+        let began = std.sys.Clock.now()
+        let heard = began
+        let wakes: u64 = 0
+        while std.sys.Clock.now() - began < 1_500_000_000 && end - lab.heard_s() > 3.3 {
+            lab.e.rest(lab.e.tick())
+            wakes += 1
+            let now = std.sys.Clock.now()
+            let frames = (now - heard) * 48 / 1_000_000
+            heard = now
+            for id in lab.sink_ids() { std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.advance(frames) } }
+        }
+        let quarters = (std.sys.Clock.now() - began) / 250_000_000
+        let news = lab.log()?.len() - before
+        assert quarters >= 2 && news + 1 >= quarters && news <= quarters + 1
+        assert wakes <= quarters * 3 + 3
+        assert std.hot.with_box<Native, u64>(lab.e.native) { n => n.medias[0].counters.underruns } == 0
+    }
+}
+
+test "an engine with nothing to do sleeps for a minute" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        assert lab.first_idle_wait() == IDLE_WAIT_MS
+    }
+}
+
+priv const OK_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+priv fn answer_one(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move sock)
+    let rx = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(sock, mut rx, 65536)? == 0 { break }
+    }
+    std.sys.Net.send(sock, OK_REPLY)?
+}
+
+test "a request in flight keeps the engine polling until it lands" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.e.run_script("fetch.js", "fetch('http://127.0.0.1:$port/').then(r => { globalThis.got = r.status; });")?
+        assert lab.first_idle_wait() == 5.0
+        for _ in 0..20 {
+            lab.e.rest(5.0)
+            let _ = lab.e.tick()
+        }
+        answer_one(listener)?
+        for _ in 0..2000 {
+            if lab.e.eval_json("globalThis.got")?.as_f64() == .Some(200.0) { break }
+            lab.e.rest(std.num.min(lab.e.tick(), 5.0))
+        }
+        assert lab.e.eval_json("globalThis.got")?.as_f64() == .Some(200.0)
+        assert lab.first_idle_wait() >= 1000.0
+        assert lab.e.status().http.count == 1
+    }
+}
+
+priv fn dip_line(request: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads }
+    fails { js.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    defer std.sys.Net.close_quiet(move listener)
+    let lab = new_lab()?
+    defer Lab.free(move lab)
+    lab.with_media()?
+    let _ = lab.run("audio.addEventListener('waiting', () => L('waiting'), { once: true }); $IDLE_PLAY ${request.replace("URL", "'http://127.0.0.1:$port/secret-name'")}; await next(audio, 'waiting');")?
+    assert lab.e.output_counts()[5] == 1
+    let lines = lab.e.take_dips()
+    assert lines.len() == 1 && lab.e.take_dips().is_empty()
+    lines[0].clone()
+}
+
+test "a dip says whether a segment request was in flight" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let waiting = dip_line("fetch(URL, { headers: { Range: 'bytes=0-9' } }).catch(() => {})")?
+        assert waiting.contains(" ms of data ahead, segment request in flight for ") && !waiting.contains("secret")
+        let other = dip_line("fetch(URL).catch(() => {})")?
+        assert other.ends_with("no segment request in flight")
+        assert dip_line("")?.ends_with("no segment request in flight")
+    }
+}
+
+test "an aborted request does not keep the engine polling" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.e.run_script("fetch.js", "globalThis.ac = new AbortController(); fetch('http://127.0.0.1:$port/', { signal: ac.signal }).catch(() => {});")?
+        assert lab.first_idle_wait() == 5.0
+        lab.e.run_script("abort.js", "ac.abort();")?
+        assert lab.first_idle_wait() >= 1000.0
+    }
+}
+
+test "a task queued by a media event runs before the next completion is dispatched" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.e.run_script("fetch.js", r#"
+globalThis.fired = false;
+globalThis.audio = document.createElement("audio");
+audio.addEventListener("volumechange", () => { fired = true; });
+audio.addEventListener("play", () => { audio.volume = 0.5; });
+const ms = new MediaSource();
+audio.src = URL.createObjectURL(ms);
+fetch("http://127.0.0.1:PORT/").then(() => L("completion saw volumechange: " + fired));
+        "#.replace("PORT", "$port"))?
+        for _ in 0..20 {
+            lab.e.rest(5.0)
+            let _ = lab.e.tick()
+        }
+        lab.e.run_script("play.js", "audio.play().catch(() => {});")?
+        let _ = lab.e.tick()
+        answer_one(listener)?
+        for _ in 0..200 {
+            lab.e.rest(lab.e.tick())
+            if lab.log()?.len() > 0 { break }
+        }
+        assert lab.log()? == ["completion saw volumechange: true"]
+    }
+}
+
+test "failing platform callbacks keep redacted errors" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let page = js.PageOptions { redact: ["s3cr3t-user-token"] }
+        let e = Engine.new(Options { page: move page, sink: .Fake(0), cdm: .Fake(0) })?
+        defer Engine.free(move e)
+        e.run_script("t.js", "__platform.statusJson = () => { throw new Error('leaked s3cr3t-user-token'); };")?
+        let s = e.status()
+        assert s.platform.is_null() && s.errors.len() == 1
+        assert s.errors[0].contains("statusJson") && s.errors[0].contains("<redacted>") && !s.errors[0].contains("s3cr3t")
+    }
+}
+
+test "a failed output is an error event on the element" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let _ = lab.run("audio.addEventListener('error', () => L('error:' + audio.error.code)); $IDLE_PLAY")?
+        for _ in 0..3 {
+            for id in lab.sink_ids() {
+                std.hot.with_box_mut<FakeSink, ()>(id) {
+                    mut x => {
+                        x.failed = true
+                        x.played = 0
+                    }
+                }
+            }
+            let _ = lab.e.tick()
+        }
+        assert lab.log()? == ["error:3"] && lab.e.output_failed()
+    }
+}
+
+test "host ops called with the wrong arguments throw and leave the engine usable" {
+    let n = Native.new(.Fake(0), .Fake(0))
+    provide { std.sys.Host, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        for op in js.ENGINE_OPS {
+            if op == "ms_create" || op == "media_create" { continue }
+            let empty = try n.run(op, [])
+            assert empty.is_err()
+            let _ = try n.run(op, [.Number(std.f64.NAN), .Text("x"), .Undefined, .Null])
+            let _ = try n.run(op, [.Number(-1.0), .Number(std.f64.INFINITY), .Number(-std.f64.INFINITY), .Buffer([1])])
+        }
+        assert (try n.run("no_such_op", [])).is_err()
+        let made = try n.run("ms_create", [])
+        assert made is .Ok(v) && v == .Number(1.0)
+        n.free()
+    }
+}
+
+test "script memory is cleaned up when it has grown, or after ten seconds" {
+    assert !gc_due(1_999_999_999, 9_000_000, 1_000_000)
+    assert gc_due(2_000_000_000, 1_524_288, 1_000_000)
+    assert !gc_due(2_000_000_000, 1_524_287, 1_000_000)
+    assert !gc_due(9_999_999_999, 900_000, 1_000_000)
+    assert gc_due(10_000_000_000, 900_000, 1_000_000)
+}
+
+test "the held bytes follow what the page keeps" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let before = lab.e.page.engine.held_bytes()
+        lab.e.run_script("keep.js", "globalThis.kept = 'x'.repeat(2000000).split('').length && Array.from({ length: 100000 }, (_, i) => ({ i }));")?
+        let kept = lab.e.page.engine.held_bytes()
+        assert before > 100_000 && kept >= before + 3_000_000
+        lab.e.run_script("drop.js", "globalThis.kept = null;")?
+        assert lab.e.page.engine.held_bytes() < before + 1_000_000
+    }
+}

@@ -1,0 +1,117 @@
+namespace engine
+
+priv const WIDEVINE: str = "com.widevine.alpha"
+priv const SOFTWARE_CRYPTO: str = "SW_SECURE_CRYPTO"
+priv const PLAYABLE_VIDEO: str = "avc1.42e01e"
+
+@derive(std.Json, Eq)
+pub struct Grant {
+    pub label: std.json.Value
+    pub initDataTypes: Vec<str>
+    pub audioCapabilities: Vec<std.json.Value>
+    pub videoCapabilities: Vec<std.json.Value>
+    pub distinctiveIdentifier: str
+    pub persistentState: str
+    pub sessionTypes: Vec<str>
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+        }
+    }
+    out
+}
+
+priv fn texts(values: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values { if v.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn capability_ok(cap: std.json.Value, video: bool) -> bool {
+    let kind = text_field(cap, "contentType") ?? ""
+    let robustness = text_field(cap, "robustness") ?? ""
+    let scheme = text_field(cap, "encryptionScheme") ?? "cenc"
+    let type_ok = if video { is_playable_video(kind) } else { audio_type_supported(kind) }
+    let robustness_ok = robustness == SOFTWARE_CRYPTO || (robustness.is_empty() && !video)
+    type_ok && robustness_ok && (scheme == "cenc" || scheme == "cbcs")
+}
+
+priv fn grant(c: std.json.Value) -> Option<Grant> {
+    let asked_init = texts(items(c, "initDataTypes"))
+    let init: Vec<str> = []
+    for t in asked_init { if t == "cenc" || t == "keyids" || t == "webm" { init.push(t.clone()) } }
+    if !asked_init.is_empty() && init.is_empty() { return .None }
+    if text_field(c, "distinctiveIdentifier") == .Some("required") { return .None }
+    for t in texts(items(c, "sessionTypes")) { if t != "temporary" { return .None } }
+    let audio_in = items(c, "audioCapabilities")
+    let video_in = items(c, "videoCapabilities")
+    let audio = audio_in.filter { cap => capability_ok(cap, false) }
+    let video = video_in.filter { cap => capability_ok(cap, true) }
+    if audio.is_empty() || (!video_in.is_empty() && video.is_empty()) { return .None }
+    let label: std.json.Value = if c.get_view("label") is .Some(l) { l.to_owned() } else { .Str("") }
+    .Some(Grant {
+        label: move label
+        initDataTypes: move init
+        audioCapabilities: move audio
+        videoCapabilities: move video
+        distinctiveIdentifier: "not-allowed"
+        persistentState: if text_field(c, "persistentState") == .Some("required") { "required" } else { "not-allowed" }
+        sessionTypes: ["temporary"]
+    })
+}
+
+pub fn eme_check(key_system: str, configs: str) -> Option<Grant> {
+    if key_system != WIDEVINE { return .None }
+    let list = try { std.json.Value.parse(configs)? } catch { std.json.Bad { .. } => return .None }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(c) && grant(c) is .Some(g) { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv struct ContentType { mime: str, codecs: Vec<str> }
+
+priv fn unquoted(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && text[from..to].starts_with("\"") { from += 1 }
+    while to > from && text[from..to].ends_with("\"") { to -= 1 }
+    text[from..to].clone()
+}
+
+priv fn parse_type(text: str) -> ContentType {
+    let parts = std.text.ascii_lower_str(text).split(";")
+    let codecs: Vec<str> = []
+    for i in 1..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("codecs=") {
+            let list = unquoted(p[7..p.len()].clone())
+            codecs = []
+            for c in list.split(",") { codecs.push(c.trim().clone()) }
+        }
+    }
+    ContentType { mime: parts[0].trim(), codecs: move codecs }
+}
+
+pub fn audio_type_supported(text: str) -> bool {
+    let t = parse_type(text)
+    for c in t.codecs { if c != "mp4a.40.2" && c != "mp4a.40" { return false } }
+    t.mime == "audio/mp4"
+}
+
+priv fn is_playable_video(text: str) -> bool {
+    let t = parse_type(text)
+    t.mime == "video/mp4" && t.codecs.len() == 1 && t.codecs[0] == PLAYABLE_VIDEO
+}
+
+pub fn can_play_type(text: str) -> str {
+    if audio_type_supported(text) { "probably" } else if is_playable_video(text) { "maybe" } else { "" }
+}

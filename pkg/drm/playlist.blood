@@ -1,0 +1,72 @@
+namespace drm
+
+@derive(Eq, Show)
+pub struct Range { pub url: str, pub start: u64, pub len: u64 }
+
+@derive(Eq, Show)
+pub struct Segment { pub range: Range, pub secs: f64 }
+
+@derive(Eq, Show)
+pub struct Playlist { pub init: Range, pub pssh: Vec<u8>, pub segments: Vec<Segment> }
+
+@derive(Eq, Show)
+pub struct PlaylistError { pub missing: str }
+
+pub fn Range.header(r: Range) -> str { "${r.start}-${r.start + r.len - 1}" }
+
+priv const KEY_DATA: str = "data:text/plain;base64,"
+priv const MAX_FILE: u64 = 1 << 40
+
+pub fn parse_playlist(text: str) -> Playlist fails { PlaylistError } {
+    if !text.starts_with("#EXTM3U") { fail PlaylistError { missing: "#EXTM3U" } }
+    let init: Option<Range> = .None
+    let pssh: Vec<u8> = []
+    let segments: Vec<Segment> = []
+    let secs = 0.0
+    let range: Option<(u64, u64)> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-MAP:") {
+            let (len, start) = byte_range(quoted(line, "BYTERANGE")?)?
+            init = .Some(Range { url: quoted(line, "URI")?, start, len })
+        } else if line.starts_with("#EXT-X-KEY:") {
+            pssh = key_data(quoted(line, "URI")?)?
+        } else if line.starts_with("#EXTINF:") {
+            secs = std.num.parse_f64(line.replace("#EXTINF:", "").split(",")[0]) ?? 0.0
+        } else if line.starts_with("#EXT-X-BYTERANGE:") {
+            range = .Some(byte_range(line.replace("#EXT-X-BYTERANGE:", ""))?)
+        } else if !line.is_empty() && !line.starts_with("#") {
+            let .Some(r) = range else { fail PlaylistError { missing: "EXT-X-BYTERANGE" } }
+            segments.push(Segment { range: Range { url: line.clone(), start: r.1, len: r.0 }, secs })
+            range = .None
+        }
+    }
+    let .Some(map) = init else { fail PlaylistError { missing: "EXT-X-MAP" } }
+    if pssh.is_empty() { fail PlaylistError { missing: "EXT-X-KEY" } }
+    if segments.is_empty() { fail PlaylistError { missing: "segments" } }
+    Playlist { init: map, pssh, segments }
+}
+
+priv fn quoted(line: str, name: str) -> str fails { PlaylistError } {
+    let parts = line.split("$name=\"")
+    if parts.len() < 2 { fail PlaylistError { missing: name.clone() } }
+    parts[1].split("\"")[0].clone()
+}
+
+priv fn key_data(uri: str) -> Vec<u8> fails { PlaylistError } {
+    if !uri.starts_with(KEY_DATA) { fail PlaylistError { missing: "key data" } }
+    let text = uri.replace(KEY_DATA, "")
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch {
+        std.Malformed { .. } => fail PlaylistError { missing: "key data" }
+    }
+}
+
+priv fn byte_range(text: str) -> (u64, u64) fails { PlaylistError } {
+    let parts = text.split("@")
+    if parts.len() == 2 {
+        let len = std.num.parse_u64(parts[0]) ?? 0
+        let start = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+        if len > 0 && len < MAX_FILE && start < MAX_FILE { return (len, start) }
+    }
+    fail PlaylistError { missing: "byte range" }
+}

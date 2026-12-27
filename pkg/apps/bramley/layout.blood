@@ -1,0 +1,286 @@
+namespace bramley
+
+pub const MIN_W_PT: f32 = 360.0
+pub const MIN_H_PT: f32 = 480.0
+pub const COMPACT_PT: f32 = 640.0
+pub const CONTENT_MIN_PT: f32 = 336.0
+pub const SIDEBAR_PT: f32 = 200.0
+pub const QUEUE_PT: f32 = 260.0
+pub const DRAWER_PT: f32 = 260.0
+pub const MARGIN_PT: f32 = 8.0
+pub const QUEUE_ROW_PT: f32 = 26.0
+pub const QUEUE_STEP_PT: f32 = 29.0
+pub const HOME_HEAD_PT: f32 = 44.0
+pub const NOTE_PT: f32 = 20.0
+
+priv const ENTRY_PT: f32 = 28.0
+priv const FOLD_PT: f32 = 24.0
+priv const BUTTON_PT: f32 = 28.0
+priv const CLOCK_PT: f32 = 38.0
+priv const QUEUE_BUTTON_PT: f32 = 60.0
+priv const VOLUME_SLIDER_PT: f32 = 100.0
+priv const VOLUME_ICON_PT: f32 = 20.0
+priv const VOLUME_FROM_PT: f32 = 800.0
+priv const BANNER_LINE_PT: f32 = 20.0
+priv const BANNER_LINES: f32 = 4.0
+priv const SIGN_IN_PT: f32 = 72.0
+
+@derive(Copy, Eq, Show)
+pub enum Control { Previous, Play, Next, Position, Volume, VolumeMenu, Shuffle, Repeat, Queue }
+
+@derive(Eq, Show)
+pub enum Side { Go(desk.Route), Fold, SignOut }
+
+@derive(Copy)
+pub struct Spot { pub control: Control, pub rect: ui.Rect }
+
+pub struct SideSpot { pub side: Side, pub rect: ui.Rect }
+
+pub struct Bar {
+    pub title: ui.Rect
+    pub artist: ui.Rect
+    pub at: ui.Rect
+    pub end: ui.Rect
+    pub icon: Option<ui.Rect>
+    pub volume: Option<Spot>
+    pub spots: Vec<Spot>
+}
+
+pub struct Frame {
+    pub compact: bool
+    pub mac: bool
+    pub docked: bool
+    pub bar: ui.Rect
+    pub free: ui.Rect
+    pub content: ui.Rect
+    pub sidebar: Option<ui.Rect>
+    pub queue: Option<ui.Rect>
+    pub drawer: Option<ui.Rect>
+}
+
+@derive(Copy)
+pub struct Open { pub queue: bool, pub drawer: bool, pub mac: bool = false }
+
+pub fn Frame.of(w: f32, h: f32, open: Open) -> Frame {
+    let compact = w < COMPACT_PT
+    let bar_h = std.f32.min(if compact { 86.0 } else { 56.0 }, h)
+    let main = std.f32.max(h - bar_h, 0.0)
+    let left = if compact { 0.0 } else { SIDEBAR_PT }
+    let free = ui.Rect.new(left, 0.0, std.f32.max(w - left, 0.0), main)
+    let docked = open.queue && !compact && free.w >= CONTENT_MIN_PT + QUEUE_PT
+    let sheet = if compact { free.w } else { std.f32.min(QUEUE_PT, free.w) }
+    Frame {
+        compact
+        mac: open.mac
+        docked
+        bar: ui.Rect.new(0.0, main, w, bar_h)
+        free
+        content: ui.Rect.new(free.x, 0.0, if docked { free.w - QUEUE_PT } else { free.w }, main)
+        sidebar: if compact { .None } else { .Some(ui.Rect.new(0.0, 0.0, SIDEBAR_PT, main)) }
+        queue: if open.queue { .Some(ui.Rect.new(free.right() - sheet, 0.0, sheet, main)) } else { .None }
+        drawer: if compact && open.drawer { .Some(ui.Rect.new(0.0, 0.0, std.f32.min(DRAWER_PT, free.w * 0.8), main)) } else { .None }
+    }
+}
+
+priv fn banner_char_pt() -> f32 { if std.os.target() is .Linux { 9.0 } else { 7.5 } }
+
+pub fn Bar.of(f: Frame) -> Bar {
+    let (bar, compact) = (f.bar, f.compact)
+    let inner = ui.Rect.new(bar.x + MARGIN_PT, bar.y + MARGIN_PT, std.f32.max(bar.w - 2.0 * MARGIN_PT, 0.0), std.f32.max(bar.h - 2.0 * MARGIN_PT, 0.0))
+    let gap = if compact { 4.0 } else { 8.0 }
+    let line = if compact { inner.bottom() - BUTTON_PT } else { inner.y + (inner.h - BUTTON_PT) / 2.0 }
+    let inline = !f.mac && !compact && bar.w >= VOLUME_FROM_PT
+    let queue = if compact { ui.Rect.new(inner.right() - QUEUE_BUTTON_PT, inner.y + 4.0, QUEUE_BUTTON_PT, BUTTON_PT) } else { ui.Rect.new(inner.right() - QUEUE_BUTTON_PT, line, QUEUE_BUTTON_PT, BUTTON_PT) }
+    let words = if compact { std.f32.max(queue.x - gap - inner.x, 0.0) } else { std.f32.min(std.f32.max(inner.w * 0.2, 120.0), 220.0) }
+    let title_y = if compact { inner.y } else { inner.y + (inner.h - 38.0) / 2.0 }
+    let right = if compact { inner.right() } else { queue.x - gap }
+    let repeat = ui.Rect.new(right - BUTTON_PT, line, BUTTON_PT, BUTTON_PT)
+    let shuffle = ui.Rect.new(repeat.x - gap - BUTTON_PT, line, BUTTON_PT, BUTTON_PT)
+    let volume_w = if inline { VOLUME_SLIDER_PT } else { BUTTON_PT }
+    let volume = if f.mac { ui.Rect.new(shuffle.x, line, 0.0, BUTTON_PT) } else { ui.Rect.new(shuffle.x - gap - volume_w, line, volume_w, BUTTON_PT) }
+    let louder: Option<Spot> = if f.mac { .None } else { .Some(Spot { control: if inline { .Volume } else { .VolumeMenu }, rect: volume }) }
+    let icon: Option<ui.Rect> = if inline { .Some(ui.Rect.new(volume.x - VOLUME_ICON_PT, line, VOLUME_ICON_PT, BUTTON_PT)) } else { .None }
+    let end = ui.Rect.new((if inline { volume.x - VOLUME_ICON_PT } else { volume.x }) - gap - CLOCK_PT, line, CLOCK_PT, BUTTON_PT)
+    let previous = ui.Rect.new(if compact { inner.x } else { inner.x + words + gap }, line, BUTTON_PT, BUTTON_PT)
+    let play = ui.Rect.new(previous.right() + gap, line, BUTTON_PT, BUTTON_PT)
+    let next = ui.Rect.new(play.right() + gap, line, BUTTON_PT, BUTTON_PT)
+    let at = ui.Rect.new(next.right() + gap, line, CLOCK_PT, BUTTON_PT)
+    let position = ui.Rect.new(at.right() + gap, line, std.f32.max(end.x - at.right() - 2.0 * gap, 0.0), BUTTON_PT)
+    let spots: Vec<Spot> = [Spot { control: .Previous, rect: previous }, Spot { control: .Play, rect: play }, Spot { control: .Next, rect: next }, Spot { control: .Position, rect: position }]
+    if louder is .Some(spot) { spots.push(spot) }
+    spots.push(Spot { control: .Shuffle, rect: shuffle })
+    spots.push(Spot { control: .Repeat, rect: repeat })
+    spots.push(Spot { control: .Queue, rect: queue })
+    Bar {
+        title: ui.Rect.new(inner.x, title_y, words, 20.0)
+        artist: ui.Rect.new(inner.x, title_y + 20.0, words, 18.0)
+        at
+        end
+        icon
+        volume: louder
+        spots: move spots
+    }
+}
+
+pub fn Bar.popup(b: Bar) -> ui.Rect {
+    let at = if b.volume is .Some(s) { s.rect } else { ui.Rect.zero() }
+    ui.Rect.new(std.f32.max(at.right() - 124.0, MARGIN_PT), at.y - 48.0, 124.0, 44.0)
+}
+
+pub struct Sidebar {
+    pub name: Option<ui.Rect>
+    pub rule: ui.Rect
+    pub library: ui.Rect
+    pub nest: ui.Rect
+    pub account: ui.Rect
+    pub spots: Vec<SideSpot>
+}
+
+pub fn Sidebar.of(panel: ui.Rect, signed_in: bool, mac: bool) -> Sidebar {
+    let x = panel.x + MARGIN_PT
+    let w = std.f32.max(panel.w - 2.0 * MARGIN_PT, 0.0)
+    let name: Option<ui.Rect> = if mac { .None } else { .Some(ui.Rect.new(x, panel.y + MARGIN_PT, w, 28.0)) }
+    let y = panel.y + (if mac { MARGIN_PT + 1.0 } else { 48.0 })
+    let spots: Vec<SideSpot> = []
+    for route in [desk.Route.Home, desk.Route.Search] {
+        spots.push(SideSpot { side: .Go(route.clone()), rect: ui.Rect.new(x, y, w, ENTRY_PT) })
+        y += ENTRY_PT + 2.0
+    }
+    let rule = ui.Rect.new(x, y + 3.0, w, 1.0)
+    let library = ui.Rect.new(x, y + 8.0, w, 20.0)
+    y += 32.0
+    for route in [desk.Route.Artists, desk.Route.Albums, desk.Route.Songs, desk.Route.Playlists] {
+        let wide = if route == desk.Route.Playlists { w - FOLD_PT } else { w }
+        spots.push(SideSpot { side: .Go(route.clone()), rect: ui.Rect.new(x, y, wide, ENTRY_PT) })
+        y += ENTRY_PT + 2.0
+    }
+    spots.push(SideSpot { side: .Fold, rect: ui.Rect.new(x + w - FOLD_PT, y - ENTRY_PT - 2.0, FOLD_PT, ENTRY_PT) })
+    let out = ui.Rect.new(x, panel.bottom() - 36.0, 76.0, 26.0)
+    if signed_in { spots.push(SideSpot { side: .SignOut, rect: out }) }
+    let account = ui.Rect.new(x, out.y - 22.0, w, 20.0)
+    let floor = if signed_in { account.y } else { panel.bottom() }
+    Sidebar { name, rule, library, nest: ui.Rect.new(x + 12.0, y, w - 12.0, std.f32.max(floor - y - 4.0, 0.0)), account, spots }
+}
+
+pub struct Content {
+    pub banner: Option<ui.Rect>
+    pub sign_in: Option<ui.Rect>
+    pub notes: Vec<ui.Rect>
+    pub agent: Option<AgentCard>
+    pub menu: Option<ui.Rect>
+    pub back: ui.Rect
+    pub title: ui.Rect
+    pub body: ui.Rect
+}
+
+@derive(Copy)
+pub struct Above { pub compact: bool, pub banner: Option<u64>, pub offer: bool, pub notes: u64, pub agent: bool = false }
+
+pub struct AgentCard { pub rect: ui.Rect, pub title: ui.Rect, pub lines: Vec<ui.Rect>, pub ok: ui.Rect }
+
+priv fn AgentCard.of(x: f32, y: f32, w: f32) -> AgentCard {
+    let (left, wide) = (x + 10.0, std.f32.max(w - 20.0, 0.0))
+    let title = ui.Rect.new(left, y + 8.0, wide, 20.0)
+    let lines: Vec<ui.Rect> = []
+    let at = title.bottom() + 2.0
+    for text in mcp.NOTICE {
+        let h = std.f32.ceil(text.len().to_f32() * banner_char_pt() / std.f32.max(wide, banner_char_pt())) * BANNER_LINE_PT
+        lines.push(ui.Rect.new(left, at, wide, h))
+        at += h
+    }
+    let ok = ui.Rect.new(left, at + 6.0, 72.0, 26.0)
+    AgentCard { rect: ui.Rect.new(x, y, w, ok.bottom() + 8.0 - y), title, lines, ok }
+}
+
+pub fn Content.of(content: ui.Rect, above: Above) -> Content {
+    let x = content.x + MARGIN_PT
+    let w = std.f32.max(content.w - 2.0 * MARGIN_PT, 0.0)
+    let y = content.y + MARGIN_PT
+    let shown: Option<ui.Rect> = .None
+    let button: Option<ui.Rect> = .None
+    if above.banner is .Some(chars) {
+        let room = std.f32.max(w - 20.0 - (if above.offer { SIGN_IN_PT + 8.0 } else { 0.0 }), banner_char_pt())
+        let lines = std.f32.min(std.f32.max(std.f32.ceil(chars.to_f32() * banner_char_pt() / room), 1.0), BANNER_LINES)
+        let h = 20.0 + std.f32.max(lines * BANNER_LINE_PT, 26.0)
+        shown = .Some(ui.Rect.new(x, y, w, h))
+        if above.offer { button = .Some(ui.Rect.new(x + w - 10.0 - SIGN_IN_PT, y + (h - 26.0) / 2.0, SIGN_IN_PT, 26.0)) }
+        y += h + 6.0
+    }
+    let lines: Vec<ui.Rect> = []
+    for _ in 0..above.notes {
+        lines.push(ui.Rect.new(x, y, w, NOTE_PT))
+        y += NOTE_PT + 2.0
+    }
+    let agent: Option<AgentCard> = .None
+    if above.agent {
+        let card = AgentCard.of(x, y, w)
+        y += card.rect.h + 6.0
+        agent = .Some(card)
+    }
+    let menu: Option<ui.Rect> = if above.compact { .Some(ui.Rect.new(x, y, 28.0, 28.0)) } else { .None }
+    let back = ui.Rect.new(if above.compact { x + 34.0 } else { x }, y, 28.0, 28.0)
+    let title = ui.Rect.new(back.right() + 8.0, y, std.f32.max(x + w - back.right() - 8.0, 0.0), 28.0)
+    y += 34.0
+    Content { banner: shown, sign_in: button, notes: lines, agent, menu, back, title, body: ui.Rect.new(x, y, w, std.f32.max(content.bottom() - y, 0.0)) }
+}
+
+pub struct QueuePanel {
+    pub head: ui.Rect
+    pub close: ui.Rect
+    pub now: Option<ui.Rect>
+    pub current: Option<ui.Rect>
+    pub next: ui.Rect
+    pub list: ui.Rect
+}
+
+@derive(Copy)
+pub struct Rows { pub playing: bool, pub upcoming: bool }
+
+pub fn QueuePanel.of(panel: ui.Rect, rows: Rows) -> QueuePanel {
+    let x = panel.x + MARGIN_PT
+    let w = std.f32.max(panel.w - 2.0 * MARGIN_PT, 0.0)
+    let y = panel.y + MARGIN_PT + 1.0
+    let head = ui.Rect.new(x, y, std.f32.max(w - 32.0, 0.0), 26.0)
+    let close = ui.Rect.new(x + w - 26.0, y, 26.0, 26.0)
+    y = panel.y + 48.0
+    let now: Option<ui.Rect> = .None
+    let current: Option<ui.Rect> = .None
+    if rows.playing {
+        now = .Some(ui.Rect.new(x, y, w, 18.0))
+        current = .Some(ui.Rect.new(x, y + 20.0, w, QUEUE_ROW_PT))
+        y += 20.0 + QUEUE_ROW_PT + 8.0
+    }
+    let next = ui.Rect.new(x, y, w, 18.0)
+    if rows.upcoming { y += 18.0 }
+    QueuePanel { head, close, now, current, next, list: ui.Rect.new(panel.x, y, panel.w, std.f32.max(panel.bottom() - y, 0.0)) }
+}
+
+pub struct HomeView {
+    pub notes: Vec<ui.Rect>
+    pub list: ui.Rect
+    pub grid: app.HomeLayout
+    pub head: f32
+    pub rows: u64
+}
+
+pub fn HomeView.of(body: ui.Rect, covers: app.Grid, notes: u64) -> HomeView {
+    let lines: Vec<ui.Rect> = []
+    let y = body.y
+    for _ in 0..notes {
+        lines.push(ui.Rect.new(body.x, y, body.w, NOTE_PT))
+        y += NOTE_PT
+    }
+    let grid = covers.layout(body.w)
+    let head = RING_MARGIN_PT + (if covers.settled() && grid.shown > 0 { HOME_HEAD_PT } else { 0.0 })
+    let rows = (grid.shown + grid.columns - 1) / std.num.max(grid.columns, 1)
+    HomeView { notes: lines, list: ui.Rect.new(body.x - RING_MARGIN_PT, y, body.w + 2.0 * RING_MARGIN_PT, std.f32.max(body.bottom() - y, 0.0)), grid, head, rows }
+}
+
+pub fn HomeView.step(h: HomeView) -> f32 { h.grid.cell + app.HOME_GAP_PT }
+
+pub fn HomeView.height(h: HomeView) -> f32 { h.head + h.rows.to_f32() * h.step() }
+
+pub fn HomeView.cover(h: HomeView, index: u64, offset: f32) -> ui.Rect {
+    let (row, column) = (index / h.grid.columns, index % h.grid.columns)
+    ui.Rect.new(h.list.x + RING_MARGIN_PT + column.to_f32() * h.step(), h.list.y + h.head + row.to_f32() * h.step() - offset, h.grid.cell, h.grid.cell)
+}

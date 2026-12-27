@@ -1,0 +1,70 @@
+namespace js
+
+priv fn thrown(p: Page, source: str) -> str needs { Quick } {
+    try {
+        "no error: ${p.engine.eval("t.js", source)?}"
+    } catch {
+        e => e.text.clone()
+    }
+}
+
+test "platform.js is the Rust app's file, unchanged" {
+    provide { Quick } {
+        assert sha256_hex(platform_source()) == "ca5adf51789d6531e68cc70bb62b535a1044dccd3dc656036c742711c788b15d"
+    }
+}
+
+test "navigator reports Bramley's own user agent and origin" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let p = Page.new(PageOptions {})?
+        defer Page.free(move p)
+        assert net.user_agent().starts_with("Bramley/")
+        assert p.engine.eval("t.js", "navigator.userAgent")? == .Text(net.user_agent())
+        assert p.engine.eval("t.js", "location.origin + ' ' + origin")? == .Text("app://bramley app://bramley")
+    }
+}
+
+test "random values are random and op globals are gone" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let p = Page.new(PageOptions {})?
+        defer Page.free(move p)
+        assert p.engine.eval("t.js", "crypto.getRandomValues(new Uint8Array(32)).some(x => x !== 0) && crypto.randomUUID() !== crypto.randomUUID()")? == .Bool(true)
+        assert p.engine.eval("t.js", "Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith('__op_')).length")? == .Number(0.0)
+        assert p.uncaught()?.is_empty()
+    }
+}
+
+test "every op that is not built yet throws an error naming itself" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        bind_ops(e)?
+        for op in ENGINE_OPS {
+            let r: Result<Value, Error> = try e.eval("t.js", "__op_$op()")
+            assert r.err() is .Some(err) && err.text == "Error: host op \"$op\" is not built yet"
+        }
+        assert e.eval("t.js", "Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith('__op_')).length")? == .Number((ENGINE_OPS.len() + 7).to_f64())
+    }
+}
+
+test "an op that is not built reaches a script as a thrown error" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let p = Page.new(PageOptions {})?
+        defer Page.free(move p)
+        assert thrown(p, "document.createElement('audio').canPlayType('audio/mp4')") == "Error: host op \"can_play_type\" is not built yet"
+        assert p.unbuilt_calls() == ["can_play_type"]
+    }
+}
+
+test "timers and tasks run in due order and uncaught errors are kept" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let p = Page.new(PageOptions {})?
+        defer Page.free(move p)
+        p.run_script("t.js", "globalThis.log = []; setTimeout(() => log.push('late'), 20); setTimeout(() => log.push('soon'), 1); setTimeout(() => { throw new Error('lost in a timer'); }, 2); Promise.resolve().then(() => log.push('job'));")?
+        p.settle(200)
+        assert p.engine.eval("t.js", "log.join()")? == .Text("job,soon,late")
+        let errors = p.uncaught()?
+        assert errors.len() == 1
+        assert errors[0].starts_with("timer: ") && errors[0].contains("t.js:1")
+    }
+}

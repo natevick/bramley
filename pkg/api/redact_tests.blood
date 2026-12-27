@@ -1,0 +1,12 @@
+namespace api
+
+test "redact removes known secrets and anything JWT shaped" {
+    let text = "a user-token-value b eyJhbGciOi.eyJpc3MiOiJYIn0.c2lnbmF0dXJl, eyJnot-a-jwt c"
+    assert redact(text, ["user-token-value", ""]) == "a <redacted> b <jwt>, eyJnot-a-jwt c"
+}
+
+test "redact catches cut and percent-encoded secrets" {
+    let secret = "abcdefghijklmnop+qrstu/vwxyz="
+    assert redact("tail abcdefghijklmnop+qrs é", [secret.clone()]) == "tail <redacted> é"
+    assert redact("q=abcdefghijklmnop%2Bqrstu%2Fvwxyz%3D&x", [secret]) == "q=<redacted>&x"
+}

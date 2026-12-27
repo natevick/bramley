@@ -1,0 +1,430 @@
+/// Fragmented MP4 demuxing for one audio track, with the encryption details a CDM needs.
+/// Every function takes untrusted bytes: a bad file is an error or a short answer, never a trap.
+namespace media
+
+@derive(Eq, Show)
+pub enum Mp4Error {
+    /// A box or field at this offset runs past the end of the data.
+    Truncated(u64),
+    /// A box or value the parser needs is not there.
+    Missing(str),
+    /// A run or `senc` box claims more samples than the data has bytes.
+    TooManySamples,
+    /// The samples of one append add up to more bytes than the append holds.
+    BudgetExceeded,
+    /// A run points outside the address range.
+    BadOffset,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoxRef {
+    pub typ: [u8; 4]
+    pub start: u64
+    pub body: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct Protection {
+    /// `cenc`, `cbcs`, or whatever four characters `schm` holds.
+    pub scheme: str
+    pub kid: Vec<u8>
+    pub iv_size: u64
+    pub constant_iv: Vec<u8>
+    /// Encrypted and clear 16-byte blocks in the repeating pattern; both 0 without a pattern.
+    pub crypt: u32
+    pub skip: u32
+}
+
+@derive(Eq, Show)
+pub struct TrackInit {
+    pub track_id: u32
+    pub timescale: u32
+    pub codec: str
+    /// The raw AudioSpecificConfig, for [[Decoder.new]].
+    pub asc: Vec<u8>
+    pub channels: u16
+    pub sample_rate: u32
+    pub default_duration: u32
+    pub default_size: u32
+    pub protection: Option<Protection>
+    /// Every whole `pssh` box in the `moov`, joined.
+    pub pssh: Vec<u8>
+    pub duration_secs: Option<f64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Subsample { pub clear: u32, pub encrypted: u32 }
+
+@derive(Eq, Show)
+pub struct SampleEnc {
+    pub iv: Vec<u8>
+    pub subsamples: Vec<Subsample>
+}
+
+@derive(Eq, Show)
+pub struct Sample {
+    pub dts: i64
+    pub dur: u32
+    pub data: Vec<u8>
+    pub enc: Option<SampleEnc>
+}
+
+priv fn has(b: [u8], at: u64, len: u64) -> bool { at <= b.len() && len <= b.len() - at }
+
+priv fn need(b: [u8], at: u64, len: u64) fails { Mp4Error } {
+    if !has(b, at, len) { fail .Truncated(at) }
+}
+
+priv fn be8(b: [u8], at: u64) -> u8 fails { Mp4Error } { need(b, at, 1)?; b[at] }
+
+priv fn be16(b: [u8], at: u64) -> u16 fails { Mp4Error } {
+    need(b, at, 2)?
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 fails { Mp4Error } {
+    need(b, at, 4)?
+    std.bytes.load_u32_be(b, at)
+}
+
+priv fn be64(b: [u8], at: u64) -> u64 fails { Mp4Error } {
+    need(b, at, 8)?
+    std.bytes.load_u64_be(b, at)
+}
+
+priv fn copy_out(b: [u8], at: u64, len: u64) -> Vec<u8> fails { Mp4Error } {
+    need(b, at, len)?
+    b[at..at + len].to_vec()
+}
+
+/// Converts track ticks to microseconds, rounding toward zero. A zero timescale counts as 1.
+@overflow(wrap)
+pub fn ticks_to_us(ticks: i64, timescale: u32) -> i64 {
+    let ts = std.num.max(timescale, 1u32).to_i64()
+    (ticks / ts) * 1_000_000 + (ticks % ts) * 1_000_000 / ts
+}
+
+pub fn BoxRef.is_type(x: BoxRef, typ: str) -> bool {
+    let have: [u8] = x.typ
+    have.eq(typ)
+}
+
+priv fn box_at(b: [u8], at: u64, end: u64) -> Option<BoxRef> {
+    if end > b.len() || at > end || end - at < 8 { return .None }
+    let size = std.bytes.load_u32_be(b, at).to_u64()
+    let header: u64 = 8
+    if size == 1 {
+        if end - at < 16 { return .None }
+        size = std.bytes.load_u64_be(b, at + 8)
+        header = 16
+    } else if size == 0 {
+        size = end - at
+    }
+    if size < header || size > end - at { return .None }
+    .Some(BoxRef {
+        typ: [b[at + 4], b[at + 5], b[at + 6], b[at + 7]]
+        start: at
+        body: at + header
+        end: at + size
+    })
+}
+
+/// The boxes in `[start, end)`, stopping at the first one that doesn't fit.
+pub fn boxes(b: [u8], start: u64, end: u64) -> Vec<BoxRef> {
+    let stop = std.num.min(end, b.len())
+    let out: Vec<BoxRef> = []
+    let at = start
+    while box_at(b, at, stop) is .Some(x) {
+        out.push(x)
+        at = x.end
+    }
+    out
+}
+
+/// How many leading bytes hold whole top-level boxes. A box of size 0 (to the end of the file) is
+/// never whole, because more bytes may still arrive.
+pub fn complete_top_level(b: [u8]) -> u64 {
+    let at: u64 = 0
+    while box_at(b, at, b.len()) is .Some(x) {
+        if std.bytes.load_u32_be(b, at) == 0 { break }
+        at = x.end
+    }
+    at
+}
+
+/// The first box reached by following `path`, such as `["mdia", "mdhd"]`, inside `[start, end)`.
+pub fn find(b: [u8], start: u64, end: u64, path: [str]) -> Option<BoxRef> {
+    if path.len() == 0 { return .None }
+    for x in boxes(b, start, end) {
+        if !x.is_type(path[0]) { continue }
+        if path.len() == 1 { return .Some(x) }
+        if find(b, x.body, x.end, path[1..]) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn descriptor_len(b: [u8], mut at: u64) -> u64 fails { Mp4Error } {
+    let len: u64 = 0
+    for _ in 0..4 {
+        let c = be8(b, at)?
+        at += 1
+        len = (len << 7) | (c & 0x7f).to_u64()
+        if c & 0x80 == 0 { break }
+    }
+    len
+}
+
+priv fn asc_from_esds(b: [u8], esds: BoxRef) -> Vec<u8> fails { Mp4Error } {
+    let at = esds.body + 4
+    while at < esds.end {
+        let tag = be8(b, at)?
+        at += 1
+        let len = descriptor_len(b, mut at)?
+        match tag {
+            0x03 => {
+                let flags = be8(b, at + 2)?
+                at += 3
+                if flags & 0x80 != 0 { at += 2 }
+                if flags & 0x40 != 0 { at += 1 + be8(b, at)?.to_u64() }
+                if flags & 0x20 != 0 { at += 2 }
+            }
+            0x04 => { at += 13 }
+            0x05 => { return copy_out(b, at, len)? }
+            _ => { at += len }
+        }
+    }
+    fail .Missing("AudioSpecificConfig")
+}
+
+priv fn versioned32(b: [u8], body: u64, v0: u64, v1: u64) -> u32 fails { Mp4Error } {
+    be32(b, body + (if be8(b, body)? == 1 { v1 } else { v0 }))?
+}
+
+pub fn TrackInit.new() -> TrackInit {
+    TrackInit {
+        track_id: 0, timescale: 0, codec: "", asc: [], channels: 0, sample_rate: 0,
+        default_duration: 0, default_size: 0, protection: .None, pssh: [], duration_secs: .None,
+    }
+}
+
+priv fn movie_duration(b: [u8], mvhd: BoxRef) -> Option<f64> fails { Mp4Error } {
+    let timescale: u32 = 0
+    let duration: u64 = 0
+    if be8(b, mvhd.body)? == 1 {
+        timescale = be32(b, mvhd.body + 20)?
+        duration = be64(b, mvhd.body + 24)?
+    } else {
+        timescale = be32(b, mvhd.body + 12)?
+        duration = be32(b, mvhd.body + 16)?.to_u64()
+    }
+    let unknown = duration == 0 || duration == std.u32.MAX.to_u64() || duration == std.u64.MAX
+    if timescale == 0 || unknown { return .None }
+    .Some(duration.to_f64() / timescale.to_f64())
+}
+
+priv fn parse_protection(b: [u8], start: u64, end: u64) -> Protection fails { Mp4Error } {
+    let .Some(sinf) = find(b, start, end, ["sinf"]) else { fail .Missing("sinf") }
+    let scheme = "cenc"
+    if find(b, sinf.body, sinf.end, ["schm"]) is .Some(schm) {
+        scheme = std.text.from_utf8_lossy(copy_out(b, schm.body + 4, 4)?)
+    }
+    let .Some(tenc) = find(b, sinf.body, sinf.end, ["schi", "tenc"]) else { fail .Missing("tenc") }
+    let pattern = if be8(b, tenc.body)? >= 1 { be8(b, tenc.body + 5)? } else { 0u8 }
+    let iv_size = be8(b, tenc.body + 7)?.to_u64()
+    let kid = copy_out(b, tenc.body + 8, 16)?
+    let constant_iv: Vec<u8> = []
+    if iv_size == 0 {
+        constant_iv = copy_out(b, tenc.body + 25, be8(b, tenc.body + 24)?.to_u64())?
+    }
+    Protection {
+        scheme, kid, iv_size, constant_iv,
+        crypt: (pattern >> 4).to_u32(), skip: (pattern & 0x0f).to_u32(),
+    }
+}
+
+/// Reads the first AAC track of an init segment. `moov` must come from [[boxes]] or [[find]] over
+/// the same bytes.
+pub fn parse_init(b: [u8], moov: BoxRef) -> TrackInit fails { Mp4Error } {
+    let t = TrackInit.new()
+    for x in boxes(b, moov.body, moov.end) {
+        if x.is_type("pssh") { t.pssh.append_copy(copy_out(b, x.start, x.end - x.start)?) }
+    }
+    if find(b, moov.body, moov.end, ["mvhd"]) is .Some(mvhd) {
+        t.duration_secs = movie_duration(b, mvhd)?
+    }
+    if find(b, moov.body, moov.end, ["mvex", "trex"]) is .Some(trex) {
+        t.default_duration = be32(b, trex.body + 12)?
+        t.default_size = be32(b, trex.body + 16)?
+    }
+    let .Some(trak) = find(b, moov.body, moov.end, ["trak"]) else { fail .Missing("trak") }
+    if find(b, trak.body, trak.end, ["tkhd"]) is .Some(tkhd) {
+        t.track_id = versioned32(b, tkhd.body, 12, 20)?
+    }
+    let .Some(mdhd) = find(b, trak.body, trak.end, ["mdia", "mdhd"]) else { fail .Missing("mdhd") }
+    t.timescale = versioned32(b, mdhd.body, 12, 20)?
+    let .Some(stsd) = find(b, trak.body, trak.end, ["mdia", "minf", "stbl", "stsd"]) else {
+        fail .Missing("stsd")
+    }
+    let entry: Option<BoxRef> = .None
+    for x in boxes(b, stsd.body + 8, stsd.end) {
+        if x.is_type("enca") || x.is_type("mp4a") { entry = .Some(x); break }
+    }
+    let .Some(e) = entry else { fail .Missing("mp4a or enca sample entry") }
+    t.channels = be16(b, e.body + 16)?
+    t.sample_rate = be32(b, e.body + 24)? >> 16
+    let inner = e.body + 28
+    let .Some(esds) = find(b, inner, e.end, ["esds"]) else { fail .Missing("esds") }
+    t.asc = asc_from_esds(b, esds)?
+    let object_type = if t.asc.len() > 0 { t.asc[0] >> 3 } else { 2u8 }
+    t.codec = "mp4a.40.$object_type"
+    if e.is_type("enca") { t.protection = .Some(parse_protection(b, inner, e.end)?) }
+    t
+}
+
+priv fn bounded_count(b: [u8], body: u64) -> u64 fails { Mp4Error } {
+    let count = be32(b, body + 4)?.to_u64()
+    if count > b.len() { fail .TooManySamples }
+    count
+}
+
+priv fn spend(mut budget: u64, size: u32) fails { Mp4Error } {
+    let cost = std.num.max(size, 1u32).to_u64()
+    if cost > budget { fail .BudgetExceeded }
+    budget -= cost
+}
+
+priv fn parse_senc(b: [u8], x: BoxRef, iv_size: u64) -> Vec<SampleEnc> fails { Mp4Error } {
+    let flags = be32(b, x.body)?
+    let count = bounded_count(b, x.body)?
+    let at = x.body + 8
+    let out: Vec<SampleEnc> = []
+    for _ in 0..count {
+        let iv = copy_out(b, at, iv_size)?
+        at += iv_size
+        let subsamples: Vec<Subsample> = []
+        if flags & 0x2 != 0 {
+            let n = be16(b, at)?
+            at += 2
+            for _ in 0..n {
+                subsamples.push(Subsample { clear: be16(b, at)?.to_u32(), encrypted: be32(b, at + 2)? })
+                at += 6
+            }
+        }
+        out.push(SampleEnc { iv, subsamples })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct RunEntry { dur: u32, size: u32 }
+
+priv struct Run { data_offset: i64, entries: Vec<RunEntry> }
+
+@derive(Copy)
+priv struct Defaults { base: i64, dur: u32, size: u32 }
+
+priv fn parse_tfhd(b: [u8], x: BoxRef, mut d: Defaults) fails { Mp4Error } {
+    let flags = be32(b, x.body)?
+    let at = x.body + 8
+    if flags & 0x1 != 0 {
+        d.base = be64(b, at)?.to_i64()
+        at += 8
+    }
+    if flags & 0x2 != 0 { at += 4 }
+    if flags & 0x8 != 0 {
+        d.dur = be32(b, at)?
+        at += 4
+    }
+    if flags & 0x10 != 0 { d.size = be32(b, at)? }
+}
+
+priv fn parse_trun(b: [u8], x: BoxRef, d: Defaults, mut budget: u64) -> Run fails { Mp4Error } {
+    let flags = be32(b, x.body)?
+    let count = bounded_count(b, x.body)?
+    let at = x.body + 8
+    let data_offset: i64 = 0
+    if flags & 0x1 != 0 {
+        data_offset = be32(b, at)?.to_i32().to_i64()
+        at += 4
+    }
+    if flags & 0x4 != 0 { at += 4 }
+    let entries: Vec<RunEntry> = []
+    for _ in 0..count {
+        let e = RunEntry { dur: d.dur, size: d.size }
+        if flags & 0x100 != 0 {
+            e.dur = be32(b, at)?
+            at += 4
+        }
+        if flags & 0x200 != 0 {
+            e.size = be32(b, at)?
+            at += 4
+        }
+        if flags & 0x400 != 0 { at += 4 }
+        if flags & 0x800 != 0 { at += 4 }
+        spend(mut budget, e.size)?
+        entries.push(e)
+    }
+    Run { data_offset, entries }
+}
+
+priv fn run_start(base: i64, data_offset: i64) -> u64 fails { Mp4Error } {
+    let at = std.i64.checked_add(base, data_offset) catch { std.Overflow { .. } => fail .BadOffset }
+    if at < 0 { fail .BadOffset }
+    at.to_u64()
+}
+
+priv fn sample_enc(encs: Vec<SampleEnc>, i: u64, protection: Option<Protection>) -> Option<SampleEnc> {
+    if i >= encs.len() { return .None }
+    let e = encs[i].clone()
+    if e.iv.len() == 0 && protection is .Some(p) { e.iv = p.constant_iv.clone() }
+    .Some(e)
+}
+
+priv fn parse_traf(
+    b: [u8], moof: BoxRef, traf: BoxRef, track: TrackInit, mut budget: u64, mut out: Vec<Sample>,
+) fails { Mp4Error } {
+    let d = Defaults { base: moof.start.to_i64(), dur: track.default_duration, size: track.default_size }
+    let dts: i64 = 0
+    let runs: Vec<Run> = []
+    let encs: Vec<SampleEnc> = []
+    for x in boxes(b, traf.body, traf.end) {
+        if x.is_type("tfhd") {
+            parse_tfhd(b, x, mut d)?
+        } else if x.is_type("tfdt") {
+            let long = be8(b, x.body)? == 1
+            dts = if long { be64(b, x.body + 4)?.to_i64() } else { be32(b, x.body + 4)?.to_i64() }
+        } else if x.is_type("trun") {
+            runs.push(parse_trun(b, x, d, mut budget)?)
+        } else if x.is_type("senc") && track.protection is .Some(p) {
+            encs = parse_senc(b, x, p.iv_size)?
+        }
+    }
+    let i: u64 = 0
+    for run in runs {
+        let at = run_start(d.base, run.data_offset)?
+        for e in run.entries {
+            let data = copy_out(b, at, e.size.to_u64())?
+            out.push(Sample { dts, dur: e.dur, data, enc: sample_enc(encs, i, track.protection) })
+            dts = dts.wrapping_add(e.dur.to_i64())
+            at += e.size.to_u64()
+            i += 1
+        }
+    }
+}
+
+/// Copies the samples out of one `moof`, whose data may be anywhere in `b`.
+///
+/// `budget` caps what a crafted file can make this allocate. Set it to `b.len()` once per append and
+/// pass the same variable for every `moof` in that append: each sample spends its size, or one byte
+/// if it's empty, before it's stored, and the first one that doesn't fit fails with
+/// `BudgetExceeded`.
+pub fn parse_fragment(
+    b: [u8], moof: BoxRef, track: TrackInit, mut budget: u64,
+) -> Vec<Sample> fails { Mp4Error } {
+    let out: Vec<Sample> = []
+    for traf in boxes(b, moof.body, moof.end) {
+        if traf.is_type("traf") { parse_traf(b, moof, traf, track, mut budget, mut out)? }
+    }
+    out
+}

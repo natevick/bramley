@@ -1,0 +1,174 @@
+namespace media
+
+@derive(Copy)
+priv struct Bits { pos: u64, end: u64 }
+
+priv fn bits_of(data: [u8]) -> Bits { Bits { pos: 0, end: data.len() * 8 } }
+
+@inline
+priv fn bits_window(b: Bits, data: [u8]) -> u64 {
+    let at = b.pos >> 3
+    let n = data.len()
+    if n >= 8 && at <= n - 8 { return std.bytes.load_u64_be(data, at) << (b.pos & 7) }
+    bits_window_tail(b, data)
+}
+
+@cold
+priv fn bits_window_tail(b: Bits, data: [u8]) -> u64 {
+    let at = b.pos >> 3
+    let word: u64 = 0
+    for i in 0..8 { word = (word << 8) | (if at + i < data.len() { data[at + i].to_u64() } else { 0 }) }
+    word << (b.pos & 7)
+}
+
+@inline
+priv fn skip_bits(mut b: Bits, width: u64) fails { AacError } {
+    if width > b.end - b.pos { fail .Truncated }
+    b.pos += width
+}
+
+@inline
+priv fn read_bits(mut b: Bits, data: [u8], width: u64) -> u64 fails { AacError } {
+    if width == 0 { return 0 }
+    let v = bits_window(b, data) >> (64 - width)
+    skip_bits(mut b, width)?
+    v
+}
+
+@inline
+priv fn read_flag(mut b: Bits, data: [u8]) -> bool fails { AacError } { read_bits(mut b, data, 1)? == 1 }
+
+priv fn align_bits(mut b: Bits) fails { AacError } { skip_bits(mut b, (8 - (b.pos & 7)) & 7)? }
+
+priv const ROOT_BITS: u64 = 9
+priv const SUBTABLE: u32 = 1u32 << 31
+
+priv struct Huffman { table: Vec<u32>, base: [u64; 13] }
+
+priv fn add_book(mut table: Vec<u32>, lens: [u8], codes: [u32], values: Vec<u32>) -> u64 {
+    let base = table.len()
+    for _ in 0..(1u64 << ROOT_BITS) { table.push(0) }
+    let longest: Vec<u64> = Vec.filled(1u64 << ROOT_BITS, 0)
+    for i in 0..lens.len() {
+        let len = lens[i].to_u64()
+        if len > ROOT_BITS {
+            let root = (codes[i] >> (len - ROOT_BITS).to_u32()).to_u64()
+            longest[root] = std.num.max(longest[root], len - ROOT_BITS)
+        }
+    }
+    for root in 0..longest.len() {
+        if longest[root] == 0 { continue }
+        table[base + root] = SUBTABLE | (table.len().to_u32() << 8) | longest[root].to_u32()
+        for _ in 0..(1u64 << longest[root]) { table.push(0) }
+    }
+    for i in 0..lens.len() {
+        let len = lens[i].to_u64()
+        let code = codes[i].to_u64()
+        let start = base
+        let width = ROOT_BITS
+        let rest = len
+        if len > ROOT_BITS {
+            rest = len - ROOT_BITS
+            let sub = table[base + (code >> rest)]
+            start = ((sub & 0x7fff_ffff) >> 8).to_u64()
+            width = (sub & 255).to_u64()
+            code = code & ((1u64 << rest) - 1)
+        }
+        let first = start + (code << (width - rest))
+        for k in 0..(1u64 << (width - rest)) { table[first + k] = (values[i] << 8) | lens[i].to_u32() }
+    }
+    base
+}
+
+priv fn packed_tuples(count: u64, dims: u64, base: u64, signed: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let rest = i
+        let packed: u32 = 0
+        for _ in 0..dims {
+            let digit = (rest % base).to_u32()
+            if signed { digit = digit + 16 - (base / 2).to_u32() }
+            packed = (packed << 5) | digit
+            rest = rest / base
+        }
+        out.push(packed)
+    }
+    out
+}
+
+priv fn build_huffman() -> Huffman {
+    let t: Vec<u32> = []
+    let base: [u64; 13] = [0; 13]
+    base[1] = add_book(mut t, BOOK1_LENS, BOOK1_CODES, packed_tuples(81, 4, 3, true))
+    base[2] = add_book(mut t, BOOK2_LENS, BOOK2_CODES, packed_tuples(81, 4, 3, true))
+    base[3] = add_book(mut t, BOOK3_LENS, BOOK3_CODES, packed_tuples(81, 4, 3, false))
+    base[4] = add_book(mut t, BOOK4_LENS, BOOK4_CODES, packed_tuples(81, 4, 3, false))
+    base[5] = add_book(mut t, BOOK5_LENS, BOOK5_CODES, packed_tuples(81, 2, 9, true))
+    base[6] = add_book(mut t, BOOK6_LENS, BOOK6_CODES, packed_tuples(81, 2, 9, true))
+    base[7] = add_book(mut t, BOOK7_LENS, BOOK7_CODES, packed_tuples(64, 2, 8, false))
+    base[8] = add_book(mut t, BOOK8_LENS, BOOK8_CODES, packed_tuples(64, 2, 8, false))
+    base[9] = add_book(mut t, BOOK9_LENS, BOOK9_CODES, packed_tuples(169, 2, 13, false))
+    base[10] = add_book(mut t, BOOK10_LENS, BOOK10_CODES, packed_tuples(169, 2, 13, false))
+    base[11] = add_book(mut t, BOOK11_LENS, BOOK11_CODES, packed_tuples(289, 2, 17, false))
+    base[SCALE_BOOK] = add_book(mut t, SCALE_LENS, SCALE_CODES, [i.to_u32() for i in 0..121])
+    Huffman { table: t, base }
+}
+
+priv const SCALE_BOOK: u64 = 12
+
+@inline
+priv fn huffman_entry(table: [u32], base: u64, window: u64) -> u32 {
+    let e = table[base + (window >> (64 - ROOT_BITS))]
+    if e & SUBTABLE == 0 { return e }
+    let at = ((e & 0x7fff_ffff) >> 8).to_u64()
+    table[at + ((window << ROOT_BITS) >> (64 - (e & 255).to_u64()))]
+}
+
+priv fn read_step(mut b: Bits, data: [u8], h: Huffman) -> i64 fails { AacError } {
+    let e = huffman_entry(h.table, h.base[SCALE_BOOK], bits_window(b, data))
+    skip_bits(mut b, (e & 255).to_u64())?
+    (e >> 8).to_i64() - 60
+}
+
+priv fn read_coefficients(
+    mut b: Bits, data: [u8], h: Huffman, book: u64, mut out: [i32],
+) fails { AacError } {
+    let dims: u64 = if book <= 4 { 4 } else { 2 }
+    let signed = book == 1 || book == 2 || book == 5 || book == 6
+    let base = h.base[book]
+    let at: u64 = 0
+    while at < out.len() {
+        let w = bits_window(b, data)
+        let e = huffman_entry(h.table, base, w)
+        let used = (e & 255).to_u64()
+        w = w << used
+        let packed = e >> 8
+        for i in 0..dims {
+            let v = (packed & 31).to_i32()
+            packed = packed >> 5
+            if signed {
+                v -= 16
+            } else if v != 0 {
+                if w >> 63 == 1 { v = -v }
+                w = w << 1
+                used += 1
+            }
+            out[at + i] = v
+        }
+        if book == 11 {
+            for i in 0..2 {
+                let v = out[at + i]
+                if v != 16 && v != -16 { continue }
+                let ones = std.u64.leading_zeros(w ^ std.u64.MAX)
+                if ones > 8 { fail .Malformed }
+                w = w << (ones + 1)
+                let size = (1i32 << (ones + 4).to_i32()) + (w >> (60 - ones)).to_i32()
+                w = w << (ones + 4)
+                used += ones * 2 + 5
+                out[at + i] = if v < 0 { -size } else { size }
+            }
+        }
+        skip_bits(mut b, used)?
+        at += dims
+    }
+}

@@ -1,0 +1,68 @@
+namespace core
+
+test "navigation pushes the route left and back returns to it" {
+    let s = Shell {}
+    assert s.route == .Home && !s.can_go_back()
+    s.apply(.Go(.Albums))
+    s.apply(.Go(.Albums))
+    s.apply(.Go(.Search))
+    assert s.route == .Search
+    s.apply(.Back)
+    assert s.route == .Albums
+    s.apply(.Back)
+    assert s.route == .Home
+    s.apply(.Back)
+    assert s.route == .Home && !s.can_go_back()
+}
+
+test "artist routes parse and their title never names the artist" {
+    assert desk.parse(["open", "artists"])? == .Go(.Artists)
+    assert desk.parse(["open", "artist:r.1"])? == .Go(.Artist("r.1"))
+    assert title(.Artist("r.1")) == "Artist"
+}
+
+test "the back stack keeps only the latest routes" {
+    let s = Shell {}
+    for i in 0..BACK_LIMIT * 2 { s.apply(.Go(if i % 2 == 0 { .Albums } else { .Songs })) }
+    let backs: u64 = 0
+    while s.can_go_back() && backs <= BACK_LIMIT {
+        s.apply(.Back)
+        backs += 1
+    }
+    assert backs == BACK_LIMIT && s.route == .Songs
+}
+
+test "a scroll waits in the shell until a route change or back drops it" {
+    assert lists(.Playlist("p.1")) && !lists(.Playlist("pl.u-1"))
+    assert lists(.Album("l.1")) && !lists(.Album("1440"))
+    let s = Shell {}
+    for leave in [Nav.Go(.Songs), Nav.Back] {
+        s.apply(.Scroll(.End))
+        assert s.scroll == .Some(.End)
+        s.apply(leave)
+        assert s.scroll.is_none()
+    }
+}
+
+test "the queue toggles and focus search opens search wanting focus" {
+    let s = Shell {}
+    s.apply(.ToggleQueue)
+    assert s.queue_open
+    s.apply(.ToggleQueue)
+    assert !s.queue_open
+    s.apply(.FocusSearch)
+    assert s.route == .Search && s.focus_search
+    s.apply(.Back)
+    assert s.route == .Home
+}
+
+test "the drawer toggles and any route change closes it" {
+    let s = Shell {}
+    s.apply(.ToggleDrawer)
+    assert s.drawer_open
+    s.apply(.Go(.Songs))
+    assert !s.drawer_open
+    s.apply(.ToggleDrawer)
+    s.apply(.Go(.Songs))
+    assert !s.drawer_open
+}

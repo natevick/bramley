@@ -1,0 +1,477 @@
+namespace js
+
+struct Hub { accepted: u64 = 0, stopping: bool = false, log: Vec<str> = [], answered: Vec<u64> = [], hung_up: u64 = 0 }
+
+priv const FRESH: str = "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=600\r\nContent-Length: 7\r\n\r\n#EXTM3U"
+priv const SCRIPT: str = "globalThis.loaded = ['whole', 'script'];"
+
+priv fn reply_to(head: str) -> str {
+    if head.contains(" /a.js ") { return "HTTP/1.1 200 OK\r\nContent-Length: ${SCRIPT.len()}\r\n\r\n$SCRIPT" }
+    if head.contains(" /missing.js ") { return "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\nx" }
+    if head.contains(" /list.m3u8 ") { return FRESH }
+    if head.contains(" /json ") { return "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Two: a\r\nX-Two: b\r\nContent-Length: 9\r\n\r\n{\"a\":[1]}" }
+    if head.contains(" /silent ") { return "" }
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+}
+
+priv fn length_of(head: str) -> u64 {
+    for line in head.lines() {
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("content-length:") { return std.num.parse_u64(low.replace("content-length:", "").trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn read_request(sock: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(rx)
+        let end = text.find("\r\n\r\n") ?? text.len()
+        if end < text.len() && text.len() >= end + 4 + length_of(text[0..end]) { return text }
+        if std.sys.Net.recv_upto(sock, mut rx, 65536)? == 0 { return "" }
+    }
+}
+
+priv fn talk(sock: std.os.Fd, conn: u64, hub: std.sync.Mutex<Hub>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let request = read_request(sock)?
+        if request.is_empty() {
+            hub.with { mut h => h.hung_up += 1 }
+            break
+        }
+        hub.with { mut h => h.log.push("conn$conn $request") }
+        if request.contains(" /list.m3u8 ") { std.sys.Clock.sleep(std.time.millis(150)) }
+        let reply = reply_to(request)
+        std.sys.Net.send(sock, reply)?
+        if !reply.is_empty() { hub.with { mut h => h.answered.push(std.sys.Clock.now()) } }
+    }
+}
+
+priv fn work(listener: std.os.Fd, hub: std.sync.Mutex<Hub>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let sock = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let (conn, stopping) = hub.with { mut h =>
+            h.accepted += 1
+            (h.accepted - 1, h.stopping)
+        }
+        let spoke: Result<(), std.sys.IoError> = if stopping { .Ok(()) } else { try talk(sock, conn, hub) }
+        std.sys.Net.close_quiet(move sock)
+        if stopping && spoke.is_ok() { break }
+    }
+}
+
+priv const WORKERS: u64 = 3
+
+priv fn serve(listener: std.os.Fd, hub: std.sync.Mutex<Hub>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let a = fork { work(listener, hub) }
+        let b = fork { work(listener, hub) }
+        let c = fork { work(listener, hub) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+priv fn stop(port: u16, hub: std.sync.Mutex<Hub>) needs { std.sys.Net } {
+    hub.with { mut h => h.stopping = true }
+    for _ in 0..WORKERS { knock(port) }
+}
+
+priv fn knock(port: u16) needs { std.sys.Net } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    match move sock {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+        .Err(_) => {}
+    }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn close_server(move hub: std.sync.Mutex<Hub>) -> Vec<str> {
+    let Hub { log, .. } = std.sync.Mutex.into_inner(move hub)
+    log
+}
+
+priv fn seen(log: [str], text: str) -> u64 {
+    let n: u64 = 0
+    for l in log { if l.contains(text) { n += 1 } }
+    n
+}
+
+priv const LOCAL: net.Options = net.Options { https_only: false }
+
+priv fn gone(hub: std.sync.Mutex<Hub>) -> u64 { hub.with { mut h => h.hung_up } }
+
+priv fn local_page() -> Page needs { Quick, OpSymbols, net.Curl, std.sys.Clock } fails { Error } { Page.new(PageOptions { net: LOCAL })? }
+
+priv const PRELUDE: str = "globalThis.log = []; globalThis.done = false; globalThis.L = x => log.push(x); globalThis.later = ms => new Promise(r => setTimeout(r, ms)); (async () => { BODY })().catch(e => L('threw:' + e)).finally(() => { done = true; });"
+
+priv fn run(mut p: Page, port: u16, body: str) -> str needs { Quick, net.Curl, std.sys.Clock } {
+    let started: Result<(), Error> = try p.run_script("test.js", PRELUDE.replace("BODY", body.replace("BASE", "http://127.0.0.1:$port")))
+    if started is .Err(e) { return e.text.clone() }
+    let start = std.sys.Clock.now()
+    while (p.engine.global("done") ?? .Null) != .Bool(true) {
+        if std.sys.Clock.now() - start > 10_000_000_000 { return "never finished" }
+        p.settle(5)
+    }
+    if (p.engine.eval("log.js", "log.join('|')") ?? .Null) is .Text(log) { log.clone() } else { "no log" }
+}
+
+priv fn started(mut p: Page, source: str) -> bool needs { Quick } {
+    let ran: Result<(), Error> = try p.run_script("start.js", source)
+    ran.is_ok()
+}
+
+priv const LOAD: str = "globalThis.outcome = null; const s = document.createElement('script'); s.src = 'URL'; s.onload = s.onerror = ev => { globalThis.outcome = ev.type; }; document.head.appendChild(s);"
+
+struct Loaded { log: ScriptLog, outcome: Value, loaded: Value }
+
+priv fn load_page(url: str, truncate: bool) -> Loaded needs { Quick, OpSymbols, net.Curl, std.sys.Clock } fails { Error } {
+    let p = Page.new(PageOptions { net: LOCAL, truncate_scripts: truncate })?
+    defer Page.free(move p)
+    p.run_script("load.js", LOAD.replace("URL", url))?
+    p.settle(2000)
+    let log = p.scripts()
+    if log.len() != 1 { fail Error { text: "${log.len()} scripts were logged", stack: "" } }
+    Loaded { log: log[0].clone(), outcome: p.engine.global("outcome")?, loaded: p.engine.global("loaded")? }
+}
+
+test "scripts are hashed as fetched and truncation happens in memory only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let whole = "7bc9f8a048f0e862488c6ab3c26eb8c19118f79f836608d914c71467892e01dc"
+            let url = "http://127.0.0.1:$port/a.js"
+            let whole_run = try load_page(url, false)
+            let cut_run = try load_page(url, true)
+            let missing_run = try load_page("http://127.0.0.1:$port/missing.js", false)
+            assert whole_run.is_ok() && cut_run.is_ok() && missing_run.is_ok()
+            if whole_run is .Ok(w) {
+                assert w.log.url == url && w.log.fetched_sha256 == whole && w.log.fetched_bytes == SCRIPT.len()
+                assert w.log.evaluated_bytes == SCRIPT.len() && w.log.evaluated_sha256 == whole
+                assert w.outcome == .Text("load") && w.loaded == .Object
+            }
+            if cut_run is .Ok(c) {
+                assert c.log.fetched_sha256 == whole && c.log.fetched_bytes == SCRIPT.len()
+                assert c.log.evaluated_bytes == SCRIPT.len() / 2 && c.log.evaluated_sha256 != whole
+                assert c.outcome == .Text("error") && c.loaded == .Undefined
+            }
+            if missing_run is .Ok(m) { assert m.log.error == "HTTP 404" && m.log.fetched_bytes == 0 && m.outcome == .Text("error") }
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 3
+        assert seen(log, "\r\nUser-Agent: ${net.user_agent()}\r\n") == 3
+    }
+}
+
+test "fetch and XHR drop forbidden headers before they leave the process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let headers = "{ Origin: 'https://music.apple.com', 'User-Agent': 'Mozilla/5.0 Chrome/141', Referer: 'https://music.apple.com/', Cookie: 'itre=1', 'Sec-Fetch-Site': 'same-site', 'X-Kept': '1' }"
+            let script = "const headers = HEADERS; L('fetch:' + (await fetch('BASE/', { headers })).status); const xhr = new XMLHttpRequest(); xhr.open('GET', 'BASE/'); for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v); await new Promise(r => { xhr.onloadend = r; xhr.send(); }); L('xhr:' + xhr.status);"
+            assert run(mut p, port, script.replace("HEADERS", headers)) == "fetch:200|xhr:200"
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 2
+        for request in log {
+            let low = std.text.ascii_lower_str(request)
+            assert low.contains("\r\nx-kept: 1\r\n")
+            for leaked in ["origin:", "referer:", "cookie:", "sec-fetch-site", "music.apple.com", "mozilla", "chrome"] { assert !low.contains(leaked) }
+        }
+    }
+}
+
+test "sequential fetches to one host reuse one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            assert run(mut p, port, "for (let i = 0; i < 3; i++) L(await (await fetch('BASE/' + i)).text());") == "ok|ok|ok"
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert seen(log, "conn0 ") == 3 && log.len() == 3
+    }
+}
+
+test "concurrent identical cacheable fetches share one request and no-store makes its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let script = "const url = 'BASE/list.m3u8'; const bodies = await Promise.all([fetch(url), fetch(url)].map(p => p.then(r => r.text()))); L(bodies.join(',')); L(await (await fetch(url, { cache: 'no-store' })).text());"
+            assert run(mut p, port, script) == "#EXTM3U,#EXTM3U|#EXTM3U"
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 2
+    }
+}
+
+priv fn fresh_page_run(port: u16, body: str) -> str needs { Quick, OpSymbols, net.Curl, std.sys.Clock } {
+    let made: Result<Page, Error> = try local_page()
+    match move made {
+        .Ok(p) => {
+            let log = run(mut p, port, body)
+            Page.free(move p)
+            log
+        }
+        .Err(e) => e.text.clone()
+    }
+}
+
+test "a new page starts with an empty HTTP cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            assert fresh_page_run(port, "L(await (await fetch('BASE/list.m3u8')).text()); L(await (await fetch('BASE/list.m3u8')).text());") == "#EXTM3U|#EXTM3U"
+            assert fresh_page_run(port, "L(await (await fetch('BASE/list.m3u8')).text());") == "#EXTM3U"
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 2
+    }
+}
+
+test "fetch and XHR carry methods, bodies, statuses and headers both ways" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let script = "const r = await fetch('BASE/json', { method: 'POST', body: 'a=b', headers: { 'Content-Type': 'text/x' } }); L(r.status + r.statusText + r.headers.get('x-two') + r.url.endsWith('/json') + JSON.stringify(await r.json())); const x = new XMLHttpRequest(); x.open('PUT', 'BASE/json'); x.responseType = 'arraybuffer'; await new Promise(d => { x.onloadend = d; x.send(new Uint8Array([104, 105])); }); L(x.status + ':' + x.response.byteLength + ':' + x.getResponseHeader('X-Two')); await fetch('ftp://127.0.0.1/').catch(e => L(e.name));"
+            assert run(mut p, port, script) == "201Createda, btrue{\"a\":[1]}|201:9:a, b|TypeError"
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 2
+        assert log[0].contains("POST /json ") && log[0].contains("content-type: text/x\r\n") && log[0].ends_with("\r\n\r\na=b")
+        assert log[1].contains("PUT /json ") && log[1].ends_with("\r\n\r\nhi")
+    }
+}
+
+test "a request in flight keeps the page polling until it lands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            assert started(mut p, "fetch('http://127.0.0.1:$port/list.m3u8').then(r => { globalThis.got = r.status; });")
+            for _ in 0..5 { assert p.tick() is .Some(wait) && wait <= 5.0 }
+            p.settle(5000)
+            assert (p.engine.global("got") ?? .Null) == .Number(200.0)
+            assert p.tick().is_none()
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 1
+    }
+}
+
+test "an aborted request does not keep the page polling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            assert started(mut p, "globalThis.ac = new AbortController(); fetch('http://127.0.0.1:$port/silent', { signal: ac.signal }).catch(e => { globalThis.why = e.name; });")
+            for _ in 0..5 { assert p.tick().is_some() }
+            assert started(mut p, "ac.abort();")
+            assert p.tick().is_none()
+            assert (p.engine.global("why") ?? .Null) == .Text("AbortError")
+            for _ in 0..2000 {
+                if gone(hub) == 1 { break }
+                p.line.wait(1)
+            }
+            assert gone(hub) == 1
+            let script = "const x = new XMLHttpRequest(); x.open('GET', 'BASE/silent'); x.timeout = 50; await new Promise(d => { x.ontimeout = () => { L('timeout'); d(); }; x.send(); });"
+            assert run(mut p, port, script) == "timeout"
+            assert p.tick().is_none()
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert seen(log, "/silent ") <= 2
+    }
+}
+
+test "a task queued by one completion runs before the next completion is dispatched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            assert started(mut p, "globalThis.log = []; let fired = false, first = true; const landed = () => { if (first) { first = false; fetch('data:,x').then(() => { fired = true; }); log.push('first'); } else log.push('second saw the task: ' + fired); }; for (const path of ['a', 'b']) fetch('http://127.0.0.1:$port/' + path).then(landed);")
+            let _ = p.tick()
+            let both: Vec<net.Response> = []
+            for _ in 0..2000 {
+                if both.len() == 2 { break }
+                both.append_move(p.line.receive())
+                p.line.wait(5)
+            }
+            assert both.len() == 2
+            deliver_all(mut p, move both)
+            p.settle(2000)
+            assert (p.engine.eval("log.js", "log.join('|')") ?? .Null) == .Text("first|second saw the task: true")
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move hub)
+        assert log.len() == 2
+    }
+}
+
+priv const BLOCK: str = "const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); }; setTimeout(() => { BODY; globalThis.blocked = true; }, 0);"
+priv const MS: u64 = 1_000_000
+
+priv fn block(mut p: Page, port: u16, body: str) -> Option<u64> needs { Quick, net.Curl, std.sys.Clock } {
+    if !started(mut p, BLOCK.replace("BODY", body.replace("BASE", "http://127.0.0.1:$port"))) { return .None }
+    for _ in 0..1000 {
+        let began = std.sys.Clock.now()
+        let _ = p.tick()
+        if (p.engine.global("blocked") ?? .Null) == .Bool(true) { return .Some(began) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+priv fn first_answer(hub: std.sync.Mutex<Hub>) -> u64 { hub.with { mut h => if h.answered.is_empty() { std.u64.MAX } else { h.answered[0] } } }
+
+test "a request is answered while the engine thread is still blocked in the tick that made it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let began = block(mut p, port, "fetch('BASE/').then(r => { globalThis.got = r.status; }); spin(200)")
+            let answered = first_answer(hub)
+            let early = p.engine.global("got") ?? .Null
+            p.settle(2000)
+            let got = p.engine.global("got") ?? .Null
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+            assert began is .Some(t) && answered < t + 200 * MS
+            assert early == .Undefined
+            assert got == .Number(200.0)
+        }
+        assert close_server(move hub).len() == 1
+    }
+}
+
+test "a reply that lands before its request is aborted in the same tick is never delivered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let began = block(mut p, port, "const ac = new AbortController(); fetch('BASE/', { signal: ac.signal }).then(() => { globalThis.why = 'delivered'; }, e => { globalThis.why = e.name; }); spin(100); ac.abort(); spin(100)")
+            let answered = first_answer(hub)
+            let waiting = p.in_flight()
+            for _ in 0..20 {
+                let _ = p.tick()
+                p.line.wait(5)
+            }
+            let why = p.engine.global("why") ?? .Null
+            let bytes = p.http().bytes
+            Page.free(move p)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+            assert began is .Some(t) && answered < t + 100 * MS
+            assert waiting == 0 && bytes == 0
+            assert why == .Text("AbortError")
+        }
+        assert close_server(move hub).len() == 1
+    }
+}
+
+test "a page closes at once with a request in flight and hangs up on the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Quick, OpSymbols, net.Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        defer std.sys.Net.close_quiet(move listener)
+        let p = local_page()?
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, hub) }
+            let began = block(mut p, port, "fetch('BASE/silent'); fetch('BASE/silent'); fetch('BASE/silent', { cache: 'no-store' }); spin(100)")
+            let asked = hub.with { mut h => h.log.len() }
+            let closing = std.sys.Clock.now()
+            Page.free(move p)
+            let took = std.sys.Clock.now() - closing
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+            assert began.is_some() && asked == 2
+            assert took < 500 * MS
+        }
+        assert seen(close_server(move hub), "/silent ") == 2
+    }
+}
+
+test "closed pages leave no descriptors open" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        Page.free(local_page()?)
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _ in 0..5 { Page.free(local_page()?) }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+    }
+}

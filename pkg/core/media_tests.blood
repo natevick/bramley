@@ -1,0 +1,63 @@
+namespace core
+
+priv const BUS_CONF: str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path=SOCKET</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#
+
+priv const BUS: str = "/tmp/core-media-bus"
+
+priv fn started(program: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$BUS", "XDG_RUNTIME_DIR=$BUS", "DBUS_SESSION_BUS_ADDRESS=unix:path=$BUS/bus"])
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+}
+
+priv fn playerctl(args: [str]) -> str needs { std.sys.Process } {
+    let ran = try { std.sys.IoChild.close(started("playerctl", args)?)? } catch { std.sys.IoError { .. } => return "" }
+    ran.stdout.trim().clone()
+}
+
+priv fn bus_up() -> std.sys.IoChild needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree(BUS)
+    std.sys.Fs.create_dir_mode(BUS, 0o700)?
+    std.sys.write_text("$BUS/bus.conf", BUS_CONF.replace("SOCKET", "$BUS/bus"))?
+    let bus = started("dbus-daemon", ["--nofork", "--config-file=$BUS/bus.conf"])?
+    for _ in 0..500 {
+        if there("$BUS/bus") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    bus
+}
+
+test "desktop players see and control what plays, and nothing once signed out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.Some("unix:path=$BUS/bus")) } {
+        let bus = bus_up()?
+        defer std.sys.IoChild.abort(move bus)
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { title: .Some("Paper Lanterns"), item_id: .Some("7"), state: .Playing, applied: 99 })
+            assert until(mut c, mut s, h.bell, { _, _ => playerctl(["metadata", "title"]) == "Paper Lanterns" })
+            let _ = playerctl(["pause"])
+            assert until(mut c, mut s, h.bell, { _, _ => Deck.sent(0).contains(.Pause) })
+            c.sign_out(mut s)
+            assert until(mut c, mut s, h.bell, { _, _ => !playerctl(["--list-all"]).contains("bramley") })
+            c.playback.signed_in()
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(1, player.Snapshot { title: .Some("Copper Rain"), item_id: .Some("7"), state: .Playing, applied: 99 })
+            assert until(mut c, mut s, h.bell, { _, _ => playerctl(["metadata", "title"]) == "Copper Rain" })
+            c.media_keys(false)
+            assert until(mut c, mut s, h.bell, { _, _ => !playerctl(["--list-all"]).contains("bramley") })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}

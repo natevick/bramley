@@ -1,0 +1,265 @@
+namespace bramley
+
+pub const TAB: i32 = 9
+pub const ENTER: i32 = 13
+pub const ESCAPE: i32 = 27
+pub const KEY_L: i32 = 108
+pub const BRACKET: i32 = 91
+pub const SPACE: i32 = 32
+pub const BACKSPACE: i32 = 127
+pub const UP: i32 = 63232
+pub const DOWN: i32 = 63233
+pub const LEFT: i32 = 63234
+pub const RIGHT: i32 = 63235
+pub const HOME: i32 = 63273
+pub const END: i32 = 63275
+pub const PAGE_UP: i32 = 63276
+pub const PAGE_DOWN: i32 = 63277
+
+pub const PLAIN: u32 = 0
+pub const CTRL: u32 = 1
+pub const SHIFT: u32 = 2
+pub const ALT: u32 = 4
+pub const REPEAT: u32 = 16
+
+priv const MODS: u32 = 15
+priv const LETTERS: str = "hjklgG/"
+priv const DOUBLE_G_NS: u64 = 1_000_000_000
+pub const HELP_TITLE: str = "Keyboard shortcuts"
+
+@derive(Copy, Eq, Show)
+pub enum Gate { Always, WhenIdle, Once, Letters, OutsideField }
+
+@derive(Copy, Eq, Show)
+pub enum Do { Next, Previous, Seek(f64), Volume(i64), PlayNext, QueueAdd }
+
+@derive(Copy, Eq, Show)
+pub enum Intent { Region, Cursor, Dismiss, Activate, Back, Letters, Help, FocusSearch, Toggle, Do(Do) }
+
+@derive(Copy, Eq, Show)
+pub struct Chord { pub code: i32, pub mods: u32 = PLAIN }
+
+pub struct Binding {
+    pub keys: Vec<Chord>
+    pub text: str = ""
+    pub gate: Gate = .Always
+    pub intent: Intent
+    pub help: str
+}
+
+priv fn binding(code: i32, mods: u32, text: str, gate: Gate, intent: Intent, help: str) -> Binding {
+    Binding { keys: [Chord { code, mods }], text: text.clone(), gate, intent, help: help.clone() }
+}
+
+pub fn bindings(mac: bool) -> Vec<Binding> {
+    let all = every_binding(mac)
+    if mac { all.retain({ b => !(b.intent is .Do(.Volume(_))) }) }
+    all
+}
+
+priv fn every_binding(mac: bool) -> Vec<Binding> {
+    let moves: Vec<Chord> = [Chord { code } for code in [UP, DOWN, LEFT, RIGHT, HOME, END, PAGE_UP, PAGE_DOWN]]
+    [
+        Binding { keys: [Chord { code: TAB }, Chord { code: TAB, mods: SHIFT }], intent: .Region, help: "Next or previous region" },
+        Binding { keys: move moves, gate: .WhenIdle, intent: .Cursor, help: "Move the cursor" },
+        binding(ESCAPE, PLAIN, "", .WhenIdle, .Dismiss, "Leave, close or go back"),
+        binding(ENTER, PLAIN, "", .WhenIdle, .Activate, "Activate"),
+        binding(BACKSPACE, PLAIN, "", .WhenIdle, .Back, "Back"),
+        if mac { binding(BRACKET, CTRL, "", .WhenIdle, .Back, "Back") } else { binding(LEFT, ALT, "", .WhenIdle, .Back, "Back") },
+        binding(RIGHT, CTRL, ">", .Once, .Do(.Next), "Next track"),
+        binding(LEFT, CTRL, "<", .Once, .Do(.Previous), "Previous track"),
+        binding(RIGHT, SHIFT, "", .WhenIdle, .Do(.Seek(10.0)), "Position"),
+        binding(LEFT, SHIFT, "", .WhenIdle, .Do(.Seek(-10.0)), "Position"),
+        binding(UP, CTRL, "=", .WhenIdle, .Do(.Volume(5)), "Volume"),
+        binding(DOWN, CTRL, "-", .WhenIdle, .Do(.Volume(-5)), "Volume"),
+        Binding { keys: [], text: LETTERS, gate: .Letters, intent: .Letters, help: "Move like the arrows; g g and G go to the ends; / searches" },
+        binding(ENTER, SHIFT, "", .Once, .Do(.PlayNext), "Play next"),
+        binding(ENTER, CTRL, "", .Once, .Do(.QueueAdd), "Add to queue"),
+        binding(KEY_L, CTRL, "", .Always, .FocusSearch, "Focus search"),
+        binding(SPACE, PLAIN, "", .OutsideField, .Toggle, "Play or pause"),
+        Binding { keys: [], text: "?", gate: .WhenIdle, intent: .Help, help: "Show or hide this help" },
+    ]
+}
+
+pub fn shown(b: Binding) -> str {
+    match b.intent {
+        .Do(.Seek(by)) => if by > 0.0 { "Seek +10 s" } else { "Seek -10 s" },
+        .Do(.Volume(by)) => if by > 0 { "Volume +$by%" } else { "Volume $by%" },
+        _ => b.help.clone(),
+    }
+}
+
+priv fn key_name(code: i32) -> str {
+    match code {
+        TAB => "Tab",
+        ENTER => "Enter",
+        ESCAPE => "Esc",
+        SPACE => "Space",
+        BACKSPACE => "Backspace",
+        UP => "Up",
+        DOWN => "Down",
+        LEFT => "Left",
+        RIGHT => "Right",
+        HOME => "Home",
+        END => "End",
+        PAGE_UP => "PgUp",
+        PAGE_DOWN => "PgDn",
+        BRACKET => "[",
+        _ => "L",
+    }
+}
+
+pub fn chords(b: Binding, mac: bool) -> str {
+    let all: Vec<str> = []
+    for k in b.keys {
+        let mods = if k.mods == CTRL { if mac { "Cmd+" } else { "Ctrl+" } } else if k.mods == SHIFT { "Shift+" } else if k.mods == ALT { "Alt+" } else { "" }
+        all.push("$mods${key_name(k.code)}")
+    }
+    for i in 0..b.text.len() { all.push(b.text[i..i + 1].clone()) }
+    std.text.join(all, ", ")
+}
+
+pub fn Do.action(d: Do, shown: player.Snapshot, volume: u64, song: Option<str>) -> Option<player.Action> {
+    match d {
+        .Next => .Some(.Next),
+        .Previous => .Some(.Previous),
+        .Seek(by) => {
+            let end = shown.duration ?? 0.0
+            if !(end > 0.0) { return .None }
+            .Some(.Seek(std.f64.min(std.f64.max((shown.position ?? 0.0) + by, 0.0), end)))
+        }
+        .Volume(by) => {
+            let to = std.num.clamp(volume.to_i64() + by, 0, 100)
+            .Some(.Volume(to.to_f32() / 100.0))
+        }
+        .PlayNext => if song is .Some(id) { .Some(.PlayNext(id.clone())) } else { .None },
+        .QueueAdd => if song is .Some(id) { .Some(.QueueAdd(id.clone())) } else { .None },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place { pub field: bool = false, pub popup: bool = false, pub slider: bool = false, pub help: bool = false }
+
+pub struct Keys {
+    pub mac: bool = false
+    pub asked: Vec<Do> = []
+    pub nudges: Vec<i64> = []
+    pub help_by: f32 = 0.0
+    pub toggle: bool = false
+    pub focus_search: bool = false
+    pub leave_field: bool = false
+    pub close_popup: bool = false
+    pub typing_until: Option<u64> = .None
+    pub typed: str = ""
+    pub entered: bool = false
+    priv g_at: Option<u64> = .None
+}
+
+priv fn spelled(ch: i32) -> str { if ch > 32 && ch < 127 { std.text.from_scalar(ch.to_u32()) } else { "" } }
+
+priv fn hit(b: Binding, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == ui.engine.EV_TEXT {
+        let typed = spelled(ev.b)
+        return !typed.is_empty() && b.text.contains(typed)
+    }
+    for k in b.keys { if k.code == ev.a && k.mods == (ev.mods & MODS) { return true } }
+    false
+}
+
+priv fn open(b: Binding, at: Place, typing: bool) -> bool {
+    let idle = !at.field && !at.popup
+    match b.gate {
+        .Always => true,
+        .OutsideField => !at.field,
+        .WhenIdle | .Once => idle,
+        .Letters => idle && !typing,
+    }
+}
+
+priv fn Keys.letter(mut k: Keys, mut f: Focus, typed: str, now: u64) {
+    let pending = std.mem.replace(mut k.g_at, .None)
+    match typed {
+        "h" => f.push(.Left),
+        "j" => f.push(.Down),
+        "k" => f.push(.Up),
+        "l" => f.push(.Right),
+        "/" => f.push(.Search),
+        "G" => {
+            f.push(.Last)
+            f.push(.Bottom)
+        }
+        _ => {
+            if pending is .Some(at) && now - at <= DOUBLE_G_NS { f.push(.First) } else { k.g_at = .Some(now) }
+        }
+    }
+}
+
+priv fn help_scroll(ev: ui.engine.HostEvent) -> f32 {
+    if ev.kind == ui.engine.EV_TEXT {
+        return match spelled(ev.b) {
+            "j" => 40.0,
+            "k" => -40.0,
+            _ => 0.0,
+        }
+    }
+    match ev.a {
+        DOWN => 40.0,
+        UP => -40.0,
+        PAGE_DOWN => 200.0,
+        PAGE_UP => -200.0,
+        _ => 0.0,
+    }
+}
+
+priv fn Keys.held(mut k: Keys, mut f: Focus, at: Place, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_KEY || (ev.mods & MODS) != PLAIN { return false }
+    if ev.a != ESCAPE && Step.of(ev.a).is_none() { return false }
+    match ev.a {
+        LEFT => k.nudges.push(-1),
+        RIGHT => k.nudges.push(1),
+        ESCAPE => { if at.popup { k.close_popup = true } else { f.dim() } }
+        _ => {}
+    }
+    true
+}
+
+pub fn Keys.take(mut k: Keys, mut f: Focus, at: Place, ev: ui.engine.HostEvent, now: u64) -> bool {
+    if ev.kind == ui.engine.EV_KEY_UP { return !at.field }
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT { return false }
+    if (at.slider || at.popup) && !at.help && k.held(mut f, at, ev) { return true }
+    let repeating = (ev.mods & REPEAT) != 0
+    let typing = k.typing_until is .Some(until) && now <= until
+    for b in bindings(k.mac) {
+        if !open(b, at, typing) || !hit(b, ev) { continue }
+        if at.help {
+            if b.intent is .Dismiss || b.intent is .Help { f.push(.Help) }
+            k.help_by += help_scroll(ev)
+            return true
+        }
+        if repeating && (b.gate is .Once || b.gate is .OutsideField || b.intent is .Activate) { return true }
+        if at.field { k.leave_field = true }
+        match b.intent {
+            .Region => f.push(if (ev.mods & SHIFT) != 0 { .Prev } else { .Next }),
+            .Cursor => { if Step.of(ev.a) is .Some(step) { f.push(step) } }
+            .Dismiss => f.push(.Escape),
+            .Activate => f.push(.Activate),
+            .Back => f.push(.Back),
+            .Letters => k.letter(mut f, spelled(ev.b), now),
+            .Help => f.push(.Help),
+            .FocusSearch => k.focus_search = true,
+            .Toggle => k.toggle = true,
+            .Do(d) => k.asked.push(d),
+        }
+        return true
+    }
+    if !at.field {
+        if ev.kind == ui.engine.EV_TEXT && !at.popup && !at.help && (ev.mods & (CTRL | ALT)) == 0 && ev.b > 32 && ev.b != 127 { k.typed.push(std.text.from_scalar(ev.b.to_u32())) }
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY && (ev.a == ESCAPE || (ev.a == ENTER && (ev.mods & CTRL) == 0)) {
+        k.leave_field = true
+        k.entered = ev.a == ENTER
+        return true
+    }
+    ev.kind == ui.engine.EV_KEY && ev.a == ENTER
+}

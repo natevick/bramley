@@ -1,0 +1,153 @@
+namespace bramley
+
+pub const PASS_FLOOR_NS: u64 = 4_000_000
+pub const MEDIA_KEYS_FILE: str = "media-keys"
+priv const MAX_CAUSES: u64 = 32
+priv const FOREVER_MS: u64 = 3_600_000
+
+pub struct Counts { pub frames: u64 = 0, pub paced: u64 = 0, priv causes: Vec<(str, u64)> = [], priv began: Option<u64> = .None }
+
+pub fn pace(began: Option<u64>, now: u64, floor: u64) -> Option<u64> {
+    let .Some(was) = began else { return .None }
+    let left = std.u64.saturating_sub(floor, std.u64.saturating_sub(now, was))
+    if left == 0 { .None } else { .Some(left) }
+}
+
+pub fn Counts.cause(mut n: Counts, name: str) {
+    for row in mut n.causes {
+        if row.0 == name {
+            row.1 += 1
+            return
+        }
+    }
+    if n.causes.len() < MAX_CAUSES { n.causes.push((name.clone(), 1)) }
+}
+
+pub fn Counts.causes_json(n: Counts) -> str { "{${std.text.join(["${std.json.encode(row.0)}:${row.1}" for row in n.causes], ",")}}" }
+
+fn Counts.begin(mut n: Counts) needs { std.sys.Clock } {
+    if pace(n.began, std.sys.Clock.now(), PASS_FLOOR_NS) is .Some(wait) {
+        std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        n.paced += 1
+    }
+    n.began = .Some(std.sys.Clock.now())
+}
+
+fn Counts.tell(n: Counts, a: App, mut c: core.Core) needs { Shell } {
+    c.say("glRenderer", std.json.encode(renderer()))
+    c.say("texturesUploaded", "${a.art.live()}")
+    c.say("framesPainted", "${n.frames}")
+    c.say("passesPaced", "${n.paced}")
+    c.say("repaintCauses", n.causes_json())
+}
+
+pub fn media_keys_on(config: str) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(config, MEDIA_KEYS_FILE))
+    std.text.ascii_lower_str((read ?? "").trim()) != "off"
+}
+
+pub fn soonest_ms(now: u64, dues: [Option<u64>]) -> u64 {
+    let wait = FOREVER_MS
+    for due in dues { if due is .Some(at) { wait = std.num.min(wait, (std.u64.saturating_sub(at, now) + 999_999) / 1_000_000) } }
+    wait
+}
+
+fn App.hand_over(mut a: App, mut c: core.Core)
+    needs {
+        player.Spawner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio
+    } {
+    for action in std.mem.replace(mut a.actions, []) { c.act(mut a.screens, action) }
+    for ask in std.mem.replace(mut a.asks, []) {
+        match ask {
+            .SignIn => c.sign_in(),
+            .SignOut => c.sign_out(mut a.screens),
+            .Dismiss => c.dismiss_agent_notice(),
+        }
+    }
+}
+
+fn App.follow(mut a: App, c: core.Core, turn: core.Turn, scale: f32) needs { std.sys.Clock, std.sys.Fs } {
+    if a.model.signed_in != c.signed_in() { a.dirty = true }
+    a.model.signed_in = c.signed_in()
+    if !turn.repaint { return }
+    let was = a.sight(scale)
+    a.model.shown = c.shown()
+    a.model.started = c.started()
+    a.model.volume = c.volume()
+    a.model.banner = c.banner(a.screens)
+    a.model.notice = c.notice.clone()
+    a.model.warning = c.warning()
+    a.model.agent = c.agent_notice
+    if !turn.player_only || !was.same(a.sight(scale)) { a.dirty = true }
+}
+
+priv fn leave_to_core(_lane: core.Lane, mut _art: core.Art) {}
+
+priv struct Ears { bell: Option<ui.FdWake>, stop: Option<ui.FdWake> }
+
+priv fn Ears.close(move e: Ears) needs { ui.WindowHost } {
+    let Ears { bell, stop } = move e
+    if move bell is .Some(w) { w.close() }
+    if move stop is .Some(w) { w.close() }
+}
+
+pub fn renderer() -> Option<str> needs { Shell } {
+    let .Some(name) = Shell.renderer() else { return .None }
+    let text: Option<str> = try name.to_str()
+    if text is .Some(known) && !known.is_empty() { text } else { .None }
+}
+
+pub fn told_to_stop(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) }
+
+pub fn Screen.live(mut s: Screen, mut a: App, mut c: core.Core, mut theme: Theme, bell: player.Bell, signals: std.sys.SignalWatcher)
+    needs {
+        player.Spawner, player.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, Extra, Shell, ui.WindowHost
+    } {
+    let stop_fd: i32 = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    let ears = Ears { bell: s.sh.watch_fd(bell.fd), stop: s.sh.watch_fd(stop_fd) }
+    defer ears.close()
+    let n = Counts {}
+    let told = false
+    c.say("windowRect", "null")
+    loop {
+        n.begin()
+        let frames = n.frames
+        if told_to_stop(signals) { return }
+        let now = std.sys.Clock.now()
+        if theme.tick(now) {
+            s.recolour(mut a, theme.palette)
+            n.cause("theme")
+        }
+        if theme.warned && !told { std.sys.Stdio.eprintln("bramley: omarchy colors.toml is unreadable; using the normal theme") }
+        told = theme.warned
+        a.hand_over(mut c)
+        let turn = c.tick(mut a.screens, now)
+        if ears.bell is .Some(w) { let _ = w.rearm() }
+        if turn.raise { s.sh.set_visible(true) }
+        if turn.repaint { n.cause("app") }
+        a.follow(c, turn, scale_of(s.sh))
+        if a.due() is .Some(due) && now >= due {
+            a.dirty = true
+            n.cause("clock")
+        }
+        if a.dirty {
+            c.scaled(scale_of(s.sh))
+            s.show(mut a, now, from_grid, leave_to_core)
+            c.drawn(mut a.screens)
+            n.frames += 1
+        } else if s.w.wants_frame() {
+            s.repaint(a)
+            n.frames += 1
+            n.cause("animation")
+        }
+        n.tell(a, mut c)
+        if n.frames != frames { c.status_behind() }
+        let wish = Extra.after_pass(mut a, Moment { now, frames: n.frames })
+        for row in wish.say { c.say(row.0, row.1) }
+        if wish.stop { return }
+        let busy = a.dirty || s.w.wants_frame() || a.actions.len() > 0 || a.asks.len() > 0
+        let wait = if busy { 0 } else { soonest_ms(std.sys.Clock.now(), [c.next_due(a.screens), a.due(), theme.due(), wish.due]) }
+        if !s.listen(mut a, wait) { return }
+        if a.dirty { n.cause("input") }
+    }
+}

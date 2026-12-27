@@ -1,0 +1,6 @@
+namespace mac_pictures
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = [a.clone() for a in std.os.args()]
+    provide { bramley.Shell, ui.WindowHost } { bramley_dev.pictures(args) }
+}

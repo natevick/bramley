@@ -1,0 +1,241 @@
+namespace combined
+
+priv const LICENSE_URL: str = "https://proxy.uat.widevine.com/proxy?video_id=2015_tears&provider=widevine_test"
+priv const CENC: u32 = 0
+priv const LICENSE_REQUEST: u32 = 0
+priv const USABLE: u32 = 0
+priv const AHEAD_SECS: u64 = 5
+priv const WAIT_MS: u64 = 10_000
+priv const STOP_AFTER_SECS: u64 = 20
+
+@derive(Eq, Show)
+pub struct Error { pub text: str }
+
+@derive(Copy)
+pub struct Progress {
+    priv played: u64
+    priv protected_from: Option<u64>
+    priv clear_after: u64
+}
+
+pub fn Progress.new() -> Progress { Progress { played: 0, protected_from: .None, clear_after: 0 } }
+
+pub fn Progress.note_sample(mut p: Progress, protected: bool, at_frame: u64) {
+    if !protected && p.protected_from is .Some(_) { p.clear_after += 1 }
+    if protected && p.protected_from is .None { p.protected_from = .Some(at_frame) }
+}
+
+pub fn Progress.note_played(mut p: Progress, frames: u64) { p.played = frames }
+
+pub fn Progress.clear_after(p: Progress) -> u64 { p.clear_after }
+
+pub fn Progress.decrypted_heard(p: Progress) -> u64 {
+    if p.protected_from is .Some(from) && p.played > from { p.played - from } else { 0 }
+}
+
+pub fn Progress.heard_decrypted(p: Progress, rate: u64) -> bool { p.decrypted_heard() >= rate }
+
+@derive(Copy)
+priv struct Tally {
+    samples: u64 = 0
+    protected: u64 = 0
+    decrypted: u64 = 0
+    decoded: u64 = 0
+    written: u64 = 0
+    told: bool = false
+    stopped: bool = false
+}
+
+priv struct Track { init: media.TrackInit, protection: media.Protection, config: media.AacConfig }
+
+priv fn wait_for<T>(mut w: drm.Widevine, what: str, pick: drm.CdmEvent -> Option<T> from { pick }) -> T needs { drm.Cdm, std.sys.Clock } fails { Error } {
+    for _ in 0..WAIT_MS / 10 {
+        for e in w.poll() {
+            if e is .Reject { message, system_code, .. } { fail Error { text: "the CDM refused: $message ($system_code)" } }
+            if pick(e) is .Some(v) { return v }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail Error { text: "the CDM did not answer: $what" }
+}
+
+priv fn has_usable(keys: Vec<drm.KeyState>, kid: [u8]) -> bool {
+    for k in keys {
+        if k.status == USABLE && k.kid.view_of().eq(kid) { return true }
+    }
+    false
+}
+
+priv fn fetched<T>(move r: Result<T, drm.gate.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail Error { text: e.text.clone() }
+    }
+}
+
+priv fn license(mut w: drm.Widevine, pssh: [u8], kid: [u8]) -> bool needs { drm.Cdm, net.Curl, std.sys.Clock } fails { Error } {
+    w.create_session(1, CENC, pssh)
+    let (sid, body) = wait_for<(str, Vec<u8>)>(mut w, "a license request", { e =>
+        if e is .Message { sid, kind, body } && kind == LICENSE_REQUEST { .Some((sid.clone(), body.clone())) } else { .None }
+    })?
+    let answer = fetched<Vec<u8>>(try drm.gate.post(LICENSE_URL, body))?
+    w.update_session(2, sid, answer)
+    wait_for<bool>(mut w, "key status", { e =>
+        if e is .Keys { keys, .. } { .Some(has_usable(keys, kid)) } else { .None }
+    })?
+}
+
+priv fn read_track(b: [u8]) -> Track fails { Error } {
+    let .Some(moov) = media.find(b, 0, b.len(), ["moov"]) else { fail Error { text: "no moov box" } }
+    let init = media.parse_init(b, moov) catch { e => fail Error { text: "init segment: $e" } }
+    let .Some(protection) = init.protection.clone() else { fail Error { text: "the stream is not protected" } }
+    let d = media.Decoder.new(init.asc) catch { e => fail Error { text: "AudioSpecificConfig: $e" } }
+    Track { init, protection, config: d.config() }
+}
+
+priv fn read_samples(b: [u8], init: media.TrackInit) -> Vec<media.Sample> fails { Error } {
+    let budget = b.len()
+    let out: Vec<media.Sample> = []
+    for x in media.boxes(b, 0, b.len()) {
+        if x.is_type("moof") {
+            let more = media.parse_fragment(b, x, init, mut budget) catch { e => fail Error { text: "segment: $e" } }
+            out.append_move(move more)
+        }
+    }
+    out
+}
+
+priv fn to_pcm(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(samples.len())
+    for x in samples { out.push(std.num.clamp(std.f32.round(x * 32768.0), -32768.0, 32767.0).to_i16()) }
+    out
+}
+
+priv fn check_output(o: drm.Output) fails { Error } {
+    if o.failed() { fail Error { text: "the audio output failed" } }
+}
+
+priv fn tell(mut p: Progress, o: drm.Output, mut t: Tally, a: Options, rate: u64) needs { drm.Pulse, Heap, std.sys.Stdio } {
+    let played = o.played_frames()
+    p.note_played(played)
+    if !t.told && p.heard_decrypted(rate) {
+        t.told = true
+        if a.trim { std.sys.Stdio.eprintln("TRIM malloc_trim returned ${Heap.trim(0)}") }
+        std.sys.Stdio.eprintln("DECRYPTED SOUND PLAYING after ${played / rate} s, decrypted=${t.decrypted}")
+    }
+    if a.sabotage == .Stop && !t.stopped && t.told && p.decrypted_heard() >= STOP_AFTER_SECS * rate {
+        t.stopped = true
+        std.sys.Stdio.eprintln("SABOTAGE playback stops here, the window goes on")
+        o.set_paused(true)
+    }
+}
+
+priv fn play_segment(
+    b: [u8], track: Track, mut w: drm.Widevine, mut d: media.Decoder, o: drm.Output, mut p: Progress, a: Options, mut t: Tally, mut content: drm.Meter,
+) needs { drm.Cdm, drm.Pulse, Heap, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let clear: Vec<u8> = []
+    let pcm: Vec<f32> = []
+    let rate = track.config.sample_rate
+    for s in read_samples(b, track.init)? {
+        t.samples += 1
+        let pts_us = media.ticks_to_us(s.dts, track.init.timescale)
+        p.note_sample(s.enc is .Some(_), t.written)
+        if s.enc is .Some(enc) {
+            t.protected += 1
+            let sample = drm.EncryptedSample {
+                cbcs: track.protection.scheme == "cbcs", crypt: track.protection.crypt, skip: track.protection.skip
+                data: s.data.clone(), kid: track.protection.kid.clone(), iv: enc.iv.clone(), subsamples: enc.subsamples.clone(), pts_us
+            }
+            if w.decrypt(sample, mut clear) is .Done { t.decrypted += 1 }
+        } else {
+            clear = s.data.clone()
+        }
+        let frames = d.decode(clear, mut pcm) ?? 0
+        if frames == 0 { continue }
+        t.decoded += 1
+        t.written += frames
+        let samples = to_pcm(pcm)
+        for x in samples { content.push([x.to_f32() / 32768.0]) }
+        o.write(pts_us, rate, track.config.channels, move samples)
+        while t.written > o.played_frames() + AHEAD_SECS * rate.to_u64() {
+            check_output(o)?
+            let _ = w.poll()
+            tell(mut p, o, mut t, a, rate.to_u64())
+            if t.stopped { return }
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}
+
+priv fn finish(o: drm.Output) needs { drm.Pulse, std.sys.Clock } fails { Error } {
+    o.drain()
+    for _ in 0..(AHEAD_SECS + 10) * 50 {
+        check_output(o)?
+        if o.drained() { return }
+        std.time.sleep(std.time.millis(20))
+    }
+    fail Error { text: "the server never confirmed the drain" }
+}
+
+priv fn stream(a: Options, mut p: Progress, mut w: drm.Widevine, o: drm.Output) -> u64 needs { drm.Cdm, drm.Pulse, net.Curl, Heap, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let text = std.sys.Fs.read_text(a.playlist) catch {
+        std.sys.IoError { .. } => fail Error { text: "cannot read ${a.playlist}" }
+        std.Malformed { .. } => fail Error { text: "the playlist is not UTF-8" }
+    }
+    let list = drm.parse_playlist(text) catch { e => fail Error { text: "playlist: $e" } }
+    let track = read_track(fetched<Vec<u8>>(try drm.gate.get_range(list.init))?)?
+    let rate = track.config.sample_rate
+    let started = wait_for<bool>(mut w, "initialized", { e => if e is .Initialized(ok) { .Some(ok) } else { .None } })?
+    if !started { fail Error { text: "the CDM did not initialize" } }
+    let usable = license(mut w, list.pssh, track.protection.kid)?
+    let d = media.Decoder.new(track.init.asc) catch { e => fail Error { text: "AudioSpecificConfig: $e" } }
+    let t = Tally {}
+    let content = drm.Meter.new(rate.to_u64(), track.config.channels)
+    let queued = 0.0
+    let begun = std.sys.Clock.now()
+    for s in list.segments {
+        if queued >= a.seconds || t.decoded < t.samples || t.stopped { break }
+        let bytes = fetched<Vec<u8>>(try drm.gate.get_range(s.range))?
+        play_segment(bytes, track, mut w, mut d, o, mut p, a, mut t, mut content)?
+        queued += s.secs
+    }
+    if t.stopped {
+        while (std.sys.Clock.now() - begun).to_f64() < a.seconds * 1.0e9 { std.time.sleep(std.time.millis(100)) }
+    } else {
+        finish(o)?
+    }
+    let played = o.played_frames().to_f64() / rate.to_f64()
+    let decrypted_secs = (t.decrypted * 1024).to_f64() / rate.to_f64()
+    let checks = [
+        (usable, "a usable key for the stream's key id"),
+        (t.protected > 0 && t.decrypted == t.protected, "samples decrypted: ${t.decrypted} of ${t.protected} protected, $decrypted_secs s"),
+        (t.samples > 0 && t.decoded == t.samples, "samples decoded: ${t.decoded} of ${t.samples} (${t.samples - t.protected} were never encrypted)"),
+        (p.clear_after() == 0, "clear samples after the first protected one: ${p.clear_after()}"),
+        (!t.stopped && played >= a.seconds, "seconds played: $played"),
+    ]
+    let failed: u64 = 0
+    for c in checks {
+        if !c.0 { failed += 1 }
+        std.sys.Stdio.eprintln("${if c.0 { "PASS" } else { "FAIL" }} ${c.1}")
+    }
+    let r = content.report()
+    std.sys.Stdio.eprintln("CONTENT span_ms=${r.span_ms} gap_ms=${r.gap_ms} rms=${r.rms}")
+    std.sys.Stdio.eprintln("INFO underflows ${o.take_underflows()}")
+    failed
+}
+
+pub fn play(a: Options) -> u64 needs { drm.Cdm, drm.Pulse, drm.PulseCallbacks, net.Curl, Heap, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let p = Progress.new()
+    let w = drm.Widevine.create(a.cdm, false) catch { e => fail Error { text: e.text.clone() } }
+    defer drm.Widevine.close(move w)
+    let options = drm.OutputOptions { app_name: "bramley-gate-3", device: .Some(a.sink.clone()), server: .Some(a.server.clone()) }
+    let o = drm.Output.new(move options) catch { e => fail Error { text: e.text.clone() } }
+    defer drm.Output.free(move o)
+    scope {
+        let sound: std.tasks.Task<(), drm.AudioError> = fork { o.run()? }
+        let result = try stream(a, mut p, mut w, o)
+        o.stop()
+        if std.tasks.Task.join(move sound) is .Err(e) { fail Error { text: "audio: ${e.text}" } }
+        result?
+    }
+}

@@ -1,0 +1,242 @@
+namespace desk
+
+pub const DEVELOPER_TOKEN_URL: str = "https://natevick.github.io/bramley/developer-token.json"
+
+priv const MAX_BYTES: u64 = 65_536
+priv const MAX_TOKEN: u64 = 8_192
+priv const DAY_S: u64 = 86_400
+priv const RENEW_DAYS: u64 = 30
+priv const WARN_DAYS: u64 = 14
+priv const NS_PER_S: u64 = 1_000_000_000
+priv const REFETCH_NS: u64 = 60_000_000_000
+
+@derive(Eq)
+pub struct DeveloperTokenError { pub text: str }
+
+impl std.Show for DeveloperTokenError {
+    fn show(e: Self, mut s: str) { s.push(e.text) }
+}
+
+priv struct Published { token: std.Redacted<str>, exp: u64 }
+
+priv struct Health {
+    source: Option<str> = .None
+    days_left: Option<u64> = .None
+    warning: Option<str> = .None
+    error: Option<str> = .None
+}
+
+priv struct Attempts {
+    failures: u64 = 0
+    due: Option<u64> = .None
+    cause: str = ""
+    refetched: Option<u64> = .None
+}
+
+pub struct DeveloperToken {
+    priv url: Option<str>
+    priv cache_dir: str
+    priv config: str
+    priv attempts: Mutex<Attempts>
+    priv health: Mutex<Health>
+    priv native: bool
+    priv lent: Mutex<Option<str>>
+}
+
+pub fn DeveloperToken.new(url: Option<str>, cache_dir: str, config: str) -> DeveloperToken {
+    DeveloperToken {
+        url: url.clone(),
+        cache_dir: cache_dir.clone(),
+        config: config.clone(),
+        attempts: Mutex.new(Attempts {}),
+        health: Mutex.new(Health {}),
+        native: false,
+        lent: Mutex.new(.None),
+    }
+}
+
+pub fn DeveloperToken.musickit() -> DeveloperToken {
+    let d = DeveloperToken.new(.None, "", "")
+    d.native = true
+    d.health.with { mut health => health.source = .Some("musickit") }
+    d
+}
+
+priv fn DeveloperToken.borrow(d: DeveloperToken) -> std.Redacted<str> needs { Keyring } fails { DeveloperTokenError } {
+    let got = try Keyring.pair(false)
+    let why: Option<str> = match got {
+        .Ok(_) => .None
+        .Err(.NotAuthorized) | .Err(.Absent) => .Some(NOT_AUTHORIZED)
+        .Err(.StatusUnknown) => .Some(STATUS_UNKNOWN)
+        .Err(.Refused(text)) => .Some(text.clone())
+    }
+    d.health.with { mut health => health.error = if got is .Err(.Refused(text)) { Option<str>.Some(text.clone()) } else { Option<str>.None } }
+    if got is .Ok(pair) {
+        let token = pair.developer.expose().to_owned()
+        d.lent.with { mut lent => lent = .Some(token.clone()) }
+        return std.Redacted.new<str>(token)
+    }
+    fail DeveloperTokenError { text: why ?? NOT_AUTHORIZED }
+}
+
+pub fn DeveloperToken.forget(d: DeveloperToken) { d.lent.with { mut lent => lent = .None } }
+
+pub fn DeveloperToken.native(d: DeveloperToken) -> bool { d.native }
+
+pub fn DeveloperToken.system(url: str, config: str) -> DeveloperToken needs { std.sys.Env } {
+    DeveloperToken.new(.Some(url.clone()), api.cache_dir() ?? config.clone(), config)
+}
+
+pub fn DeveloperToken.close(move d: DeveloperToken) {
+    let DeveloperToken { url: _, cache_dir: _, config: _, attempts, health, native: _, lent } = move d
+    let _ = Mutex.into_inner(move lent)
+    let _ = Mutex.into_inner(move attempts)
+    let _ = Mutex.into_inner(move health)
+}
+
+priv fn unix_s() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / NS_PER_S }
+
+priv fn published_in(body: str) -> Option<Published> needs { std.sys.Clock } {
+    let v = json(body)
+    let .Some(token) = text_field(v, "token") else { return .None }
+    let .Some(exp) = whole_field(v, "exp") else { return .None }
+    if exp <= unix_s() || token.is_empty() || token.len() > MAX_TOKEN { return .None }
+    for i in 0..token.len() {
+        if token.byte(i) < '!' || token.byte(i) > '~' { return .None }
+    }
+    .Some(Published { token: std.Redacted.new<str>(token), exp })
+}
+
+priv fn DeveloperToken.cache_file(d: DeveloperToken) -> str { std.path.join(d.cache_dir, "developer-token.json") }
+
+priv fn DeveloperToken.cached(d: DeveloperToken) -> Option<Published> needs { std.sys.Fs, std.sys.Clock } {
+    let read: Option<str> = try std.sys.Fs.read_text(d.cache_file())
+    published_in(read ?? "")
+}
+
+priv fn host_of(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    if parsed is .Ok(u) { u.host.clone() } else { url.clone() }
+}
+
+priv fn DeveloperToken.fetch(d: DeveloperToken, url: str) -> Published needs { api.Http, std.sys.Fs, std.sys.Clock } fails { DeveloperTokenError } {
+    let request = api.Request {
+        method: "GET",
+        url: url.clone(),
+        headers: [],
+        body: [],
+        limits: api.Limits { connect_ms: 5_000, receive_ms: 10_000, total_ms: 10_000, max_body: MAX_BYTES },
+    }
+    let unreachable = "couldn't reach ${host_of(url)}"
+    let response = try { api.Http.send(request)? } catch {
+        api.HttpError.TooLarge => fail DeveloperTokenError { text: "the published token is too large" }
+        api.HttpError.Transport(cause) => fail DeveloperTokenError { text: "$unreachable: ${api.redact(cause, [])}" }
+    }
+    if response.status != 200 { fail DeveloperTokenError { text: "$unreachable: HTTP ${response.status}" } }
+    let found: Option<Published> = if response.body.len() > MAX_BYTES { .None } else { published_in(std.text.from_utf8_lossy(response.body)) }
+    let .Some(published) = found else { fail DeveloperTokenError { text: "the published token is malformed or expired" } }
+    try {
+        private_dirs(d.cache_dir)?
+        api.write_private(d.cache_file(), response.body)?
+    } catch { std.sys.IoError { kind, .. } => fail DeveloperTokenError { text: "the token cache could not be written: $kind" } }
+    published
+}
+
+priv fn DeveloperToken.note(d: DeveloperToken, source: str, found: Published, failed: Option<str>) -> std.Redacted<str> needs { std.sys.Clock } {
+    let days = std.u64.saturating_sub(found.exp, unix_s()) / DAY_S
+    let warning: Option<str> = match failed {
+        .Some(cause) => .Some("Bramley's developer token could not be renewed ($cause); $days days left"),
+        .None => if days < WARN_DAYS { Option.Some("Bramley's developer token expires in $days days") } else { Option.None },
+    }
+    d.health.with { mut health => health = Health { source: .Some(source.clone()), days_left: .Some(days), warning: warning.clone() } }
+    std.Redacted.new<str>(found.token.expose().to_owned())
+}
+
+priv fn backoff_s(failures: u64) -> u64 {
+    match failures {
+        1 => 5,
+        2 => 30,
+        _ => 60,
+    }
+}
+
+pub fn DeveloperToken.get(d: DeveloperToken) -> std.Redacted<str> needs { api.Http, Keyring, std.sys.Fs, std.sys.Clock } fails { DeveloperTokenError } {
+    if d.native { return d.borrow()? }
+    d.attempts.with { mut attempts =>
+        let cached = d.cached()
+        if cached is .Some(fresh) && fresh.exp >= unix_s() + RENEW_DAYS * DAY_S { return d.note("cache", fresh, .None) }
+        let now = std.sys.Clock.now()
+        let failed = "no address to fetch it from"
+        if d.url is .Some(url) {
+            if now >= (attempts.due ?? 0) {
+                match (try d.fetch(url)) {
+                    .Ok(fetched) => {
+                        attempts.due = .Some(now + backoff_s(3) * NS_PER_S)
+                        attempts.failures = 0
+                        attempts.cause = ""
+                        return d.note("fetched", fetched, .None)
+                    }
+                    .Err(e) => {
+                        attempts.failures += 1
+                        attempts.due = .Some(std.sys.Clock.now() + backoff_s(attempts.failures) * NS_PER_S)
+                        attempts.cause = e.text.clone()
+                    }
+                }
+            }
+            failed = attempts.cause.clone()
+        }
+        if cached is .Some(stale) { return d.note("cache", stale, .Some(failed)) }
+        if read_token(std.path.join(d.config, "developer-token")) is .Some(token) {
+            d.health.with { mut health => health = Health { source: .Some("config") } }
+            return token
+        }
+        let text = "Bramley's developer token is unavailable: $failed"
+        d.health.with { mut health => health.error = .Some(text.clone()) }
+        fail DeveloperTokenError { text }
+    }
+}
+
+pub fn DeveloperToken.wait(d: DeveloperToken, cancelled: () -> bool) -> std.Redacted<str> needs { api.Http, Keyring, std.sys.Fs, std.sys.Clock } fails { DeveloperTokenError } {
+    loop {
+        match (try d.get()) {
+            .Ok(token) => break token,
+            .Err(e) => if cancelled() { fail e },
+        }
+        std.sys.Clock.sleep(std.time.millis(1_000))
+    }
+}
+
+pub fn DeveloperToken.peek(d: DeveloperToken) -> Option<std.Redacted<str>> needs { std.sys.Fs, std.sys.Clock } {
+    if d.native {
+        let lent: Option<str> = d.lent.with { lent => lent.clone() }
+        return if lent is .Some(token) { .Some(std.Redacted.new<str>(token.clone())) } else { .None }
+    }
+    if d.cached() is .Some(found) { return .Some(std.Redacted.new<str>(found.token.expose().to_owned())) }
+    read_token(std.path.join(d.config, "developer-token"))
+}
+
+pub fn DeveloperToken.refetch(d: DeveloperToken, rejected: str) -> bool needs { api.Http, Keyring, std.sys.Fs, std.sys.Clock } {
+    if d.native { return Keyring.renew_pair(rejected) }
+    d.attempts.with { mut attempts =>
+        if d.cached() is .Some(held) && !held.token.eq_str(rejected) { return true }
+        let .Some(url) = d.url else { return false }
+        let now = std.sys.Clock.now()
+        let recent = attempts.refetched.is_some() && now - (attempts.refetched ?? 0) < REFETCH_NS
+        if recent { return false }
+        attempts.refetched = .Some(now)
+        match (try d.fetch(url)) {
+            .Ok(fetched) => !d.note("fetched", fetched, .None).eq_str(rejected),
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn DeveloperToken.status(d: DeveloperToken) -> str {
+    d.health.with { health =>
+        "{\"devTokenDaysLeft\":${std.json.encode(health.days_left)},\"devTokenSource\":${std.json.encode(health.source)},\"devTokenWarning\":${std.json.encode(health.warning)}}"
+    }
+}
+
+pub fn DeveloperToken.warning(d: DeveloperToken) -> Option<str> { d.health.with { health => health.warning.clone() } }
+
+pub fn DeveloperToken.missing(d: DeveloperToken) -> Option<str> { d.health.with { health => health.error.clone() } }

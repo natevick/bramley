@@ -1,0 +1,73 @@
+namespace media
+
+pub struct Frame {
+    pts_us: i64
+    dur_us: i64
+    data: Vec<u8>
+    enc: Option<SampleEnc>
+}
+
+pub fn Frame.end_us(f: Frame) -> i64 { f.pts_us.saturating_add(f.dur_us) }
+
+pub struct SourceBuffer {
+    pending: Vec<u8>
+    init: Option<TrackInit>
+    init_data: Vec<u8>
+    frames: Vec<Frame>
+}
+
+pub fn SourceBuffer.new() -> SourceBuffer {
+    SourceBuffer { pending: [], init: .None, init_data: [], frames: [] }
+}
+
+pub fn SourceBuffer.append(mut sb: SourceBuffer, more: [u8], offset_us: i64) -> bool fails { Mp4Error } {
+    let buf = std.mem.take(mut sb.pending)
+    buf.reserve(more.len())
+    for b in more { buf.push(b) }
+    let tops = boxes(buf, 0, complete_top_level(buf))
+    let budget = buf.len()
+    let consumed: u64 = 0
+    let saw_init = false
+    let i: u64 = 0
+    while i < tops.len() {
+        let b = tops[i]
+        if b.is_type("moov") {
+            let init = parse_init(buf, b)?
+            if init.pssh.len() > 0 { sb.init_data = init.pssh.clone() }
+            sb.init = .Some(init)
+            saw_init = true
+        } else if b.is_type("moof") {
+            if i + 1 >= tops.len() { break }
+            if tops[i + 1].is_type("mdat") {
+                let .Some(init) = sb.init.clone() else { fail .Missing("init segment") }
+                let frames: Vec<Frame> = []
+                for s in move parse_fragment(buf, b, init, mut budget)? {
+                    let Sample { dts, dur, data, enc } = move s
+                    frames.push(Frame {
+                        pts_us: ticks_to_us(dts, init.timescale).saturating_add(offset_us)
+                        dur_us: ticks_to_us(dur.to_i64(), init.timescale)
+                        data
+                        enc
+                    })
+                }
+                sb.insert(move frames)
+                consumed = tops[i + 1].end
+                i += 2
+                continue
+            }
+        }
+        consumed = b.end
+        i += 1
+    }
+    sb.pending = buf.view_of()[consumed..].to_vec()
+    saw_init
+}
+
+pub fn SourceBuffer.insert(mut sb: SourceBuffer, move frames: Vec<Frame>) {
+    if frames.len() == 0 { return }
+    let start = frames[0].pts_us
+    let end = frames[frames.len() - 1].end_us()
+    sb.frames.retain { f => f.pts_us < start || f.pts_us >= end }
+    for f in move frames { sb.frames.push(f) }
+    sb.frames.sort_by_key { f => f.pts_us }
+}

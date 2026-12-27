@@ -1,0 +1,174 @@
+namespace desk
+
+priv const MINUTE_NS: i64 = 60_000_000_000
+
+struct AppleState {
+    status: str = "authorized"
+    answer: str = "authorized"
+    refused: Option<str> = .None
+    asked: u64 = 0
+    issued: u64 = 0
+    fresh: u64 = 0
+    silent: bool = false
+}
+
+pub shareable service Apple {
+    fn set(status: str, answer: str)
+    fn refuse(why: Option<str>)
+    fn silence(on: bool)
+    fn asked() -> u64
+    fn issued() -> (u64, u64)
+    fn status() -> str
+}
+
+pub layer Native.Fake: Native, Apple {
+    let state: Shared<Mutex<AppleState>> = Shared.new_mutex<AppleState>(AppleState {})
+    fn access(ask: bool) -> Option<str> {
+        Shared.with_mutex(state, { s =>
+            if ask {
+                s.asked += 1
+                s.status = s.answer.clone()
+            }
+            if s.silent { Option<str>.None } else { .Some(s.status.clone()) }
+        })
+    }
+    fn issue(fresh: bool) -> Result<Pair, str> {
+        Shared.with_mutex(state, { s =>
+            s.issued += 1
+            if fresh { s.fresh += 1 }
+            if s.refused is .Some(why) { return .Err(why.clone()) }
+            .Ok(Pair { developer: hidden("dev-native-${s.fresh}"), user: hidden("user-native") })
+        })
+    }
+    fn set(status: str, answer: str) {
+        Shared.with_mutex(state, { s =>
+            s.status = status.clone()
+            s.answer = answer.clone()
+        })
+    }
+    fn refuse(why: Option<str>) { Shared.with_mutex(state, { s => s.refused = why.clone() }) }
+    fn silence(on: bool) { Shared.with_mutex(state, { s => s.silent = on }) }
+    fn asked() -> u64 { Shared.with_mutex(state, { s => s.asked }) }
+    fn issued() -> (u64, u64) { Shared.with_mutex(state, { s => (s.issued, s.fresh) }) }
+    fn status() -> str { Shared.with_mutex(state, { s => s.status.clone() }) }
+}
+
+layer NoNet: api.Http {
+    fn send(_request: api.Request) -> api.Response fails { api.HttpError } { fail .Transport("no network in this test") }
+}
+
+priv fn dev_text(got: Result<std.Redacted<str>, DeveloperTokenError>) -> str {
+    match got {
+        .Ok(token) => token.expose().to_owned()
+        .Err(e) => "failed: ${e.text}"
+    }
+}
+
+test "the Mac's sign-in comes from MusicKit and never touches the keyring or the disk" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Native.Fake, NoNet } { provide { Keyring.Native } {
+        let dir = std.r#test.TempDir.with_prefix("native")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("music-user-token")?, "old-file-token")?
+        let user = Credentials.new(.Some(.MusicKit), "bramley-test", dir.path())
+        defer Credentials.close(move user)
+        let developer = DeveloperToken.musickit()
+        defer DeveloperToken.close(move developer)
+        assert user.native() && developer.native() && user.storage() == .Some("musickit")
+        assert user.signed_in()? && Apple.issued() == (0, 0)
+        assert holds(try user.load(), "user-native") && dev_text(try developer.get()) == "dev-native-0"
+        assert Apple.issued() == (1, 0) && developer.peek() is .Some(held) && held.eq_str("dev-native-0")
+        assert developer.status().contains("\"devTokenSource\":\"musickit\"") && developer.missing().is_none()
+        assert developer.refetch("dev-native-0") && dev_text(try developer.get()) == "dev-native-1"
+        assert (try user.save(hidden("page-token"), { => true })) is .Err(.HeldByMacOs)
+        user.clear()?
+        developer.forget()
+        assert developer.peek().is_none()
+        let left = std.sys.Fs.list(dir.path())?
+        assert left.len() == 1 && std.sys.Fs.read_text(dir.join("music-user-token")?)? == "old-file-token"
+        assert holds(try user.load(), "user-native") && Apple.issued() == (3, 1)
+        assert Apple.asked() == 0
+    } } }
+}
+
+test "a signed-out Mac loads no token and is never asked by itself" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Native.Fake, NoNet } { provide { Keyring.Native } {
+        let user = Credentials.new(.Some(.MusicKit), "bramley-test", "/nowhere")
+        defer Credentials.close(move user)
+        let developer = DeveloperToken.musickit()
+        defer DeveloperToken.close(move developer)
+        for status in ["notDetermined", "denied", "restricted"] {
+            Apple.set(status, "authorized")
+            assert !user.signed_in()? && user.load()?.is_none()
+            assert dev_text(try developer.get()) == "failed: $NOT_AUTHORIZED" && developer.missing().is_none()
+        }
+        assert Apple.asked() == 0 && Apple.issued() == (0, 0) && Apple.status() == "restricted"
+        Apple.silence(true)
+        assert (try user.signed_in()) == .Err(.StatusUnknown) && (try user.load()) is .Err(.StatusUnknown)
+    } } }
+}
+
+test "asking macOS says where to allow Bramley when it is denied, and drops held tokens" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Native.Fake, NoNet } { provide { Keyring.Native } {
+        let user = Credentials.new(.Some(.MusicKit), "bramley-test", "/nowhere")
+        defer Credentials.close(move user)
+        assert user.load()?.is_some() && Apple.issued() == (1, 0)
+        Apple.set("notDetermined", "authorized")
+        assert user.request().is_none() && user.signed_in()?
+        assert user.load()?.is_some() && Apple.issued() == (2, 0)
+        Apple.set("notDetermined", "denied")
+        assert user.request() == .Some(ACCESS_DENIED) && ACCESS_DENIED.contains("System Settings") && !user.signed_in()?
+        Apple.set("notDetermined", "restricted")
+        assert user.request() == .Some(ACCESS_RESTRICTED)
+        Apple.set("notDetermined", "notDetermined")
+        assert user.request() == .Some(ACCESS_UNANSWERED)
+        Apple.silence(true)
+        assert user.request() == .Some(ACCESS_UNANSWERED) && Apple.asked() == 5
+    } } }
+}
+
+test "a token pair is held for an hour and a rejected one is renewed at most once a minute" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Native.Fake, NoNet } { provide { Keyring.Native } {
+        let developer = DeveloperToken.musickit()
+        defer DeveloperToken.close(move developer)
+        let _ = developer.get()?
+        std.sys.Clock.sleep(std.time.Duration { ns: 59 * MINUTE_NS })
+        let _ = developer.get()?
+        assert Apple.issued() == (1, 0)
+        std.sys.Clock.sleep(std.time.Duration { ns: MINUTE_NS })
+        let _ = developer.get()?
+        assert Apple.issued() == (2, 0)
+        assert developer.refetch("an older token") && Apple.issued() == (2, 0)
+        assert developer.refetch("dev-native-0") && Apple.issued() == (3, 1)
+        assert !developer.refetch("dev-native-1") && Apple.issued() == (3, 1)
+        std.sys.Clock.sleep(std.time.Duration { ns: MINUTE_NS })
+        assert developer.refetch("dev-native-1") && Apple.issued() == (4, 2)
+        assert dev_text(try developer.get()) == "dev-native-2"
+    } } }
+}
+
+test "tokens Apple refuses are reported once they matter and clear when they return" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Native.Fake, NoNet } { provide { Keyring.Native } {
+        let user = Credentials.new(.Some(.MusicKit), "bramley-test", "/nowhere")
+        defer Credentials.close(move user)
+        let developer = DeveloperToken.musickit()
+        defer DeveloperToken.close(move developer)
+        for (raw, shown) in [("MusicTokenRequestError: .privacyAcknowledgementRequired", PRIVACY_UNREAD), ("MusicTokenRequestError: .userNotSignedIn", MUSIC_SIGNED_OUT)] {
+            Apple.refuse(.Some(raw.clone()))
+            assert dev_text(try developer.get()) == "failed: $shown" && shown.contains("Music app") && developer.missing() == .Some(shown.clone())
+        }
+        Apple.refuse(.Some("MusicTokenRequestError: permission denied"))
+        assert user.signed_in()? && (try user.load()) is .Err(.NoTokens)
+        assert dev_text(try developer.get()) == "failed: MusicTokenRequestError: permission denied"
+        assert developer.missing() == .Some("MusicTokenRequestError: permission denied") && !developer.refetch("x")
+        Apple.refuse(.None)
+        assert dev_text(try developer.get()).starts_with("dev-native") && developer.missing().is_none()
+    } } }
+}
+
+test "a computer without MusicKit has no system sign-in" {
+    provide { std.sys.Host } { provide { Keyring.Fake } {
+        let user = Credentials.new(.Some(.Keyring), "bramley-test", "/nowhere")
+        defer Credentials.close(move user)
+        assert !user.native() && user.request() == .Some(ACCESS_UNANSWERED)
+    } }
+}

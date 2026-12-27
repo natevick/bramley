@@ -1,0 +1,191 @@
+namespace engine
+
+@derive(std.Json)
+pub struct MediaStatus {
+    pub currentTime: f64
+    pub maxCurrentTime: f64
+    pub outputPosition: Option<f64>
+    pub readyState: u32
+    pub paused: bool
+    pub seeking: bool
+    pub ended: bool
+    pub waitingForKey: bool
+    pub keysId: Option<u32>
+    pub rate: u32
+    pub channels: u64
+    pub clearSamples: u64
+    pub encryptedSamples: u64
+    pub decryptOk: u64
+    pub decryptFail: Map<str, u64>
+    pub decodedClearSeconds: f64
+    pub decodedDecryptedSeconds: f64
+    pub decodeErr: u64
+    pub keyWaits: u64
+    pub underruns: u64
+    pub seeks: u64
+    pub loops: u64
+    pub drainsAcked: u64
+    pub drainTimeouts: u64
+    pub sinkRestarts: u64
+    pub sentSeconds: f64
+    pub skippedSeconds: f64
+    pub outputUnderflows: u64
+}
+
+@derive(std.Json)
+pub struct ProtectionStatus { pub scheme: str, pub kid: str, pub ivSize: u64 }
+
+@derive(std.Json)
+pub struct InitStatus {
+    pub codec: str
+    pub timescale: u32
+    pub channels: u64
+    pub sampleRate: u32
+    pub protected: Option<ProtectionStatus>
+    pub psshBytes: u64
+}
+
+@derive(std.Json)
+pub struct BufferStatus {
+    pub mime: str
+    pub appendedBytes: u64
+    pub bytes: u64
+    pub evictedFrames: u64
+    pub frames: u64
+    pub buffered: Vec<Vec<f64>>
+    pub init: Option<InitStatus>
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct Live { pub medias: u64, pub mediaSources: u64, pub sourceBuffers: u64, pub cdms: u64 }
+
+@derive(std.Json)
+pub struct ScriptStatus {
+    pub url: str
+    pub fetchedBytes: u64
+    pub fetchedSha256: str
+    pub evaluatedBytes: u64
+    pub evaluatedSha256: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct AccessStatus { pub keySystem: str, pub requested: std.json.Value, pub granted: Option<Grant> }
+
+@derive(std.Json)
+pub struct Status {
+    pub elapsedSec: f64
+    pub opCounts: Map<str, u64>
+    pub live: Live
+    pub medias: Map<str, MediaStatus>
+    pub sourceBuffers: Map<str, BufferStatus>
+    pub cdm: Option<CdmStatus>
+    pub emeRequests: Vec<AccessStatus>
+    pub scripts: Vec<ScriptStatus>
+    pub http: js.HttpCounts
+    pub errors: Vec<str>
+    pub platform: std.json.Value
+}
+
+priv fn media_status(m: Media) -> MediaStatus {
+    let rate = if m.rate > 0 { m.rate.to_f64() } else { 48000.0 }
+    let fails: Map<str, u64> = Map.new()
+    for (code, n) in m.counters.decrypt_fail { fails.insert("$code", n) }
+    MediaStatus {
+        currentTime: secs_of(m.time_us())
+        maxCurrentTime: secs_of(m.max_time_us)
+        outputPosition: if m.output_position_us() is .Some(us) { .Some(secs_of(us)) } else { .None }
+        readyState: m.ready_state
+        paused: m.paused
+        seeking: m.seeking
+        ended: m.ended
+        waitingForKey: m.waiting_for_key
+        keysId: m.keys
+        rate: m.rate
+        channels: m.channels
+        clearSamples: m.counters.clear_samples
+        encryptedSamples: m.counters.encrypted_samples
+        decryptOk: m.counters.decrypt_ok
+        decryptFail: move fails
+        decodedClearSeconds: m.counters.decoded_clear_frames.to_f64() / rate
+        decodedDecryptedSeconds: m.counters.decoded_decrypted_frames.to_f64() / rate
+        decodeErr: m.counters.decode_err
+        keyWaits: m.counters.key_waits
+        underruns: m.counters.underruns
+        seeks: m.counters.seeks
+        loops: m.counters.loops
+        drainsAcked: m.counters.drains_acked
+        drainTimeouts: m.counters.drain_timeouts
+        sinkRestarts: m.counters.sink_restarts
+        sentSeconds: m.counters.sent_us.to_f64() / 1_000_000.0
+        skippedSeconds: m.counters.skipped_us.to_f64() / 1_000_000.0
+        outputUnderflows: m.counters.output_underflows
+    }
+}
+
+priv fn init_status(t: media.TrackInit) -> InitStatus {
+    let shown: Option<ProtectionStatus> = .None
+    if t.protection is .Some(p) {
+        shown = .Some(ProtectionStatus { scheme: p.scheme.clone(), kid: hex(p.kid), ivSize: p.iv_size })
+    }
+    InitStatus {
+        codec: t.codec.clone(), timescale: t.timescale, channels: t.channels.to_u64(), sampleRate: t.sample_rate
+        protected: move shown, psshBytes: t.pssh.len()
+    }
+}
+
+priv fn buffer_status(sb: SourceBuffer) -> BufferStatus {
+    let shown: Option<InitStatus> = .None
+    if sb.init is .Some(id) && sb.track(id) is .Some(t) { shown = .Some(init_status(t)) }
+    BufferStatus {
+        mime: sb.mime.clone(), appendedBytes: sb.appended_bytes, bytes: sb.bytes, evictedFrames: sb.evicted_frames
+        frames: sb.frames.len(), buffered: sb.ranges(), init: move shown
+    }
+}
+
+pub fn Engine.live(e: Engine) -> Live {
+    std.hot.with_box<Native, Live>(e.native) {
+        n => Live { medias: n.medias.len(), mediaSources: n.sources.len(), sourceBuffers: n.buffers.len(), cdms: n.keys.len() }
+    }
+}
+
+priv fn Engine.describe_cdm(e: Engine) -> Option<CdmStatus> needs { drm.Cdm } {
+    let (error, cdm) = std.hot.with_box<Native, (Option<str>, Option<Cdm>)>(e.native) {
+        n => (n.cdm_error.clone(), if n.keys.is_empty() { .None } else { .Some(n.keys[0].cdm) })
+    }
+    if error is .Some(text) { return .Some(CdmStatus { error: .Some(text.clone()) }) }
+    if cdm is .Some(c) { .Some(c.describe()) } else { .None }
+}
+
+pub fn Engine.status(mut e: Engine) -> Status needs { js.Quick, drm.Cdm, std.sys.Clock } {
+    let platform: std.json.Value = if e.page.platform("statusJson", []) is .Text(t) { std.json.Value.parse(t) ?? .Null } else { .Null }
+    let medias: Map<str, MediaStatus> = Map.new()
+    for (id, s) in std.hot.with_box<Native, Vec<(str, MediaStatus)>>(e.native, { n => [("${m.id}", media_status(m)) for m in n.medias] }) {
+        medias.insert(id.clone(), s.clone())
+    }
+    let buffers: Map<str, BufferStatus> = Map.new()
+    for (id, s) in std.hot.with_box<Native, Vec<(str, BufferStatus)>>(e.native, { n => [("${b.id}", buffer_status(b)) for b in n.buffers] }) {
+        buffers.insert(id.clone(), s.clone())
+    }
+    let access = std.hot.with_box<Native, Vec<EmeRequest>>(e.native) { n => n.eme_requests.clone() }
+    let scripts: Vec<ScriptStatus> = []
+    for s in e.page.scripts() {
+        scripts.push(ScriptStatus {
+            url: s.url.clone(), fetchedBytes: s.fetched_bytes, fetchedSha256: s.fetched_sha256.clone()
+            evaluatedBytes: s.evaluated_bytes, evaluatedSha256: s.evaluated_sha256.clone(), error: s.error.clone()
+        })
+    }
+    Status {
+        elapsedSec: (std.sys.Clock.now() - e.start).to_f64() / 1_000_000_000.0
+        opCounts: std.hot.with_box<Native, Map<str, u64>>(e.native) { n => n.op_counts.clone() }
+        live: e.live()
+        medias: move medias
+        sourceBuffers: move buffers
+        cdm: e.describe_cdm()
+        emeRequests: [AccessStatus { keySystem: a.key_system.clone(), requested: std.json.Value.parse(a.requested) ?? .Null, granted: a.granted.clone() } for a in access]
+        scripts: move scripts
+        http: e.page.http()
+        errors: e.page.failures()
+        platform: move platform
+    }
+}

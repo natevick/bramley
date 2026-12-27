@@ -1,0 +1,12 @@
+Package {
+    name: "app"
+    entry: "app.bramley.main"
+    deps: [
+        Dep { name: "api", source: .Path { path: "../api" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "desk", source: .Path { path: "../desk" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

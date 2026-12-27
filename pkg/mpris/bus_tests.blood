@@ -1,0 +1,298 @@
+namespace mpris
+
+priv const TOOL_NS: u64 = 20_000_000_000
+
+priv const CONF: str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path=SOCKET</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#
+
+priv linear struct Rig { root: str, bus: std.sys.IoChild }
+
+priv fn Rig.address(r: Rig) -> str { "unix:path=${r.root}/bus" }
+
+priv fn spawn(root: str, program: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "XDG_RUNTIME_DIR=$root", "DBUS_SESSION_BUS_ADDRESS=unix:path=$root/bus"])
+    std.sys.timeout(mut cmd, TOOL_NS)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+}
+
+priv fn Rig.up() -> Rig needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("mpris")
+    let root = "/tmp/mpris-$pid-${seed % 1_000_000_000}"
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    std.sys.write_text("$root/bus.conf", CONF.replace("SOCKET", "$root/bus"))?
+    let bus = spawn(root, "dbus-daemon", ["--nofork", "--config-file=$root/bus.conf"])?
+    errdefer std.sys.IoChild.abort(move bus)
+    for _ in 0..500 {
+        if std.sys.Fs.exists("$root/bus")? { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Rig { root, bus: move bus }
+}
+
+priv fn Rig.down(move r: Rig) needs { std.sys.Fs, std.sys.Process } {
+    let Rig { root, bus } = move r
+    std.sys.IoChild.abort(move bus)
+    let _ = try std.sys.Fs.remove_tree(root)
+}
+
+priv struct Told { code: u8, out: str, err: str }
+
+priv fn Rig.tool(r: Rig, program: str, args: [str]) -> Told needs { std.sys.Process } fails { std.sys.IoError } {
+    let done = std.sys.IoChild.close(spawn(r.root, program, args)?)?
+    Told { code: match done.status { .Code { code } => code, _ => 255 }, out: done.stdout.trim().clone(), err: done.stderr.trim().clone() }
+}
+
+priv fn Rig.ctl(r: Rig, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["--player=bramley"]
+    for a in args { all.push(a.clone()) }
+    let told = r.tool("playerctl", all)?
+    if told.code == 0 { told.out.clone() } else { "error: ${told.err}" }
+}
+
+priv fn Rig.gdbus(r: Rig, method: str, args: [str]) -> Told needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["call", "--session", "--timeout", "10", "--dest", NAME.clone(), "--object-path", PATH.clone(), "--method", method.clone()]
+    for a in args { all.push(a.clone()) }
+    r.tool("gdbus", all)?
+}
+
+priv fn Rig.dbus_send(r: Rig, method: str, args: [str]) -> Told needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["--session", "--print-reply", "--reply-timeout=10000", "--dest=$NAME", PATH.clone(), method.clone()]
+    for a in args { all.push(a.clone()) }
+    r.tool("dbus-send", all)?
+}
+
+priv fn Rig.listed(r: Rig) -> bool needs { std.sys.Process } fails { std.sys.IoError } { r.tool("playerctl", ["--list-all"])?.out.contains("bramley") }
+
+priv fn Rig.await_listed(r: Rig, want: bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        if r.listed()? == want { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn Rig.await_heard(r: Rig, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        let heard: Option<str> = try std.sys.Fs.read_text("${r.root}/heard")
+        if (heard ?? "").contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv struct Seat { notes: std.sync.Channel<Note>, wishes: Mutex<Vec<Wish>>, ended: Mutex<Option<Ended>> }
+
+priv fn Seat.new() -> Seat { Seat { notes: std.sync.Channel.new(0), wishes: Mutex.new([]), ended: Mutex.new(.None) } }
+
+priv fn Seat.close(move s: Seat) {
+    let Seat { notes, wishes, ended } = move s
+    std.sync.Channel.release(move notes)
+    let _ = Mutex.into_inner(move wishes)
+    let _ = Mutex.into_inner(move ended)
+}
+
+priv fn Seat.took(s: Seat, w: Wish) { s.wishes.with { mut held => held.push(w.clone()) } }
+
+priv fn Seat.sit(s: Seat, address: Option<str>) -> Ended needs { desk.BusPort, std.sys.Poll, std.sys.Stdio } {
+    let out = run(s.notes, address, true, { w => s.took(w) })
+    s.ended.with { mut e => e = .Some(out) }
+    out
+}
+
+priv fn Seat.await_end(s: Seat) -> Option<Ended> needs { std.sys.Clock } {
+    for _ in 0..500 {
+        let got = s.ended.with { mut e => e }
+        if got.is_some() { return got }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn Seat.show(s: Seat, shown: Shown) { let _ = s.notes.try_send(.Show(shown.clone())) }
+
+priv fn Seat.taken(s: Seat) -> Vec<Wish> {
+    s.wishes.with { mut held =>
+        let had = held.clone()
+        held.clear()
+        had
+    }
+}
+
+test "playerctl reads the status and presses play, pause and next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, desk.BusPort } {
+        let rig = Rig.up()?
+        defer Rig.down(move rig)
+        let seat = Seat.new()
+        defer Seat.close(move seat)
+        let at = rig.address()
+        scope {
+            let served = fork { seat.sit(.Some(at.clone())) }
+            defer std.tasks.Task.cancel(move served)
+            seat.show(playing())
+            assert rig.await_listed(true)?
+            assert rig.ctl(["status"])? == "Playing"
+            assert rig.ctl(["metadata", "--format", "{{artist}} - {{title}} - {{album}} - {{mpris:length}} - {{mpris:trackid}}"])? == "Queen - Bohemian Rhapsody - A Night at the Opera - 354000000 - '/bramley/track/1'"
+            assert rig.ctl(["metadata", "mpris:artUrl"])?.starts_with("error")
+            assert rig.ctl(["pause"])? == "" && seat.taken() == [.Do(.Pause)]
+            assert rig.ctl(["next"])? == "" && seat.taken() == [.Do(.Next)]
+            let paused = playing()
+            paused.snapshot.state = .Paused
+            seat.show(paused)
+            assert rig.ctl(["status"])? == "Paused"
+            assert rig.ctl(["play"])? == "" && seat.taken() == [.Do(.Play)]
+            assert rig.ctl(["play-pause"])? == "" && seat.taken() == [.Do(.Play)]
+            assert rig.ctl(["volume", "0.25"])? == "" && rig.ctl(["loop", "Track"])? == "" && rig.ctl(["shuffle", "On"])? == ""
+            assert seat.taken() == [.Do(.Volume(0.25)), .Do(.SetRepeat(.One)), .Do(.SetShuffle(true))]
+            assert rig.ctl(["position", "60"])? == "" && seat.taken() == [.Do(.Seek(60.0))]
+            let _ = seat.notes.try_send(.Stop)
+            assert seat.await_end() == .Some(.Stopped)
+        }
+    }
+}
+
+test "a D-Bus method called with the wrong type is refused and presses nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, desk.BusPort } {
+        let rig = Rig.up()?
+        defer Rig.down(move rig)
+        let seat = Seat.new()
+        defer Seat.close(move seat)
+        let at = rig.address()
+        scope {
+            let served = fork { seat.sit(.Some(at.clone())) }
+            defer std.tasks.Task.cancel(move served)
+            seat.show(playing())
+            assert rig.await_listed(true)?
+            let cases: Vec<(str, Vec<str>, str)> = [
+                ("org.mpris.MediaPlayer2.Player.Seek", ["string:ten"], "InvalidArgs"),
+                ("org.mpris.MediaPlayer2.Player.Seek", ["double:10"], "InvalidArgs"),
+                ("org.mpris.MediaPlayer2.Player.PlayPause", ["int64:7"], "InvalidArgs"),
+                ("org.mpris.MediaPlayer2.Player.OpenUri", ["string:https://example.com/x"], "NotSupported"),
+                ("org.mpris.MediaPlayer2.Player.Nope", [], "UnknownMethod"),
+                ("org.freedesktop.DBus.Properties.Set", ["string:$PLAYER", "string:Volume", "variant:string:loud"], "InvalidArgs"),
+                ("org.freedesktop.DBus.Properties.Set", ["string:$PLAYER", "string:Metadata", "variant:string:x"], "PropertyReadOnly"),
+                ("org.freedesktop.DBus.Properties.Get", ["string:$PLAYER", "string:${"x".repeat(100_000)}"], "InvalidArgs"),
+            ]
+            for (method, args, want) in cases {
+                let told = rig.dbus_send(method, args)?
+                assert told.code != 0 && told.err.starts_with("Error org.freedesktop.DBus.Error.$want")
+            }
+            let nested = rig.tool("busctl", ["--user", "call", NAME.clone(), PATH.clone(), PROPERTIES.clone(), "Set", "ssv", PLAYER.clone(), "Volume", "a{sv}", "1", "a", "i", "1"])?
+            assert nested.code != 0 && nested.err.contains("wrong arguments")
+            assert seat.taken() == []
+            assert rig.gdbus("org.mpris.MediaPlayer2.Raise", [])?.code == 0 && seat.taken() == [.Raise]
+            assert rig.gdbus("org.freedesktop.DBus.Properties.GetAll", [PLAYER.clone()])?.out.contains("'CanControl': <true>")
+            let tree = rig.tool("gdbus", ["introspect", "--session", "--recurse", "--dest", NAME.clone(), "--object-path", "/"])?
+            assert tree.code == 0 && tree.out.contains("interface org.mpris.MediaPlayer2.Player") && tree.out.contains("PlaybackStatus = 'Playing'")
+            assert rig.tool("busctl", ["--user", "get-property", NAME.clone(), PATH.clone(), ROOT.clone(), "Identity"])?.out == "s \"Bramley\""
+            let _ = seat.notes.try_send(.Stop)
+            assert seat.await_end() == .Some(.Stopped)
+        }
+    }
+}
+
+test "signing out withdraws the metadata and leaves the bus, and signing in returns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, desk.BusPort } {
+        let rig = Rig.up()?
+        defer Rig.down(move rig)
+        let seat = Seat.new()
+        defer Seat.close(move seat)
+        let at = rig.address()
+        scope {
+            let served = fork { seat.sit(.Some(at.clone())) }
+            defer std.tasks.Task.cancel(move served)
+            seat.show(playing())
+            assert rig.await_listed(true)?
+            let ear = spawn(rig.root, "sh", ["-c", "exec gdbus monitor --session --dest $NAME > ${rig.root}/heard"])?
+            defer std.sys.IoChild.abort(move ear)
+            assert rig.await_heard("is owned by")
+            let out = playing()
+            out.signed_in = false
+            seat.show(out)
+            assert rig.await_listed(false)?
+            assert rig.ctl(["metadata"])?.starts_with("error")
+            seat.show(playing())
+            assert rig.await_listed(true)? && rig.ctl(["status"])? == "Playing"
+            let _ = seat.notes.try_send(.Enable(false))
+            assert rig.await_listed(false)?
+            let _ = seat.notes.try_send(.Stop)
+            assert seat.await_end() == .Some(.Stopped)
+            assert rig.await_heard("'Metadata': <@a{sv} {}>")
+            let heard = std.sys.Fs.read_text("${rig.root}/heard")?
+            assert heard.contains("'PlaybackStatus': <'Stopped'>") && heard.contains("'Metadata': <@a{sv} {}>")
+        }
+    }
+}
+
+test "changes and jumps are signalled once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, desk.BusPort } {
+        let rig = Rig.up()?
+        defer Rig.down(move rig)
+        let seat = Seat.new()
+        defer Seat.close(move seat)
+        let at = rig.address()
+        scope {
+            let served = fork { seat.sit(.Some(at.clone())) }
+            defer std.tasks.Task.cancel(move served)
+            let still = playing()
+            still.snapshot.state = .Paused
+            seat.show(still)
+            assert rig.await_listed(true)?
+            let ear = spawn(rig.root, "sh", ["-c", "exec gdbus monitor --session --dest $NAME > ${rig.root}/heard"])?
+            defer std.sys.IoChild.abort(move ear)
+            assert rig.await_heard("is owned by")
+            for _ in 0..3 { seat.show(still) }
+            still.snapshot.position = .Some(100.0)
+            seat.show(still)
+            assert rig.ctl(["position"])? == "100.000000"
+            still.snapshot.shuffle = true
+            seat.show(still)
+            assert rig.ctl(["shuffle"])? == "On"
+            assert rig.await_heard("'Shuffle'")
+            let heard = std.sys.Fs.read_text("${rig.root}/heard")?
+            assert heard.split("Player.Seeked (int64 100000000,)").len() == 2
+            assert heard.split("PropertiesChanged").len() == 2 && heard.contains("{'Shuffle': <true>}")
+            let _ = seat.notes.try_send(.Stop)
+            assert seat.await_end() == .Some(.Stopped)
+        }
+    }
+}
+
+test "without a session bus it says so once and does nothing" {
+    let addresses: Vec<(Option<str>, Ended)> = [(.None, .NoBus), (.Some("unix:path=/nonexistent/bus"), .NoBus), (.Some("tcp:host=localhost,port=1"), .NoBus)]
+    for (address, want) in addresses {
+        provide { std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, desk.BusPort } {
+            let seat = Seat.new()
+            defer Seat.close(move seat)
+            seat.show(playing())
+            assert seat.sit(address) == want
+            for _ in 0..3 { seat.show(playing()) }
+            assert std.sys.Stdio.Capture.stderr_text()? == "bramley: media keys and desktop players cannot reach Bramley: there is no session bus\n"
+            assert seat.notes.len() == 0 && seat.taken() == []
+        }
+    }
+}
+
+test "a taken name and a bus that dies end it with one line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, desk.BusPort } {
+        let rig = Rig.up()?
+        defer Rig.down(move rig)
+        let first = Seat.new()
+        defer Seat.close(move first)
+        let second = Seat.new()
+        defer Seat.close(move second)
+        let at = rig.address()
+        scope {
+            let served = fork { first.sit(.Some(at.clone())) }
+            defer std.tasks.Task.cancel(move served)
+            first.show(playing())
+            assert rig.await_listed(true)?
+            second.show(playing())
+            assert second.sit(.Some(rig.address())) == .NameTaken
+            assert rig.tool("sh", ["-c", "kill -9 ${rig.bus.pid()}"])?.code == 0
+            assert first.await_end() == .Some(.BusLost)
+        }
+    }
+}

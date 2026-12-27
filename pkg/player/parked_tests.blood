@@ -1,0 +1,38 @@
+namespace player
+
+priv const DISPLAYS: [Rect; 2] = [
+    Rect { x: 0.0, y: 0.0, width: 2560.0, height: 1440.0 }, Rect { x: -1728.0, y: 0.0, width: 1728.0, height: 1117.0 },
+]
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> Option<Rect> { .Some(Rect { x, y, width, height }) }
+
+test "only a window with a sliver on every display counts as parked" {
+    let cases: Vec<(Option<Rect>, bool)> = [
+        (rect(2559.0, 1408.0, 2550.0, 1399.0), true),
+        (rect(1.0, 1.0, 1100.0, 720.0), false),
+        (rect(2520.0, 100.0, 1100.0, 720.0), false),
+        (rect(-1700.0, 40.0, 1100.0, 720.0), false),
+        (rect(-1728.0, 0.0, 1728.0, 1117.0), false),
+        (rect(-500.0, 100.0, 1100.0, 720.0), false),
+        (rect(2552.0, 100.0, 1100.0, 720.0), true),
+        (rect(2559.0, 1408.0, 400.0, 300.0), true),
+        (rect(5000.0, 5000.0, 1100.0, 720.0), true),
+        (.None, false),
+    ]
+    for (window, parked) in cases { assert is_parked(window, DISPLAYS) == parked }
+    assert !is_parked(rect(2559.0, 1408.0, 2550.0, 1399.0), [])
+}
+
+test "a window on a display gets every engine wake at once" {
+    let p = Parking {}
+    for at in [1u64, 2, 3] { assert p.wake(at) == .Now }
+}
+
+test "a parked window never gets more than one slow engine wake however often the engine calls" {
+    let p = Parking { parked: true }
+    assert p.wake(5) == .After(WAKE_EVERY_NS)
+    for at in [5u64, 6, WAKE_EVERY_NS + 4] { assert p.wake(at) == .Skip }
+    assert p.wake(WAKE_EVERY_NS + 5) == .After(WAKE_EVERY_NS)
+    p.parked = false
+    assert p.wake(WAKE_EVERY_NS + 6) == .Now
+}

@@ -1,0 +1,34 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		A1 = {isa = PBXBuildFile; fileRef = A2; };
+		A2 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A3 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BramleyStub.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A4 = {isa = PBXGroup; children = (A2, A5, ); sourceTree = "<group>"; };
+		A5 = {isa = PBXGroup; children = (A3, ); name = Products; sourceTree = "<group>"; };
+		A6 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1, ); runOnlyForDeploymentPostprocessing = 0; };
+		A7 = {isa = PBXNativeTarget; buildConfigurationList = A8; buildPhases = (A6, ); buildRules = (); dependencies = (); name = BramleyStub; productName = BramleyStub; productReference = A3; productType = "com.apple.product-type.application"; };
+		A8 = {isa = XCConfigurationList; buildConfigurations = (A9, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		A9 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+			CODE_SIGN_ENTITLEMENTS = Stub.entitlements;
+			CODE_SIGN_IDENTITY = "Apple Development";
+			CODE_SIGN_STYLE = Automatic;
+			DEVELOPMENT_TEAM = @TEAM@;
+			ENABLE_HARDENED_RUNTIME = YES;
+			GENERATE_INFOPLIST_FILE = YES;
+			INFOPLIST_KEY_NSAppleMusicUsageDescription = "Bramley plays your Apple Music library.";
+			MACOSX_DEPLOYMENT_TARGET = 14.0;
+			PRODUCT_BUNDLE_IDENTIFIER = codes.vick.bramley;
+			PRODUCT_NAME = BramleyStub;
+			SDKROOT = macosx;
+			SWIFT_VERSION = 5.0;
+		}; };
+		B1 = {isa = XCConfigurationList; buildConfigurations = (B2, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		B2 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {}; };
+		B3 = {isa = PBXProject; attributes = {LastUpgradeCheck = 1500; }; buildConfigurationList = B1; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, ); mainGroup = A4; productRefGroup = A5; projectDirPath = ""; projectRoot = ""; targets = (A7, ); };
+	};
+	rootObject = B3;
+}

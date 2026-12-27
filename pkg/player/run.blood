@@ -1,0 +1,209 @@
+namespace player
+
+pub const OUTPUT_FAILED: str = "the audio output could not be opened"
+pub const START_STALL_NS: u64 = 10_000_000_000
+pub const START_STALLED: str = "playback did not start within 10 s; the license or the network may have failed"
+
+pub service Backend {
+    fn tick() -> f64
+    fn run_script(name: str, source: str) fails { js.Error }
+    fn state() -> str fails { js.Error }
+    fn applied() -> u64
+    fn item_time() -> Option<f64>
+    fn output_failed() -> bool
+    fn output_counts() -> [u64; 8]
+    fn take_dips() -> Vec<str>
+}
+
+@derive(Copy)
+struct Pace { every_ns: u64, stall_ns: u64 }
+
+@derive(Copy)
+struct StartWatch { armed: Option<u64> = .None, last: Option<f64> = .None }
+
+fn StartWatch.command(mut w: StartWatch, command: Command, now: u64) {
+    match command {
+        .SetQueue | .Play | .Next | .Previous | .JumpTo => w = StartWatch { armed: .Some(now) }
+        .Seek => { if w.armed.is_some() { w = StartWatch { armed: .Some(now) } } }
+        .Pause => w.armed = .None
+        .Volume | .PlayLater | .Shuffle | .Repeat | .TopUp | .PlayNext | .Shutdown => {}
+    }
+}
+
+fn StartWatch.observe(mut w: StartWatch, mut snap: Snapshot, limit_ns: u64, now: u64) {
+    let .Some(armed) = w.armed else { return }
+    if snap.state == .Playing {
+        if snap.position is .Some(at) {
+            if w.last is .Some(before) && at > before + 0.01 {
+                w.armed = .None
+                return
+            }
+            w.last = .Some(at)
+        }
+    }
+    let waiting = snap.state == .Playing || snap.state == .Loading
+    if waiting && snap.error.is_none() && now - armed >= limit_ns { snap.error = .Some(.Playback(START_STALLED)) }
+}
+
+fn perform(stage: Stage, setup: str, secrets: Vec<str>, pace: Pace) needs { Backend, Sys, std.sys.Clock, std.sys.Stdio } {
+    let started = try {
+        Backend.run_script("config.js", setup)?
+        Backend.run_script("player.js", player_script())?
+    }
+    if started is .Err(e) { return stage.cannot_start(e.text, secrets) }
+    let applied: u64 = 0
+    let last: Option<Snapshot> = .None
+    let watch = StartWatch {}
+    let due = std.sys.Clock.now()
+    loop {
+        let wait_ns = (Backend.tick() * 1_000_000.0).to_u64()
+        for line in Backend.take_dips() { std.sys.Stdio.eprintln(line) }
+        let ticked = std.sys.Clock.now()
+        let reached = Backend.applied()
+        if reached > applied {
+            applied = reached
+            due = ticked
+        }
+        let left = std.u64.saturating_sub(due, ticked)
+        match stage.commands.recv_timeout(std.num.min(wait_ns, left)) {
+            .Ok(.Shutdown) | .Err(.Closed) => return
+            .Ok(command) => {
+                watch.command(command, std.sys.Clock.now())
+                let ran = try Backend.run_script("command", command_js(command))
+                if ran is .Err(e) { std.sys.Stdio.eprintln("player command failed: ${js.redact(e.text, secrets)}") }
+                due = std.sys.Clock.now()
+                continue
+            }
+            .Err(.Timeout) => {}
+        }
+        let now = std.sys.Clock.now()
+        if now < due { continue }
+        due = now + pace.every_ns
+        let snap = look(secrets)
+        snap.applied = std.num.max(snap.applied, applied)
+        applied = snap.applied
+        watch.observe(mut snap, pace.stall_ns, now)
+        if last == .Some(snap.clone()) { continue }
+        if !stage.report(.Shown(snap.clone())) { return }
+        last = .Some(move snap)
+    }
+}
+
+fn Stage.cannot_start(s: Stage, why: str, secrets: Vec<str>) needs { Sys } {
+    let _ = s.report(.Shown(Snapshot { error: .Some(.LoadFailed(js.redact(why, secrets))) }))
+}
+
+fn player_script() -> str needs { Sys } {
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(Sys.script_size().to_u64(), 0)
+        Sys.script_copy(mut out)
+        std.text.from_utf8_lossy(out)
+    }
+}
+
+fn command_js(command: Command) -> str {
+    let (method, arg): (str, str) = match command {
+        .SetQueue { queue, start } => ("setQueue", queue_js(queue, ",\"startWith\":$start"))
+        .Play => ("play", "null")
+        .Pause => ("pause", "null")
+        .Seek(t) => ("seek", std.json.encode(t))
+        .Next => ("next", "null")
+        .Previous => ("previous", "null")
+        .Volume(v) => ("volume", std.json.encode(v))
+        .PlayLater(queue) => ("playLater", queue_js(queue, ""))
+        .Shuffle(on) => ("shuffle", "$on")
+        .Repeat(mode) => ("repeat", match mode { .Off => "\"none\"", .All => "\"all\"", .One => "\"one\"" })
+        .TopUp(queue) => ("topUp", queue_js(queue, ""))
+        .PlayNext(queue) => ("playNext", queue_js(queue, ""))
+        .JumpTo { index, id } => ("jumpTo", "[$index,${std.json.encode(id)}]")
+        .Shutdown => return ""
+    }
+    "__player.$method($arg);"
+}
+
+priv fn queue_js(queue: Queue, more: str) -> str {
+    let what: str = match queue {
+        .Songs(ids) => "\"songs\":${std.json.encode(ids)}"
+        .Album(id) => "\"album\":${std.json.encode(id)}"
+        .Playlist(id) => "\"playlist\":${std.json.encode(id)}"
+    }
+    "{$what$more}"
+}
+
+priv fn text(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(t) { .Some(t.clone()) } else { .None }
+}
+
+priv fn whole(v: std.json.Value, key: str) -> Option<u64> { if v.get_view(key) is .Some(x) { x.as_u64() } else { .None } }
+
+priv fn seconds(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) && x.as_f64() is .Some(ms) { .Some(ms / 1000.0) } else { .None }
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+priv fn trouble(state: std.json.Value) -> Option<Error> needs { Backend } {
+    if text(state, "signInNeeded") is .Some(why) { return .Some(.SignInNeeded(why)) }
+    let phase = text(state, "phase") ?? ""
+    if phase == "musickit-load-failed" || phase == "configure-failed" { return .Some(.LoadFailed(phase)) }
+    if text(state, "loadFailed") is .Some(why) { return .Some(.LoadFailed(why)) }
+    if Backend.output_failed() { return .Some(.Playback(OUTPUT_FAILED)) }
+    if text(state, "playbackError") is .Some(why) { .Some(.Playback(why)) } else { .None }
+}
+
+priv fn shown_queue(queue: std.json.Value) -> Vec<QueueItem> {
+    let out: Vec<QueueItem> = []
+    let .Some(items) = queue.get_view("items") else { return out }
+    for i in 0..std.num.min(items.len(), QUEUE_SHOWN) {
+        if items.at_view(i) is .Some(item) {
+            out.push(QueueItem { id: text(item, "id") ?? "", title: text(item, "title"), duration: seconds(item, "durationInMillis") })
+        }
+    }
+    out
+}
+
+priv fn look(secrets: Vec<str>) -> Snapshot needs { Backend } {
+    let read = try Backend.state()
+    let raw = match read {
+        .Ok(t) => t.clone()
+        .Err(e) => return Snapshot { error: .Some(.Playback(js.redact(e.text, secrets))) }
+    }
+    let state = std.json.Value.parse(js.redact(raw, secrets)) ?? .Null
+    let item = part(state, "item")
+    let queue = part(state, "queue")
+    let counts = Backend.output_counts()
+    Snapshot {
+        item_id: text(item, "id")
+        title: text(item, "title")
+        artist: text(item, "artistName")
+        position: Backend.item_time()
+        duration: seconds(item, "durationInMillis")
+        state: match whole(state, "playbackState") {
+            .Some(1 | 6 | 8 | 9) => .Loading
+            .Some(2) => .Playing
+            .Some(3) => .Paused
+            _ => .Stopped
+        }
+        error: trouble(state)
+        preview_only: if state.get_view("previewOnly") is .Some(x) { x.as_bool() == .Some(true) } else { false }
+        applied: whole(state, "applied") ?? 0
+        drains_acked: counts[0]
+        drain_timeouts: counts[1]
+        sent_us: counts[2]
+        skipped_us: counts[3]
+        decrypted_us: counts[4]
+        readiness_dips: counts[5]
+        decrypt_fails: counts[6]
+        output_underflows: counts[7]
+        queue: shown_queue(queue)
+        queue_position: whole(queue, "position")
+        queue_length: whole(queue, "length") ?? 0
+        shuffle: whole(state, "shuffleMode") == .Some(1)
+        repeat: match whole(state, "repeatMode") {
+            .Some(1) => .One
+            .Some(2) => .All
+            _ => .Off
+        }
+        background_done: whole(state, "background") ?? 0
+    }
+}

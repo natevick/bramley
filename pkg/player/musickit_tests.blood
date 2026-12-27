@@ -1,0 +1,240 @@
+namespace player
+
+priv const DENIED: str = r#"{"error":{"type":"MusicTokenRequestError","message":"permission denied"}}"#
+priv const LEAKY: str = r#"{"error":{"type":"E","message":"bad eyJhbGciOi.eyJpc3MiOiJYIn0.c2lnbmF0dXJl"}}"#
+priv const IDLE: str = r#"{"state":"stopped","queue":[],"queueLength":0}"#
+priv const MP_DOMAIN: str = "NSError: Error Domain=MPMusicPlayerControllerErrorDomain"
+
+struct KitState {
+    status: str = "{\"status\":\"authorized\"}"
+    pair: str = "{\"developer\":\"dev-value\",\"user\":\"user-value\"}"
+    refused: str = ""
+    shown: str = IDLE
+    sent: Vec<str> = []
+    asked: Vec<bool> = []
+    looks: u64 = 0
+    gave: Option<str> = .None
+    repeats: u64 = 0
+}
+
+layer MusicKit.Fake(state: Shared<Mutex<KitState>>): MusicKit {
+    fn authorization(ask: bool) -> str {
+        Shared.with_mutex(state, { s =>
+            s.asked.push(ask)
+            s.status.clone()
+        })
+    }
+    fn tokens(_fresh: bool) -> str { Shared.with_mutex(state, { s => s.pair.clone() }) }
+    fn command(json: str) -> str {
+        Shared.with_mutex(state, { s =>
+            s.sent.push(json.clone())
+            if !s.refused.is_empty() && json.contains(s.refused) { "{\"error\":{\"type\":\"NSError\",\"message\":\"Error Domain=X Code=404\"}}" } else { "{\"ok\":true}" }
+        })
+    }
+    fn look(_shown: u64, known: bool) -> str {
+        Shared.with_mutex(state, { s =>
+            s.looks += 1
+            if known && s.gave == .Some(s.shown.clone()) {
+                s.repeats += 1
+                return MUSICKIT_SAME.clone()
+            }
+            s.gave = .Some(s.shown.clone())
+            s.shown.clone()
+        })
+    }
+}
+
+priv fn played(kit: KitState, commands: Vec<Command>) -> (Vec<Report>, KitState) needs { Sys, std.sys.Stdio } {
+    let state: Shared<Mutex<KitState>> = Shared.new_mutex<KitState>(kit.clone())
+    defer Shared.release_mutex(move state)
+    let bell = Bell.new()
+    let (line, stage) = Line.new(bell)
+    for c in commands { assert line.commands.send(c.clone()).is_ok() }
+    provide { MusicKit.Fake(state) } { follow_musickit(stage, 1_000_000) }
+    Stage.free(move stage)
+    let out: Vec<Report> = []
+    while line.reports.try_recv() is .Ok(report) { out.push(report.clone()) }
+    Line.free(move line)
+    bell.close()
+    (out, Shared.with_mutex(state, { s => s.clone() }))
+}
+
+priv fn last_shown(reports: Vec<Report>) -> Snapshot {
+    let found = Snapshot { title: .Some("no snapshot") }
+    for r in reports { if r is .Shown(snap) { found = snap.clone() } }
+    found
+}
+
+priv fn fault_of(reply: str) -> str {
+    match (try musickit_snapshot(reply)) {
+        .Ok(_) => "none"
+        .Err(e) => e.why.clone()
+    }
+}
+
+test "a Swift snapshot reads into the shared snapshot" {
+    let s = musickit_snapshot(r#"{"state":"playing","position":12.5,"duration":201.0,"itemId":"1440857781","title":"Song","artist":"Band","queue":[{"id":"1440857781","title":"Song","duration":201.0},{"id":"i.abc"}],"queuePosition":0,"queueLength":9,"shuffle":true,"repeat":"all"}"#)?
+    assert s.state == .Playing && s.position == .Some(12.5) && s.duration == .Some(201.0)
+    assert s.item_id == .Some("1440857781") && s.title == .Some("Song") && s.artist == .Some("Band")
+    assert s.queue.len() == 2 && s.queue[1].id == "i.abc" && s.queue[1].duration == .None && s.queue[0].title == .Some("Song")
+    assert s.queue_position == .Some(0) && s.queue_length == 9
+    assert s.shuffle && s.repeat == .All
+}
+
+test "a snapshot without modes is unshuffled, and an idle one is stopped and empty" {
+    let paused = musickit_snapshot(r#"{"state":"paused","repeat":"sideways"}"#)?
+    assert paused.state == .Paused && !paused.shuffle && paused.repeat == .Off
+    let idle = musickit_snapshot(IDLE)?
+    assert idle.state == .Stopped && idle.item_id == .None && idle.position == .None && idle.queue_position == .None && idle.queue.len() == 0
+}
+
+test "each MusicKit state is one of ours, and an unknown one is stopped" {
+    let wanted: Vec<(str, PlayState)> = [("playing", .Playing), ("paused", .Paused), ("loading", .Loading), ("stopped", .Stopped), ("seekingForward", .Stopped)]
+    for (word, state) in wanted { assert musickit_snapshot("{\"state\":\"$word\"}")?.state == state }
+}
+
+test "a failed reply is a fault, garbage does not trap, and no fault repeats a token" {
+    assert fault_of(DENIED) == "MusicTokenRequestError: permission denied"
+    assert fault_of("not json").starts_with("MalformedReply") && fault_of("").starts_with("MalformedReply")
+    let leaked = fault_of(LEAKY)
+    assert leaked.starts_with("E: bad ") && !leaked.contains("eyJ") && !leaked.contains("c2lnbmF0dXJl")
+}
+
+test "tokens need both halves, and authorization needs a status" {
+    let state: Shared<Mutex<KitState>> = Shared.new_mutex<KitState>(KitState {})
+    defer Shared.release_mutex(move state)
+    provide { MusicKit.Fake(state) } {
+        let pair = musickit_tokens(false)?
+        assert pair.developer.expose() == "dev-value" && pair.user.expose() == "user-value"
+        assert authorized()?
+        for half in ["{\"developer\":\"dev-value\"}", "{\"developer\":\"dev-value\",\"user\":\"\"}", "{\"user\":\"user-value\"}", LEAKY] {
+            Shared.with_mutex(state, { s => s.pair = half.clone() })
+            assert (try musickit_tokens(false)) is .Err(_)
+        }
+        for status in ["notDetermined", "denied", "restricted"] {
+            Shared.with_mutex(state, { s => s.status = "{\"status\":\"$status\"}" })
+            assert !authorized()? && authorization(false)? == status
+        }
+        Shared.with_mutex(state, { s => s.status = "{}" })
+        assert (try authorized()) is .Err(_)
+    }
+}
+
+test "commands reach Swift in the words it reads, and the Mac has no volume" {
+    let songs: Queue = .Songs(["1", "i.2"])
+    let listed = r#""kind":"songs","ids":["1","i.2"],"batches":[{"library":true,"ids":["i.2"]},{"library":false,"ids":["1"]}]"#
+    assert musickit_json(.SetQueue { queue: songs.clone(), start: 1 }) == .Some("{\"cmd\":\"setQueue\",$listed,\"start\":1}")
+    assert musickit_json(.SetQueue { queue: .Album("l.a"), start: 0 }) == .Some(r#"{"cmd":"setQueue","kind":"album","id":"l.a","library":true,"start":0}"#)
+    assert musickit_json(.PlayNext(.Playlist("pl.u-1"))) == .Some(r#"{"cmd":"playNext","kind":"playlist","id":"pl.u-1","library":false}"#)
+    assert musickit_json(.PlayLater(songs.clone())) == .Some("{\"cmd\":\"append\",$listed}") && musickit_json(.TopUp(songs.clone())) == musickit_json(.PlayLater(songs.clone()))
+    assert musickit_json(.Seek(30.5)) == .Some(r#"{"cmd":"seek","seconds":30.5}"#)
+    assert musickit_json(.JumpTo { index: 3, id: "x" }) == .Some(r#"{"cmd":"jump","index":3,"id":"x"}"#)
+    assert musickit_json(.JumpTo { index: 0, id: "a\"b" }) == .Some(r#"{"cmd":"jump","index":0,"id":"a\"b"}"#)
+    assert musickit_json(.Shuffle(true)) == .Some(r#"{"cmd":"shuffle","on":true}"#)
+    let modes: Vec<(desk.Repeat, str)> = [(.Off, "off"), (.All, "all"), (.One, "one")]
+    for (mode, word) in modes { assert musickit_json(.Repeat(mode)) == .Some("{\"cmd\":\"repeat\",\"mode\":\"$word\"}") }
+    let plain: Vec<(Command, str)> = [(.Play, "play"), (.Pause, "pause"), (.Next, "next"), (.Previous, "previous")]
+    for (command, word) in plain { assert musickit_json(command) == .Some("{\"cmd\":\"$word\"}") }
+    assert musickit_json(.Volume(0.5)) == .None && musickit_json(.Shutdown) == .None
+}
+
+test "library ids are told apart from catalog ids" {
+    for id in ["i.abc", "l.abc", "p.abc"] { assert is_library(id) }
+    for id in ["1440857781", "pl.u-abc", "a.1", "", "i"] { assert !is_library(id) }
+}
+
+test "songs are looked up a hundred at a time, library ones first" {
+    let ids: Vec<str> = []
+    for n in 0..250 { ids.push("i.$n") }
+    for n in 0..101 { ids.push("$n") }
+    let read = std.json.Value.parse(batches_json(ids))?
+    let shape: Vec<str> = []
+    for i in 0..read.len() {
+        let .Some(b) = read.at_view(i) else { continue }
+        let library = if b.get_view("library") is .Some(x) { x.as_bool() == .Some(true) } else { false }
+        let count = if b.get_view("ids") is .Some(x) { x.len() } else { 0 }
+        shape.push("$library $count")
+    }
+    assert shape == ["true 100", "true 100", "true 50", "false 100", "false 1"]
+    assert batches_json([]) == "[]"
+}
+
+test "each known failure has its own words and none shows its raw detail" {
+    let known: Vec<(str, str)> = [
+        ("Command: no playable items for the queue (resolved 0 of 3 asked)", NOTHING_PLAYABLE),
+        ("$MP_DOMAIN Code=1 \"(null)\"", NOT_STARTED),
+        ("$MP_DOMAIN Code=1", NOT_STARTED),
+        ("$MP_DOMAIN Code=10 \"(null)\"", CANT_PLAY),
+        ("$MP_DOMAIN Code=10 and Code=1 \"(null)\"", NOT_STARTED),
+        ("NSError: Error Domain=NSURLErrorDomain Code=1", CANT_PLAY),
+        ("Timeout: MusicKit did not answer within 15 seconds", CANT_PLAY),
+        ("MusicDataRequest.Error: status 404", CANT_PLAY),
+    ]
+    for (raw, want) in known {
+        let shown = friendly(raw)
+        assert shown == want && shown.contains("on Apple Music")
+        for leak in ["Code", "Domain", "NSError", "Command:", "resolved", "404"] { assert !shown.contains(leak) }
+    }
+}
+
+test "the player starts only when Apple Music is allowed, and never asks by itself" {
+    provide { std.sys.Host, Sys } {
+        let (reports, seen) = played(KitState { status: "{\"status\":\"notDetermined\"}" }, [.Play])
+        assert reports == [.Refused(.SignedOut)] && seen.sent.is_empty() && seen.asked == [false]
+        let (reports, seen) = played(KitState { status: DENIED }, [.Play])
+        assert reports == [.Refused(.Failed("MusicTokenRequestError: permission denied"))] && seen.sent.is_empty()
+        let (reports, _) = played(KitState {}, [.Shutdown])
+        assert reports == [.Started]
+    }
+}
+
+test "commands count as applied in order, and a top-up as background work" {
+    provide { std.sys.Host, Sys } {
+        let songs: Queue = .Songs(["1"])
+        let (reports, seen) = played(KitState {}, [.Play, .Volume(0.5), .TopUp(songs.clone()), .Seek(1.0), .TopUp(songs.clone()), .Shutdown])
+        let end = last_shown(reports)
+        assert end.applied == 3 && end.background_done == 2 && end.error == .None
+        assert seen.sent.len() == 4 && seen.sent[0].contains("play") && seen.sent[2].contains("seek")
+    }
+}
+
+test "the play after a failed queue is not sent, and the first failure stays shown" {
+    provide { std.sys.Host, Sys } {
+        let queue: Command = .SetQueue { queue: .Songs(["i.1"]), start: 0 }
+        let failing = KitState { refused: "setQueue" }
+        let (reports, seen) = played(failing, [queue.clone(), .Play, .Shutdown])
+        let end = last_shown(reports)
+        assert seen.sent.len() == 1 && end.applied == 2 && end.error == .Some(.Playback(CANT_PLAY))
+        let (reports, seen) = played(failing, [queue.clone(), .Shuffle(true), .Play, .Play, .Shutdown])
+        assert seen.sent.len() == 3 && last_shown(reports).error == .None
+        let (_, seen) = played(KitState {}, [queue.clone(), .Play, .Shutdown])
+        assert seen.sent.len() == 2
+        let (_, seen) = played(KitState { refused: "seek" }, [.Seek(1.0), .Play, .Shutdown])
+        assert seen.sent.len() == 2
+    }
+}
+
+test "a top-up that fails says nothing, and a failed look is shown in plain words" {
+    provide { std.sys.Host, Sys } {
+        let (reports, _) = played(KitState { refused: "append" }, [.TopUp(.Songs(["1"])), .Shutdown])
+        assert last_shown(reports).error == .None
+        let (reports, _) = played(KitState { shown: DENIED }, [.Play, .Shutdown])
+        let end = last_shown(reports)
+        assert end.error == .Some(.Playback(CANT_PLAY)) && end.applied == 1
+    }
+}
+
+test "an unchanged answer keeps the last one, and a new player asks for it in full" {
+    provide { std.sys.Host, Sys } {
+        let paused = r#"{"state":"paused","title":"A song","queue":[],"queueLength":1}"#
+        let (reports, seen) = played(KitState { shown: paused, gave: .Some(paused.clone()) }, [.Play, .Pause, .Seek(1.0), .Shutdown])
+        let end = last_shown(reports)
+        assert seen.repeats == seen.looks - 1 && seen.looks >= 3
+        assert end.title == .Some("A song") && end.state == .Paused && end.applied == 3 && end.error == .None
+    }
+}
+
+test "a player that stays still is looked at less often, but never more than half a second apart" {
+    assert look_again_in(0, MUSICKIT_LOOK_NS) == MUSICKIT_LOOK_NS && look_again_in(MUSICKIT_REST_AFTER - 1, MUSICKIT_LOOK_NS) == MUSICKIT_LOOK_NS
+    assert look_again_in(MUSICKIT_REST_AFTER, MUSICKIT_LOOK_NS) == MUSICKIT_REST_NS && MUSICKIT_REST_NS > MUSICKIT_LOOK_NS && MUSICKIT_REST_NS < 500_000_000
+}

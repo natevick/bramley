@@ -1,0 +1,362 @@
+namespace engine
+
+pub struct EmeRequest { pub key_system: str, pub requested: str, pub granted: Option<Grant> }
+
+pub struct Native {
+    pub sources: Vec<MediaSource> = []
+    pub buffers: Vec<SourceBuffer> = []
+    pub medias: Vec<Media> = []
+    pub keys: Vec<Keys> = []
+    pub op_counts: Map<str, u64>
+    pub eme_requests: Vec<EmeRequest> = []
+    pub cdm_error: Option<str> = .None
+    pub retired: [u64; 8] = [0; 8]
+    priv sink_maker: SinkMaker
+    priv cdm_maker: CdmMaker
+    priv last_id: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadArgs {}
+
+priv const MAX_EME_REQUESTS: u64 = 200
+
+pub fn Native.new(move sink_maker: SinkMaker, move cdm_maker: CdmMaker) -> Native {
+    Native { op_counts: Map.new(), sink_maker: move sink_maker, cdm_maker: move cdm_maker }
+}
+
+pub fn Native.free(move n: Native) needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let Native { medias, keys, .. } = move n
+    for m in move medias { Media.free(move m) }
+    for k in keys { k.cdm.close() }
+}
+
+priv fn Native.next_id(mut n: Native) -> u32 {
+    n.last_id += 1
+    n.last_id
+}
+
+pub fn Native.primary(n: Native) -> Option<u64> { n.medias.find_index { m => m.keys.is_some() } }
+
+priv fn Native.source(n: Native, id: u32) -> Option<u64> { n.sources.find_index { s => s.id == id } }
+
+priv fn Native.position_for(n: Native, buffer: u32) -> i64 {
+    for m in n.medias {
+        if m.source is .Some(id) && n.source(id) is .Some(at) && n.sources[at].buffers.contains(buffer) { return m.time_us() }
+    }
+    0
+}
+
+pub fn Native.take_dips(mut n: Native) -> Vec<Dip> {
+    let out: Vec<Dip> = []
+    for m in mut n.medias { for d in std.mem.take(mut m.dips) { out.push(d) } }
+    out
+}
+
+pub fn Native.item_time_us(n: Native) -> Option<i64> {
+    let .Some(at) = n.primary() else { return .None }
+    let t = n.medias[at].time_us()
+    let offset: i64 = 0
+    if n.medias[at].source is .Some(id) && n.source(id) is .Some(s) && !n.sources[s].buffers.is_empty() {
+        if index_of_buffer(n.buffers, n.sources[s].buffers[0]) is .Some(b) { offset = n.buffers[b].offset_us_at(t) ?? 0 }
+    }
+    .Some(std.num.max(t - offset, 0))
+}
+
+pub fn Native.output_counts(n: Native) -> [u64; 8] {
+    let all = n.retired
+    for m in n.medias { all = add_counts(all, m.counters.output()) }
+    all
+}
+
+priv fn add_counts(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out = a
+    for i in 0..OUTPUT_COUNTS { out[i] += b[i] }
+    out
+}
+
+@derive(Copy, std.Json)
+priv struct MediaState { currentTime: f64, readyState: u32, paused: bool, seeking: bool, ended: bool }
+
+@derive(std.Json)
+priv struct MediaNews { events: Vec<str>, state: MediaState }
+
+@derive(Copy, std.Json)
+priv struct AppendDone { init: bool, frames: u64, hasInitData: bool, initDuration: Option<f64>, end: Option<f64> }
+
+@derive(std.Json)
+priv struct AppendFailed { error: str }
+
+priv fn Media.state(m: Media) -> MediaState {
+    MediaState { currentTime: secs_of(m.time_us()), readyState: m.ready_state, paused: m.paused, seeking: m.seeking, ended: m.ended }
+}
+
+pub struct News { pub id: u32, pub payload: str }
+
+pub fn Native.rest_ms(n: Native, now: u64) -> f64 {
+    let left = std.i64.MAX
+    for m in n.medias { left = std.num.min(left, m.rest_us(now)) }
+    left.to_f64() / 1000.0
+}
+
+pub fn Native.pump(mut n: Native, now: u64) -> Vec<News> needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let out: Vec<News> = []
+    let medias = std.mem.take(mut n.medias)
+    for m in mut medias {
+        m.pump(now, n.sources, n.buffers, n.keys)
+        if m.events.is_empty() { continue }
+        let events = std.mem.take(mut m.events)
+        out.push(News { id: m.id, payload: std.json.encode(MediaNews { events: move events, state: m.state() }) })
+    }
+    n.medias = move medias
+    out
+}
+
+priv fn num(args: Vec<js.Value>, at: u64) -> f64 fails { BadArgs } {
+    if at < args.len() && args[at] is .Number(x) { x } else { fail BadArgs {} }
+}
+
+priv fn id_at(args: Vec<js.Value>, at: u64) -> u32 fails { BadArgs } { num(args, at)?.to_u32() }
+
+priv fn text_at(args: Vec<js.Value>, at: u64) -> str fails { BadArgs } {
+    if at < args.len() && args[at] is .Text(x) { x.clone() } else { fail BadArgs {} }
+}
+
+priv fn flag_at(args: Vec<js.Value>, at: u64) -> bool fails { BadArgs } {
+    if at < args.len() && args[at] is .Bool(x) { x } else { fail BadArgs {} }
+}
+
+priv fn bytes_at(args: Vec<js.Value>, at: u64) -> Vec<u8> {
+    if at < args.len() && args[at] is .Buffer(b) { b.clone() } else { [] }
+}
+
+priv fn number(id: u32) -> js.Value { .Number(id.to_f64()) }
+
+pub fn Native.run(mut n: Native, op: str, move args: Vec<js.Value>) -> js.Value
+    needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Stdio } fails { BadArgs } {
+    n.op_counts.insert(op.clone(), (n.op_counts.get(op) ?? 0) + 1)
+    if op.starts_with("sb_") { return n.run_buffer(op, move args)? }
+    if op.starts_with("media_") { return n.run_media(op, args)? }
+    if op.starts_with("cdm_") { return n.run_cdm(op, args)? }
+    match op {
+        "can_play_type" => .Text(can_play_type(text_at(args, 0)?))
+        "type_supported" => .Bool(audio_type_supported(text_at(args, 0)?))
+        "eme_check" => .Text(n.check_access(text_at(args, 0)?, text_at(args, 1)?))
+        "destroy" => {
+            n.destroy(text_at(args, 0)?, id_at(args, 1)?)
+            .Undefined
+        }
+        "ms_create" => {
+            let id = n.next_id()
+            n.sources.push(MediaSource { id, duration: std.f64.NAN, ended: false, buffers: [] })
+            number(id)
+        }
+        "ms_set_duration" => {
+            let duration = num(args, 1)?
+            if n.source(id_at(args, 0)?) is .Some(at) { n.sources[at].duration = duration }
+            .Undefined
+        }
+        "ms_end" => {
+            let ended = flag_at(args, 1)?
+            if n.source(id_at(args, 0)?) is .Some(at) { n.sources[at].ended = ended }
+            .Undefined
+        }
+        _ => fail BadArgs {}
+    }
+}
+
+priv fn Native.check_access(mut n: Native, key_system: str, configs: str) -> str {
+    let granted = eme_check(key_system, configs)
+    let answer = if granted is .Some(g) { std.json.encode(g) } else { "" }
+    if n.eme_requests.len() < MAX_EME_REQUESTS {
+        n.eme_requests.push(EmeRequest { key_system: key_system.clone(), requested: configs.clone(), granted: move granted })
+    }
+    answer
+}
+
+priv fn Native.destroy(mut n: Native, kind: str, id: u32) needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    match kind {
+        "ms" => {
+            if n.source(id) is .Some(at) {
+                let gone = n.sources[at].buffers.clone()
+                n.sources.retain { s => s.id != id }
+                n.buffers.retain { b => !gone.contains(b.id) }
+            }
+        }
+        "media" => {
+            let .Some(at) = n.medias.find_index({ m => m.id == id }) else { return }
+            if n.medias.try_remove(at) is .Some(m) {
+                m.collect_underflows()
+                n.retired = add_counts(n.retired, m.counters.output())
+                Media.free(move m)
+            }
+        }
+        "cdm" => {
+            let .Some(at) = n.keys.find_index({ k => k.id == id }) else { return }
+            if n.keys.try_remove(at) is .Some(k) { k.cdm.close() }
+        }
+        _ => {}
+    }
+}
+
+priv fn append_answer(sb: SourceBuffer, got: Result<Appended, AppendError>) -> str {
+    match got {
+        .Ok(r) => {
+            let duration: Option<f64> = .None
+            if sb.init is .Some(id) && sb.track(id) is .Some(t) { duration = t.duration_secs }
+            let end: Option<f64> = if sb.end_us() is .Some(us) { .Some(secs_of(us)) } else { .None }
+            std.json.encode(AppendDone { init: r.init, frames: r.frames, hasInitData: r.init && sb.init_data.is_some(), initDuration: duration, end })
+        }
+        .Err(e) => std.json.encode(AppendFailed { error: "$e" })
+    }
+}
+
+priv fn Native.run_buffer(mut n: Native, op: str, move args: Vec<js.Value>) -> js.Value fails { BadArgs } {
+    let id = id_at(args, 0)?
+    if op == "sb_add" {
+        let mime = text_at(args, 1)?
+        if !audio_type_supported(mime) { return .Number(-1.0) }
+        let made = n.next_id()
+        n.buffers.push(SourceBuffer.new(made, mime, QUOTA_BYTES))
+        if n.source(id) is .Some(at) { n.sources[at].buffers.push(made) }
+        return number(made)
+    }
+    if op == "sb_remove_buffer" {
+        let gone = id_at(args, 1)?
+        n.buffers.retain { b => b.id != gone }
+        if n.source(id) is .Some(at) { n.sources[at].buffers.retain { b => b != gone } }
+        return .Undefined
+    }
+    if op == "sb_change_type" && !audio_type_supported(text_at(args, 1)?) { return .Bool(false) }
+    let .Some(at) = index_of_buffer(n.buffers, id) else {
+        return match op {
+            "sb_append" => .Text(std.json.encode(AppendFailed { error: "no such SourceBuffer" }))
+            "sb_prepare_append" => .Bool(false)
+            "sb_change_type" => .Bool(true)
+            "sb_buffered" => .Text("[]")
+            "sb_init_data" => .Null
+            _ => .Undefined
+        }
+    }
+    match op {
+        "sb_prepare_append" => {
+            let position = n.position_for(id)
+            .Bool(n.buffers[at].evict_for(num(args, 1)?.to_u64(), position))
+        }
+        "sb_append" => {
+            let offset = num(args, 2)?
+            if args[1] is .Buffer(data) {
+                let got = try n.buffers[at].append(data, us_of(if std.f64.is_finite(offset) { offset } else { 0.0 }))
+                .Text(append_answer(n.buffers[at], got))
+            } else {
+                .Text(std.json.encode(AppendFailed { error: "not an ArrayBuffer" }))
+            }
+        }
+        "sb_set_append_window" => {
+            let (start, end) = (num(args, 1)?, num(args, 2)?)
+            n.buffers[at].window_us = Span { start: us_of(start), end: if std.f64.is_finite(end) { us_of(end) } else { std.i64.MAX } }
+            .Undefined
+        }
+        "sb_init_data" => if n.buffers[at].init_data is .Some(b) { .Buffer(b.clone()) } else { .Null }
+        "sb_remove" => {
+            n.buffers[at].remove(num(args, 1)?, num(args, 2)?)
+            .Undefined
+        }
+        "sb_abort" => {
+            n.buffers[at].abort()
+            .Undefined
+        }
+        "sb_change_type" => {
+            n.buffers[at].mime = text_at(args, 1)?
+            .Bool(true)
+        }
+        "sb_buffered" => .Text(std.json.encode(n.buffers[at].ranges()))
+        _ => fail BadArgs {}
+    }
+}
+
+pub fn SourceBuffer.ranges(sb: SourceBuffer) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for s in sb.spans { out.push([secs_of(s.start), secs_of(s.end)]) }
+    out
+}
+
+priv fn Native.run_media(mut n: Native, op: str, args: Vec<js.Value>) -> js.Value needs { drm.Pulse } fails { BadArgs } {
+    if op == "media_create" {
+        let id = n.next_id()
+        n.medias.push(Media.new(id, n.sink_maker.clone()))
+        return number(id)
+    }
+    let id = id_at(args, 0)?
+    let .Some(at) = n.medias.find_index({ m => m.id == id }) else {
+        return if op == "media_state" { .Text("{}") } else { .Undefined }
+    }
+    match op {
+        "media_state" => return .Text(std.json.encode(n.medias[at].state()))
+        "media_attach" => n.medias[at].attach(id_at(args, 1)?)
+        "media_detach" => n.medias[at].detach()
+        "media_play" => n.medias[at].play()
+        "media_pause" => n.medias[at].pause()
+        "media_seek" => n.medias[at].seek(us_of(num(args, 1)?))
+        "media_set_loop" => { n.medias[at].looping = flag_at(args, 1)? }
+        "media_set_gain" => n.medias[at].set_gain(num(args, 1)?.to_f32())
+        "media_set_keys" => {
+            let keys = id_at(args, 1)?
+            n.medias[at].set_keys(if keys == 0 { .None } else { .Some(keys) })
+        }
+        _ => fail BadArgs {}
+    }
+    .Undefined
+}
+
+priv fn Native.run_cdm(mut n: Native, op: str, args: Vec<js.Value>) -> js.Value needs { drm.Cdm, std.sys.Stdio } fails { BadArgs } {
+    if op == "cdm_create" {
+        let persistent = flag_at(args, 0)?
+        let made = try n.cdm_maker.open(persistent)
+        return match made {
+            .Ok(cdm) => {
+                let id = n.next_id()
+                n.keys.push(Keys { id, cdm })
+                number(id)
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("ENGINE cdm create failed: ${e.text}")
+                n.cdm_error = .Some(e.text.clone())
+                .Number(-1.0)
+            }
+        }
+    }
+    let id = id_at(args, 0)?
+    let promise = id_at(args, 1)?
+    let .Some(at) = n.keys.find_index({ k => k.id == id }) else { return .Undefined }
+    let cdm = n.keys[at].cdm
+    match op {
+        "cdm_set_cert" => cdm.set_server_certificate(promise, bytes_at(args, 2))
+        "cdm_generate" => cdm.create_session(promise, id_at(args, 2)?, bytes_at(args, 3))
+        "cdm_update" => cdm.update_session(promise, text_at(args, 2)?, bytes_at(args, 3))
+        "cdm_close" => cdm.close_session(promise, text_at(args, 2)?)
+        "cdm_remove" => cdm.remove_session(promise, text_at(args, 2)?)
+        _ => fail BadArgs {}
+    }
+    .Undefined
+}
+
+pub extern service Ops {
+    @c_symbol("beng_op") priv fn op() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+}
+
+@target(os: "linux")
+@c_fn("beng_op")
+pub fn run_op(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { js.Quick, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.SystemStdio } {
+        let op = js.frame_name(f).replace("__op_", "")
+        let id = js.frame_extra(f)
+        let n = std.hot.box_take<Native>(id)
+        let got = try n.run(op, js.frame_args(f))
+        std.hot.box_put<Native>(id, move n)
+        match got {
+            .Ok(v) => js.answer(f, v)
+            .Err(_) => js.throw(f, "host op \"$op\" was called with the wrong arguments")
+        }
+    }
+}

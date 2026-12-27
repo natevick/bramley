@@ -1,0 +1,320 @@
+namespace media
+
+priv const LONG_START: u8 = 1
+priv const EIGHT_SHORT: u8 = 2
+priv const LONG_STOP: u8 = 3
+
+priv const NOISE_BOOK: u8 = 13
+priv const OUT_OF_PHASE_BOOK: u8 = 14
+priv const IN_PHASE_BOOK: u8 = 15
+
+priv const MAX_QUANTIZED: u64 = 8191 + 60
+
+@derive(Copy)
+priv struct Info {
+    sequence: u8 = 0
+    shape: u64 = 0
+    max_sfb: u64 = 0
+    groups: u64 = 1
+    group_len: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+}
+
+priv struct Filter {
+    start: u64
+    end: u64
+    order: u64
+    downward: bool
+    taps: [f32; 13]
+}
+
+priv struct Channel {
+    info: Info
+    books: [u8; 128]
+    gains: [u16; 128]
+    filters: Vec<Filter>
+    last_shape: u64
+}
+
+priv struct Stereo {
+    together: [bool; 128]
+    inverts: bool
+    seeds: [u32; 128]
+}
+
+priv fn new_channel() -> Channel {
+    Channel {
+        info: Info {}, books: [0; 128], gains: [0; 128], filters: Vec.with_capacity(8), last_shape: 0,
+    }
+}
+
+priv fn read_info(mut b: Bits, data: [u8], long_count: u64, short_count: u64) -> Info fails { AacError } {
+    let _ = read_flag(mut b, data)?
+    let info = Info { sequence: read_bits(mut b, data, 2)?.to_u8(), shape: read_bits(mut b, data, 1)? }
+    if info.sequence == EIGHT_SHORT {
+        info.max_sfb = read_bits(mut b, data, 4)?
+        for _ in 0..7 {
+            if !read_flag(mut b, data)? { info.groups += 1 }
+            info.group_len[info.groups - 1] += 1
+        }
+        if info.max_sfb > short_count { fail .Malformed }
+    } else {
+        info.max_sfb = read_bits(mut b, data, 6)?
+        if read_flag(mut b, data)? { fail .Unsupported }
+        if info.max_sfb > long_count { fail .Malformed }
+    }
+    info
+}
+
+priv fn read_sections(mut b: Bits, data: [u8], info: Info, mut books: [u8; 128]) fails { AacError } {
+    let width: u64 = if info.sequence == EIGHT_SHORT { 3 } else { 5 }
+    let escape = (1u64 << width) - 1
+    for g in 0..info.groups {
+        let sfb: u64 = 0
+        while sfb < info.max_sfb {
+            let book = read_bits(mut b, data, 4)?.to_u8()
+            if book == 12 { fail .Malformed }
+            let end = sfb
+            loop {
+                let more = read_bits(mut b, data, width)?
+                end += more
+                if end > info.max_sfb { fail .Malformed }
+                if more != escape { break }
+            }
+            for i in sfb..end { books[g * 16 + i] = book }
+            sfb = end
+        }
+    }
+}
+
+priv fn gain_index(quarters: i64) -> u16 fails { AacError } {
+    if quarters < -255 || quarters > 255 { fail .Malformed }
+    (quarters + GAIN_ZERO).to_u16()
+}
+
+priv fn read_gains(
+    mut b: Bits, data: [u8], h: Huffman, global: i64, mut ch: Channel,
+) fails { AacError } {
+    let scale = global
+    let position: i64 = 0
+    let noise = global - 90
+    let first_noise = true
+    for g in 0..ch.info.groups {
+        for sfb in 0..ch.info.max_sfb {
+            let i = g * 16 + sfb
+            let book = ch.books[i]
+            if book == 0 { continue }
+            if book == NOISE_BOOK {
+                if first_noise {
+                    noise += read_bits(mut b, data, 9)?.to_i64() - 256
+                    first_noise = false
+                } else {
+                    noise += read_step(mut b, data, h)?
+                }
+                ch.gains[i] = gain_index(noise)?
+            } else if book > NOISE_BOOK {
+                position += read_step(mut b, data, h)?
+                ch.gains[i] = gain_index(-position)?
+            } else {
+                scale += read_step(mut b, data, h)?
+                if scale < 0 || scale > 255 { fail .Malformed }
+                ch.gains[i] = gain_index(scale - 100)?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Pulses { count: u64 = 0, start: u64 = 0, steps: [u64; 4] = [0; 4], sizes: [i32; 4] = [0; 4] }
+
+priv fn read_pulses(mut b: Bits, data: [u8]) -> Pulses fails { AacError } {
+    let p = Pulses { count: read_bits(mut b, data, 2)? + 1, start: read_bits(mut b, data, 6)? }
+    for i in 0..p.count {
+        p.steps[i] = read_bits(mut b, data, 5)?
+        p.sizes[i] = read_bits(mut b, data, 4)?.to_i32()
+    }
+    p
+}
+
+priv fn add_pulses(p: Pulses, info: Info, books: [u8; 128], bands: [u16], mut quantized: [i32]) fails { AacError } {
+    if p.start >= bands.len() - 1 { fail .Malformed }
+    let at = bands[p.start].to_u64()
+    let sfb = p.start
+    for i in 0..p.count {
+        at += p.steps[i]
+        if at >= FRAME { fail .Malformed }
+        while bands[sfb + 1].to_u64() <= at { sfb += 1 }
+        if sfb >= info.max_sfb || books[sfb] == 0 || books[sfb] >= NOISE_BOOK { continue }
+        if quantized[at] > 0 { quantized[at] += p.sizes[i] } else { quantized[at] -= p.sizes[i] }
+    }
+}
+
+priv fn read_taps(mut b: Bits, data: [u8], order: u64, resolution: u64) -> [f32; 13] fails { AacError } {
+    let width = resolution - read_bits(mut b, data, 1)?
+    let half = (1u64 << (resolution - 1)).to_f64()
+    let taps: [f32; 13] = [0.0; 13]
+    taps[0] = 1.0
+    for m in 1..order + 1 {
+        let raw = read_bits(mut b, data, width)?.to_i64()
+        if raw >= 1i64 << (width - 1).to_i64() { raw -= 1i64 << width.to_i64() }
+        let steps = if raw >= 0 { half - 0.5 } else { half + 0.5 }
+        let k = std.f64.sin(raw.to_f64() * std.f64.HALF_PI / steps).to_f32()
+        let old = taps
+        for i in 1..m { taps[i] = old[i] + k * old[m - i] }
+        taps[m] = k
+    }
+    taps
+}
+
+priv fn read_filters(
+    mut b: Bits, data: [u8], info: Info, bands: [u16], tns_bands: u64, mut filters: Vec<Filter>,
+) fails { AacError } {
+    let short = info.sequence == EIGHT_SHORT
+    let limit = std.num.min(tns_bands, info.max_sfb)
+    for w in 0..(if short { 8u64 } else { 1 }) {
+        let count = read_bits(mut b, data, if short { 1 } else { 2 })?
+        if count == 0 { continue }
+        let resolution = 3 + read_bits(mut b, data, 1)?
+        let bottom = bands.len() - 1
+        for _ in 0..count {
+            let top = bottom
+            let length = read_bits(mut b, data, if short { 4 } else { 6 })?
+            bottom = if length < top { top - length } else { 0 }
+            let order = read_bits(mut b, data, if short { 3 } else { 5 })?
+            if order == 0 { continue }
+            if order > 12 { fail .Malformed }
+            let downward = read_flag(mut b, data)?
+            let taps = read_taps(mut b, data, order, resolution)?
+            let start = bands[std.num.min(bottom, limit)].to_u64()
+            let end = bands[std.num.min(top, limit)].to_u64()
+            if start < end {
+                filters.push(Filter { start: w * 128 + start, end: w * 128 + end, order, downward, taps })
+            }
+        }
+    }
+}
+
+@inline
+priv fn limit(x: f32) -> f32 { std.f32.clamp(x, -1.0e20, 1.0e20) }
+
+priv fn apply_filter(f: Filter, mut spec: [f32]) {
+    let n = f.end - f.start
+    for i in 0..n {
+        let at = if f.downward { f.end - 1 - i } else { f.start + i }
+        let v = spec[at]
+        for k in 1..std.num.min(f.order, i) + 1 {
+            v -= f.taps[k] * spec[if f.downward { at + k } else { at - k }]
+        }
+        spec[at] = limit(v)
+    }
+}
+
+@overflow(wrap)
+priv fn next_random(seed: u32) -> u32 { seed * 1664525 + 1013904223 }
+
+priv fn fill_noise(mut band: [f32], level: f32, seed: u32) -> u32 {
+    let s = seed
+    let energy: f32 = 0.0
+    for x in mut band {
+        s = next_random(s)
+        x = s.to_i32().to_f32() / 2147483648.0
+        energy += x * x
+    }
+    let scale = if energy > 0.0 { level / std.f32.sqrt(energy) } else { 0.0 }
+    for x in mut band { x = x * scale }
+    s
+}
+
+priv fn dequantize(quantized: [i32], powers: [f32], gain: f32, mut out: [f32]) {
+    for i in 0..out.len() {
+        let q = quantized[i]
+        out[i] = if q >= 0 { powers[q.to_u64()] * gain } else { -(powers[(-q).to_u64()] * gain) }
+    }
+}
+
+priv fn read_channel(
+    mut d: Decoder, data: [u8], mut b: Bits, c: u64, shared: Option<Info>, is_right: bool,
+) fails { AacError } {
+    let global = read_bits(mut b, data, 8)?.to_i64()
+    let info = Info {}
+    if shared is .Some(s) { info = s } else {
+        info = read_info(mut b, data, d.long_bands.len() - 1, d.short_bands.len() - 1)?
+    }
+    let short = info.sequence == EIGHT_SHORT
+    d.channels[c].info = info
+    read_sections(mut b, data, info, mut d.channels[c].books)?
+    read_gains(mut b, data, d.huffman, global, mut d.channels[c])?
+    let pulses = Pulses {}
+    if read_flag(mut b, data)? {
+        if short { fail .Malformed }
+        pulses = read_pulses(mut b, data)?
+    }
+    d.channels[c].filters.clear()
+    if read_flag(mut b, data)? {
+        let tns_bands = if short { d.tns_short } else { d.tns_long }
+        read_filters(mut b, data, info, if short { d.short_bands.view_of() } else { d.long_bands.view_of() }, tns_bands, mut d.channels[c].filters)?
+        d.tools |= 1 << 18
+    }
+    if read_flag(mut b, data)? { fail .Unsupported }
+    note_tools(mut d.tools, info, pulses)
+    read_spectrum(mut d, data, mut b, c, pulses, is_right)?
+}
+
+priv fn note_tools(mut tools: u32, info: Info, pulses: Pulses) {
+    if info.sequence > 0 { tools |= 1u32 << (10 + info.sequence.to_u32()) }
+    tools |= if info.shape == 1 { 1u32 << 14 } else { 1u32 << 20 }
+    if pulses.count > 0 { tools |= 1u32 << 19 }
+}
+
+priv fn read_spectrum(
+    mut d: Decoder, data: [u8], mut b: Bits, c: u64, pulses: Pulses, is_right: bool,
+) fails { AacError } {
+    let info = d.channels[c].info
+    let short = info.sequence == EIGHT_SHORT
+    let window: u64 = 0
+    for g in 0..info.groups {
+        for sfb in 0..info.max_sfb {
+            let book = d.channels[c].books[g * 16 + sfb]
+            if book == 0 || book >= NOISE_BOOK { continue }
+            d.tools |= 1u32 << (book.to_u32() - 1)
+            for w in window..window + info.group_len[g].to_u64() {
+                let (from, to) = band_range(if short { d.short_bands.view_of() } else { d.long_bands.view_of() }, w, sfb)
+                read_coefficients(mut b, data, d.huffman, book.to_u64(), mut d.quantized.items.slice_mut(from, to))?
+            }
+        }
+        window += info.group_len[g].to_u64()
+    }
+    if pulses.count > 0 { add_pulses(pulses, info, d.channels[c].books, d.long_bands, mut d.quantized)? }
+
+    let first = c * FRAME
+    for i in first..first + FRAME { d.spec[i] = 0.0 }
+    window = 0
+    for g in 0..info.groups {
+        for sfb in 0..info.max_sfb {
+            let band = g * 16 + sfb
+            let book = d.channels[c].books[band]
+            if book == 0 || book > NOISE_BOOK { continue }
+            let gain = d.gains[d.channels[c].gains[band].to_u64()]
+            let seed = d.seed
+            if book == NOISE_BOOK {
+                d.tools |= 1 << 17
+                let repeats = is_right && d.stereo.together[band] && d.channels[c - 1].books[band] == NOISE_BOOK
+                if repeats { seed = d.stereo.seeds[band] } else { d.stereo.seeds[band] = seed }
+            }
+            for w in window..window + info.group_len[g].to_u64() {
+                let (from, to) = band_range(if short { d.short_bands.view_of() } else { d.long_bands.view_of() }, w, sfb)
+                if book == NOISE_BOOK {
+                    seed = fill_noise(mut d.spec.items.slice_mut(first + from, first + to), gain, seed)
+                } else {
+                    dequantize(d.quantized.view_of()[from..to], d.powers, gain, mut d.spec.items.slice_mut(first + from, first + to))
+                }
+            }
+            if book == NOISE_BOOK { d.seed = seed }
+        }
+        window += info.group_len[g].to_u64()
+    }
+}
+
+@inline
+priv fn band_range(bands: [u16], w: u64, sfb: u64) -> (u64, u64) {
+    (w * 128 + bands[sfb].to_u64(), w * 128 + bands[sfb + 1].to_u64())
+}

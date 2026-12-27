@@ -1,0 +1,45 @@
+namespace core
+
+test "a quit with a request stuck in the air is over in time and says work is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.hold(SONGS)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, _ => World.waiting() })
+            let began = std.sys.Clock.now()
+            Core.close(move c, s)
+            assert !h.office.settle() && std.sys.Clock.now() - began < 2_500 * MS
+            assert h.office.abandon() && !there(h.slot.socket_path())
+            World.hold("")
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a quit with nothing stuck ends every worker and takes the socket away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        let socket = h.slot.socket_path()
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { core, _ => core.signed_in() }) && there(socket)
+            Core.close(move c, s)
+            assert h.office.settle()
+            std.tasks.Task.join_ok(move crew)
+        }
+        House.close(move h)
+        assert !there(socket)
+    }
+}

@@ -1,0 +1,301 @@
+namespace desk
+
+priv const FAKE: str = "Fake/User+Token.0Az9-0123456789abcdef=="
+priv const QUICK: Waits = Waits { open_ms: 700, work_ms: 700 }
+priv const TOOL_WAIT: u64 = 20_000_000_000
+
+priv const BUS_CONF: str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path=SOCKET</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#
+
+@derive(Copy, Show)
+pub enum RigError { NotOurBus, NotReady }
+
+priv service BusControl { fn point(address: Option<str>) }
+
+priv layer BusAddress.Moved: BusAddress, BusControl {
+    let state: Shared<Mutex<Option<str>>> = Shared.new_mutex<Option<str>>(.None)
+    fn found() -> Option<str> { Shared.with_mutex(state, { at => at.clone() }) }
+    fn point(address: Option<str>) { Shared.with_mutex(state, { at => at = address.clone() }) }
+}
+
+priv linear struct Rig {
+    root: str
+    address: str
+    bus: std.sys.IoChild
+}
+
+priv fn rig_command(root: str, address: str, program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "HOME=$root", "XDG_RUNTIME_DIR=$root/run", "XDG_DATA_HOME=$root/data",
+        "DBUS_SESSION_BUS_ADDRESS=$address",
+    ])
+    cmd
+}
+
+priv fn rig_spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+}
+
+priv fn Rig.up(s: Scratch) -> Rig needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Env.TestControl, BusControl } fails { std.sys.IoError } {
+    let root = s.path()
+    let address = "unix:path=$root/bus"
+    std.sys.Fs.create_dir_mode("$root/run", 0o700)?
+    std.sys.Fs.create_dir_mode("$root/data", 0o700)?
+    std.sys.write_text("$root/bus.conf", BUS_CONF.replace("SOCKET", "$root/bus"))?
+    std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", address)
+    BusControl.point(bus_address())
+    std.sys.Env.Test.set("XDG_RUNTIME_DIR", "$root/run")
+    std.sys.Env.Test.set("HOME", root)
+    let bus = rig_spawn(rig_command(root, address, "dbus-daemon", ["--nofork", "--config-file=$root/bus.conf"]))?
+    errdefer std.sys.IoChild.abort(move bus)
+    for _ in 0..500 {
+        if std.sys.Fs.exists("$root/bus")? { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Rig { root, address, bus: move bus }
+}
+
+priv fn Rig.down(move r: Rig) needs { std.sys.Process } {
+    let Rig { root: _, address: _, bus } = move r
+    std.sys.IoChild.abort(move bus)
+}
+
+priv fn Rig.guard(r: Rig) needs { std.sys.Env } fails { RigError } {
+    if bus_address() != .Some(r.address.clone()) || !r.address.starts_with("unix:path=/tmp/desk-") { fail .NotOurBus }
+}
+
+priv fn Rig.keyring(r: Rig, password: Option<str>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Clock, std.sys.Env, Dbus, BusAddress } fails { std.sys.IoError, RigError } {
+    r.guard()?
+    let args: Vec<str> = ["--foreground", "--components=secrets"]
+    if password.is_some() { args.push("--unlock") }
+    let ring = rig_spawn(rig_command(r.root, r.address, "gnome-keyring-daemon", args))?
+    errdefer std.sys.IoChild.abort(move ring)
+    if password is .Some(text) { ring.write_all(std.bytes.of_str(text))? }
+    ring.close_stdin()
+    for _ in 0..500 {
+        if on_bus(Waits {}) == .Some(true) { return move ring }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail .NotReady
+}
+
+priv struct Told { code: u8, out: str }
+
+priv fn Rig.tool(r: Rig, program: str, args: [str], input: str) -> Told needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, RigError } {
+    r.guard()?
+    let cmd = rig_command(r.root, r.address, program, args)
+    std.sys.timeout(mut cmd, TOOL_WAIT)
+    let child = rig_spawn(cmd)?
+    let sent = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    let done = std.sys.IoChild.close(move child)?
+    sent?
+    Told { code: match done.status { .Code { code } => code, _ => 255 }, out: done.stdout.clone() }
+}
+
+priv fn Rig.lookup(r: Rig, service_name: str) -> Told needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, RigError } {
+    r.tool("secret-tool", ["lookup", "service", service_name.clone(), "username", "music-user-token"], "")?
+}
+
+priv fn Rig.lock(r: Rig) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, RigError } {
+    let done = r.tool("dbus-send", [
+        "--session", "--print-reply", "--dest=org.freedesktop.secrets", "/org/freedesktop/secrets",
+        "org.freedesktop.Secret.Service.Lock", "array:objpath:/org/freedesktop/secrets/collection/login",
+    ], "")?
+    if done.code != 0 { fail .NotReady }
+}
+
+priv fn Rig.halt(r: Rig, pid: u32, signal: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, RigError } {
+    if r.tool("sh", ["-c", "kill -$signal $pid"], "")?.code != 0 { fail .NotReady }
+}
+
+test "a token goes both ways between desk and secret-tool through gnome-keyring" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(Waits {}) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        let ring = rig.keyring(.Some("pw"))?
+        defer std.sys.IoChild.abort(move ring)
+        assert Keyring.open() == .Some(true) && !Keyring.locked()
+        assert Keyring.read(NAME)?.is_none() && rig.lookup(NAME)?.code == 1
+
+        Keyring.write(NAME, hidden(FAKE))?
+        let theirs = rig.lookup(NAME)?
+        let same = theirs.code == 0 && theirs.out == FAKE
+        assert same
+        let described = rig.tool("secret-tool", ["search", "service", NAME, "username", "music-user-token"], "")?
+        let labelled = described.out.contains("label = keyring:music-user-token@bramley-test\n")
+        assert labelled
+
+        let stored = rig.tool("secret-tool", ["store", "--label=keyring:music-user-token@bramley-test", "service", NAME, "username", "music-user-token"], "written-by-secret-tool")?
+        assert stored.code == 0
+        assert Keyring.read(NAME)? is .Some(back) && back.eq_str("written-by-secret-tool")
+
+        for n in [1u64, 15, 16, 17, 2_000] {
+            let token = "t".repeat(n)
+            Keyring.write(NAME, hidden(token))?
+            assert Keyring.read(NAME)? is .Some(kept) && kept.eq_str(token)
+        }
+        assert Keyring.read("bramley")?.is_none()
+        Keyring.delete(NAME)?
+        Keyring.delete(NAME)?
+        assert Keyring.read(NAME)?.is_none() && rig.lookup(NAME)?.code == 1
+    } } }
+}
+
+test "sign-in through the system keyring survives a restart and imports an old file" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(Waits {}) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        let ring = rig.keyring(.Some("pw"))?
+        defer std.sys.IoChild.abort(move ring)
+        std.sys.Env.Test.set("BRAMLEY_KEYRING_SERVICE", NAME)
+        std.sys.write_text(dir.join(USER_TOKEN), "$FAKE\n")?
+        let user = Credentials.system(dir.path())
+        defer Credentials.close(move user)
+        assert holds(try user.load(), FAKE) && user.storage() == .Some("keyring")
+        assert !std.sys.Fs.exists(dir.join(USER_TOKEN))?
+        let moved = rig.lookup(NAME)?.out == FAKE
+        assert moved
+        let again = Credentials.system(dir.path())
+        defer Credentials.close(move again)
+        assert holds(try again.load(), FAKE)
+        again.clear()?
+        assert state_of(try user.load()) == "signed out"
+    } } }
+}
+
+test "a locked keyring whose prompt is dismissed is an error, never a file" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(Waits {}) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        let ring = rig.keyring(.Some("pw"))?
+        defer std.sys.IoChild.abort(move ring)
+        Keyring.write(NAME, hidden(FAKE))?
+        rig.lock()?
+        assert Keyring.locked()
+        assert (try Keyring.read(NAME)) is .Err(.Dismissed)
+        assert (try Keyring.write(NAME, hidden("other"))) is .Err(.Dismissed)
+        assert (try Keyring.write("another-service", hidden("other"))) is .Err(.Dismissed)
+        assert (try Keyring.delete(NAME)) is .Err(.Dismissed)
+        std.sys.Env.Test.set("BRAMLEY_KEYRING_SERVICE", NAME)
+        std.sys.write_text(dir.join(USER_TOKEN), "file-token\n")?
+        let user = Credentials.system(dir.path())
+        defer Credentials.close(move user)
+        assert state_of(try user.load()) == NO_ANSWER && user.storage() == .Some("keyring")
+        assert (try user.clear()) is .Err(.Unavailable)
+        assert std.sys.Fs.exists(dir.join(USER_TOKEN))?
+    } } }
+}
+
+test "without a Secret Service on the bus, or without a bus, the file is used" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(Waits {}) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        assert bus_address().is_none() && Keyring.open() == .Some(false) && !Keyring.locked()
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=${dir.join("nothing")}")
+        BusControl.point(bus_address())
+        assert Keyring.open() == .Some(false)
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "autolaunch:")
+        BusControl.point(bus_address())
+        assert Keyring.open() == .Some(false)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        rig.guard()?
+        assert Keyring.open() == .Some(false) && !Keyring.locked()
+        let user = Credentials.system(dir.path())
+        defer Credentials.close(move user)
+        user.save(hidden(FAKE), { => true })?
+        assert user.storage() == .Some("file") && holds(try user.load(), FAKE)
+    } } }
+}
+
+test "a keyring or a bus that stops answering is an error within the wait" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(QUICK) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        let ring = rig.keyring(.Some("pw"))?
+        defer std.sys.IoChild.abort(move ring)
+        Keyring.write(NAME, hidden(FAKE))?
+        rig.halt(ring.pid(), "STOP")?
+        let began = std.sync.wait_clock_ns()
+        assert Keyring.open().is_none() && Keyring.locked()
+        assert (try Keyring.read(NAME)) is .Err(.NoAnswer)
+        assert std.sync.wait_clock_ns() - began < 5_000_000_000
+        rig.halt(ring.pid(), "CONT")?
+        assert Keyring.read(NAME)? is .Some(kept) && kept.eq_str(FAKE)
+        rig.halt(rig.bus.pid(), "STOP")?
+        assert Keyring.open().is_none() && Keyring.locked()
+        rig.halt(rig.bus.pid(), "CONT")?
+    } } }
+}
+
+test "two matching items and a missing default collection are errors" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, Dbus, Crypt, BusAddress.Moved } { provide { Keyring.System(Waits {}) } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        let ring = rig.keyring(.Some("pw"))?
+        defer std.sys.IoChild.abort(move ring)
+        for extra in ["a", "b"] {
+            assert rig.tool("secret-tool", ["store", "--label=x", "service", NAME, "username", USER_TOKEN, "extra", extra.clone()], "t")?.code == 0
+        }
+        assert (try Keyring.read(NAME)) is .Err(.Ambiguous)
+
+        let bare = Scratch.new()?
+        defer Scratch.close(move bare)
+        let second = Rig.up(bare)?
+        defer Rig.down(move second)
+        let empty = second.keyring(.None)?
+        defer std.sys.IoChild.abort(move empty)
+        assert Keyring.read(NAME)?.is_none()
+        assert (try Keyring.write(NAME, hidden(FAKE))) is .Err(.NoCollection)
+    } } }
+}
+
+test "the rig refuses a bus it did not start" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, BusAddress.Moved } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let rig = Rig.up(dir)?
+        defer Rig.down(move rig)
+        rig.guard()?
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        assert (try rig.guard()) is .Err(.NotOurBus)
+        std.sys.Env.Test.unset("DBUS_SESSION_BUS_ADDRESS")
+        assert (try rig.guard()) is .Err(.NotOurBus)
+    } }
+}
+
+test "no error and no Show of a token carries the token" {
+    let token = hidden(FAKE)
+    assert !"$token".contains(FAKE) && !"${Option.Some(token)}".contains("Fake/User")
+    let errors: Vec<KeyringError> = [.NoAnswer, .Locked, .Dismissed, .NoCollection, .Ambiguous, .Refused, .Unreadable]
+    for e in errors { assert !"$e".contains("Fake/User") }
+    let shown: Vec<CredentialError> = [.Unavailable, .Stale, .FileNotWritten, .FileNotRemoved]
+    for e in shown { assert !"$e".contains("Fake/User") && "$e".len() > 20 }
+}
+
+test "a damaged secret is unreadable" {
+    provide { Crypt } {
+    let key = zeros(16)
+    let iv = zeros(16)
+    assert (try open_sealed(key, iv, zeros(16))) is .Err(.Unreadable)
+    assert (try open_sealed(key, iv, zeros(5))) is .Err(.Unreadable)
+    assert (try open_sealed(key, zeros(3), zeros(16))) is .Err(.Unreadable)
+    let sealed = seal(key, FAKE)?
+    let opened = open_sealed(key, sealed.iv, sealed.bytes)? == FAKE
+    assert opened
+    }
+}

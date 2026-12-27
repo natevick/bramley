@@ -1,0 +1,10 @@
+Package {
+    name: "mac_pictures"
+    entry: "mac_pictures.main"
+    deps: [
+        Dep { name: "bramley", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "bramley_dev", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

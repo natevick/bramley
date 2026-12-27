@@ -1,0 +1,137 @@
+namespace mcp
+
+pub const DISCLOSED: str = "mcp-disclosed"
+pub const LINE_LIMIT: u64 = 1_048_576
+
+priv const CHUNK: u64 = 65_536
+priv const WAITING: u64 = 64
+priv const DRAIN_NS: u64 = 5_000_000_000
+
+pub fn disclose(config: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.stat(std.path.join(config, DISCLOSED))).is_err() { std.sys.Stdio.eprintln(DISCLOSURE) }
+}
+
+pub fn record_disclosed(config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config)?
+    api.write_private(std.path.join(config, DISCLOSED), b"dismissed\n")?
+}
+
+priv struct Lines { held: std.bytes.Bytes, start: u64 = 0, scanned: u64 = 0, skipping: bool = false, ended: bool = false }
+
+priv enum Next { Line(Vec<u8>), TooLong, End }
+
+priv fn Lines.new() -> Lines { Lines { held: std.bytes.Bytes.new() } }
+
+priv fn Lines.next(mut l: Lines) -> Next needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let bytes = l.held.view_of()
+        let end = std.bytes.find_byte(bytes, l.scanned, bytes.len(), 10u8)
+        if end < bytes.len() {
+            let line = bytes[l.start..end].to_vec()
+            l.start = end + 1
+            l.scanned = l.start
+            if l.skipping { l.skipping = false } else { break .Line(line) }
+        } else if l.ended {
+            let rest = bytes[l.start..].to_vec()
+            l.start = bytes.len()
+            l.scanned = l.start
+            if rest.is_empty() || l.skipping { break .End }
+            break .Line(rest)
+        } else {
+            let left = bytes[l.start..].to_vec()
+            l.held.clear()
+            l.start = 0
+            let long = left.len() > LINE_LIMIT
+            if !long && !l.skipping { l.held.push_bytes(left) }
+            l.scanned = l.held.len()
+            l.ended = std.sys.Stdio.read_in_max(mut l.held, CHUNK)? == 0
+            if long && !l.skipping {
+                l.skipping = true
+                break .TooLong
+            }
+        }
+    }
+}
+
+priv fn say(out: std.sync.Mutex<bool>, line: str) needs { std.sys.Stdio } {
+    out.with { mut open =>
+        if open && (try std.sys.Stdio.write_out("$line\n")).is_err() { open = false }
+    }
+}
+
+priv struct Desk {
+    waiting: std.sync.Mutex<Vec<str>>
+    out: std.sync.Mutex<bool>
+    ended: std.sync.Atomic<u64>
+}
+
+priv fn open_desk() -> Desk { Desk { waiting: std.sync.Mutex.new([]), out: std.sync.Mutex.new(true), ended: std.sync.Atomic.new(0) } }
+
+priv fn close_desk(move d: Desk) {
+    let Desk { waiting, out, ended } = move d
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Atomic.into_inner(move ended)
+}
+
+priv fn forget(d: Desk, id: str) { d.waiting.with { mut w => w.retain({ held => held != id }) } }
+
+priv fn read(version: str, d: Desk, calls: std.sync.Channel<Asked>) -> Option<str> needs { std.sys.Stdio } {
+    let session = Session.new(version)
+    let lines = Lines.new()
+    loop {
+        let next: Next = try { lines.next()? } catch { std.sys.IoError { .. } => .End }
+        match next {
+            .End => return if session.opened() { .None } else { .Some("connection closed: initialize request") },
+            .TooLong => say(d.out, malformed()),
+            .Line(line) => match session.take(line) {
+                .Silent => {}
+                .Say(reply) => say(d.out, reply),
+                .Stop(why) => return .Some(why),
+                .Cancel(id) => forget(d, id),
+                .Call(asked) => {
+                    d.waiting.with { mut w => w.push(asked.id.clone()) }
+                    let _ = calls.send(asked)
+                }
+            },
+        }
+    }
+}
+
+priv fn read_all(version: str, d: Desk, calls: std.sync.Channel<Asked>) -> Option<str> needs { std.sys.Stdio } {
+    let why = read(version, d, calls)
+    d.ended.store(std.sync.wait_clock_ns(), .SeqCst)
+    std.sync.Channel.close(calls)
+    why
+}
+
+priv fn still_wanted(d: Desk, id: str) -> bool { d.waiting.with { mut w => w.any({ held => held == id }) } }
+
+priv fn work(d: Desk, calls: std.sync.Channel<Asked>) needs { App, std.sys.Stdio } {
+    loop {
+        let asked: Asked = try { calls.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let ended = d.ended.load(.SeqCst)
+        if ended != 0 && std.sync.wait_clock_ns() > ended + DRAIN_NS { continue }
+        if !still_wanted(d, asked.id) { continue }
+        finish(d, asked, call(asked.name, asked.args))
+    }
+}
+
+priv fn finish(d: Desk, asked: Asked, answer: Answer) needs { std.sys.Stdio } {
+    let wanted = still_wanted(d, asked.id)
+    forget(d, asked.id)
+    if wanted { say(d.out, result(asked, answer)) }
+}
+
+pub fn serve(version: str) -> Option<str> needs { App, std.sys.Stdio, std.tasks.Tasks } {
+    let told = version.clone()
+    let d = open_desk()
+    defer close_desk(move d)
+    let calls: std.sync.Channel<Asked> = std.sync.Channel.new(WAITING)
+    defer std.sync.Channel.release(move calls)
+    scope {
+        let reader = fork { read_all(told, d, calls) }
+        work(d, calls)
+        std.tasks.Task.join_ok(move reader)
+    }
+}

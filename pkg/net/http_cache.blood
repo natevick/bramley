@@ -1,0 +1,149 @@
+namespace net
+
+pub const MAX_ENTRY_BYTES: u64 = 524_288
+pub const MAX_TOTAL_BYTES: u64 = 2_097_152
+pub const MAX_ENTRIES: u64 = 256
+
+priv const SECOND: u64 = 1_000_000_000
+priv const PERSONAL: [str; 4] = ["authorization", "media-user-token", "music-user-token", "x-apple-music-user-token"]
+
+priv fn personal(name: str) -> bool {
+    for p in PERSONAL { if p == name { return true } }
+    false
+}
+
+priv struct Vary { name: str, value: Option<str> }
+
+priv struct Stored {
+    key: str
+    response: Response
+    vary: Vec<Vary>
+    fresh_until: u64
+    bytes: u64
+}
+
+pub struct Cache {
+    priv stored: Vec<Stored>
+    priv bytes: u64
+}
+
+pub fn Cache.new() -> Cache { Cache { stored: [], bytes: 0 } }
+
+pub fn Cache.len(c: Cache) -> u64 { c.stored.len() }
+
+pub fn Cache.held_bytes(c: Cache) -> u64 { c.bytes }
+
+pub fn Cache.clear(mut c: Cache) {
+    c.stored = []
+    c.bytes = 0
+}
+
+pub fn Cache.lookup(c: Cache, r: Request, now: u64) -> Option<Response> {
+    if !cacheable(r) { return .None }
+    for s in c.stored {
+        if s.key == r.url && s.fresh_until > now && s.matches(r) { return .Some(s.response.clone()) }
+    }
+    .None
+}
+
+pub fn Cache.store(mut c: Cache, r: Request, resp: Response, now: u64) {
+    if !cacheable(r) { return }
+    let lifetime = freshness(r, resp)
+    if lifetime == 0 { return }
+    let .Some(vary) = vary_of(r, resp) else { return }
+    let bytes = entry_bytes(r.url, resp)
+    let kept: Vec<Stored> = []
+    for s in move std.mem.take(mut c.stored) {
+        if s.fresh_until > now && s.key != r.url { kept.push(move s) }
+    }
+    c.stored = move kept
+    c.count()
+    let drop: u64 = 0
+    while drop < c.stored.len() && (c.bytes + bytes > MAX_TOTAL_BYTES || c.stored.len() - drop >= MAX_ENTRIES) {
+        c.bytes -= c.stored[drop].bytes
+        drop += 1
+    }
+    c.stored.drop_front(drop)
+    c.bytes += bytes
+    c.stored.push(Stored { key: r.url.clone(), response: resp.clone(), vary: move vary, fresh_until: now + lifetime * SECOND, bytes })
+}
+
+priv fn Cache.count(mut c: Cache) {
+    c.bytes = 0
+    for s in c.stored { c.bytes += s.bytes }
+}
+
+priv fn Stored.matches(s: Stored, r: Request) -> bool {
+    for v in s.vary { if field(r.headers, v.name) != v.value { return false } }
+    true
+}
+
+priv struct Directive { name: str, value: Option<str> }
+
+priv fn directives(cache_control: str) -> Vec<Directive> {
+    let out: Vec<Directive> = []
+    for part in cache_control.split(",") {
+        let (name, value) = try {
+            let p = std.text.split_once(part, "=")?
+            (p.before.trim(), Option<str>.Some(std.text.trim_matches(p.after.trim(), "\"")))
+        } catch { NotFound { .. } => (part.trim(), Option<str>.None) }
+        if !name.is_empty() { out.push(Directive { name: std.text.ascii_lower_str(name), value: move value }) }
+    }
+    out
+}
+
+priv fn has(ds: [Directive], name: str) -> bool {
+    for d in ds { if d.name == name { return true } }
+    false
+}
+
+priv fn value_of(ds: [Directive], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for d in ds { if d.name == name { found = d.value.clone() } }
+    found
+}
+
+pub fn cacheable(r: Request) -> bool {
+    r.use_cache && r.method == "GET" && r.body.is_none() && field(r.headers, "range").is_none() && !request_forbids_cache(r)
+}
+
+priv fn request_forbids_cache(r: Request) -> bool {
+    let cc = directives(field(r.headers, "cache-control") ?? "")
+    if has(cc, "no-cache") || has(cc, "no-store") || value_of(cc, "max-age") == .Some("0") { return true }
+    if std.text.ascii_lower_str(field(r.headers, "pragma") ?? "").contains("no-cache") { return true }
+    for h in r.headers { if std.text.ascii_lower_str(h.name).starts_with("if-") { return true } }
+    false
+}
+
+priv fn freshness(r: Request, resp: Response) -> u64 {
+    if resp.error.is_some() || resp.status != 200 || resp.body.len() > MAX_ENTRY_BYTES { return 0 }
+    let cc = directives(field(resp.headers, "cache-control") ?? "")
+    if has(cc, "no-store") || has(cc, "no-cache") { return 0 }
+    for name in PERSONAL { if field(r.headers, name).is_some() && !has(cc, "public") { return 0 } }
+    let max_age = std.num.min(seconds(value_of(cc, "max-age") ?? ""), YEAR)
+    let age = seconds((field(resp.headers, "age") ?? "").trim())
+    if age >= max_age { 0 } else { max_age - age }
+}
+
+priv const YEAR: u64 = 31_536_000
+
+priv fn seconds(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+priv fn vary_of(r: Request, resp: Response) -> Option<Vec<Vary>> {
+    let out: Vec<Vary> = []
+    for part in (field(resp.headers, "vary") ?? "").split(",") {
+        let name = std.text.ascii_lower_str(part.trim())
+        if name == "*" { return .None }
+        if !name.is_empty() {
+            let value = field(r.headers, name)
+            out.push(Vary { name: move name, value: move value })
+        }
+    }
+    .Some(move out)
+}
+
+priv fn entry_bytes(key: str, resp: Response) -> u64 {
+    let n = key.len() + resp.url.len() + resp.body.len()
+    for h in resp.headers { n += h.name.len() + h.value.len() }
+    n
+}

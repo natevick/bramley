@@ -1,0 +1,183 @@
+namespace bramley
+
+priv const PLAYER_GRACE_MS: u64 = 400
+
+pub const NO_ANSWER: str = "another Bramley is running but did not answer"
+
+extern service Shell {
+    fn renderer() -> Option<std.ffi.CStr> = "bramley_renderer"
+    fn right_button(window: u64) = "bramley_right_button"
+    fn rest_with(wait: std.ffi.CFn<fn(i32, i32) -> i32>) = "bramley_rest_with"
+    @c_symbol("bramley_lend") fn lend_body() -> std.ffi.CFn<fn(i32, i32) -> i32>
+    @c_symbol("bramley_drag") fn drag_body() -> std.ffi.CFn<ui.LiveEventCAbi>
+}
+
+@c_fn("bramley_lend")
+pub fn lend(fd: i32, ms: i32) -> i32 { provide { std.os.Libc } { std.os.term_poll(fd, 1, ms) } }
+
+pub struct Launch { pub status: Option<str> = .None }
+
+pub fn window_args(args: [str]) -> Launch fails { desk.Failure } {
+    let l = Launch {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] != "--status" { fail desk.Failure { code: 1, why: "unknown argument ${args[i]}" } }
+        if i + 1 >= args.len() { fail desk.Failure { code: 1, why: "--status needs a value" } }
+        l.status = .Some(args[i + 1].clone())
+        i += 2
+    }
+    l
+}
+
+pub fn from_grid(covers: app.Grid, n: u64) -> Option<image.Image> {
+    if n < covers.cells.len() { .Some(covers.cells[n].image.clone()) } else { .None }
+}
+
+priv fn warm(args: [str], keys: player.Keys) -> u8 needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    let slot: Option<desk.Slot> = (try desk.own_slot()).ok()
+    if app.warm_starts(args, slot) is .Some(code) { return code }
+    let .Some(own) = slot else { return 1 }
+    if (try app.config_dir()) is .Err(e) { return app.warm_ended(.Err(app.WarmError { why: "$e" })) }
+    keys.user.with({ user => keys.developer.with({ developer => warmed(developer, user, own) }) })
+}
+
+priv fn warmed(developer: view desk.DeveloperToken, user: view desk.Credentials, slot: desk.Slot) -> u8 needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let root = api.cache_dir()
+    provide { app.Tokens(developer, user, .Some(slot.clone())) } { app.warm_ended(try app.warm_run(user, root)) }
+}
+
+priv fn agent(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    try {
+        let slot = desk.own_slot()?
+        if args.len() != 1 { fail desk.Failure { code: 1, why: "usage: bramley mcp" } }
+        mcp.disclose(app.config_dir()?)
+        let why = provide { mcp.App.Running(slot) } { mcp.serve(net.VERSION) }
+        if why is .Some(w) { fail desk.Failure { code: 1, why: w } }
+        0
+    } catch {
+        desk.Failure { why, .. } => said("bramley mcp", 1, why),
+        app.ConfigError { why } => said("bramley mcp", 1, why),
+    }
+}
+
+priv fn said(who: str, code: u8, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$who: $why")
+    code
+}
+
+priv fn without_window(args: [str], keys: player.Keys) -> Option<u8>
+    needs {
+        api.Http, desk.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks
+    } {
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+        return .Some(if (try std.sys.Stdio.write_out("bramley ${net.VERSION}\n")).is_ok() { 0 } else { 1 })
+    }
+    if !desk.is_command(args) { return .None }
+    if args[0] == "warm" { return .Some(warm(args, keys)) }
+    if args[0] == "mcp" { return .Some(agent(args)) }
+    try { .Some(desk.client(desk.own_slot()?, args)?) } catch {
+        desk.Failure { code, why } => .Some(said("bramley", code, why)),
+        std.sys.IoError { kind, .. } => .Some(said("bramley", 1, "$kind")),
+    }
+}
+
+priv linear struct Front { launch: Launch, config: str, slot: desk.Slot, held: Option<desk.Held>, signals: std.sys.SignalWatcher }
+
+priv fn first_one(launch: Launch) -> Result<Front, u8> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Unix } {
+    let (slot, config) = try { (desk.own_slot()?, app.config_dir()?) } catch {
+        desk.Failure { why, .. } => return .Err(said("Error", 1, why)),
+        app.ConfigError { why } => return .Err(said("Error", 1, why)),
+    }
+    let watched: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term, .Hup, .Quit])
+    let signals = match move watched {
+        .Ok(w) => move w,
+        .Err(e) => return .Err(said("Error", 1, "signals cannot be watched: ${e.kind}")),
+    }
+    let claimed: Result<desk.Held, desk.NotFirst> = try slot.claim(desk.wire([]))
+    let code = match move claimed {
+        .Ok(held) => return .Ok(Front { launch: launch.clone(), config, slot, held: .Some(move held), signals: move signals }),
+        .Err(why) => {
+            if why is .Unguarded(_) {
+                std.sys.Stdio.eprintln("bramley: WARNING: no instance channel at ${slot.dir()}; CLI commands cannot reach this copy and another launch will start a second one")
+                return .Ok(Front { launch: launch.clone(), config, slot, held: .None, signals: move signals })
+            }
+            handed_over(launch, why)
+        }
+    }
+    hush(move signals)
+    .Err(code)
+}
+
+priv fn handed_over(launch: Launch, why: desk.NotFirst) -> u8 needs { std.sys.Stdio } {
+    let .Running(reply) = why else { return said("Error", 1, NO_ANSWER) }
+    if launch.status.is_some() { std.sys.Stdio.eprintln("bramley: --status ignored: Bramley is already running") }
+    if desk.outcome(reply) is .Err(f) { said("bramley", f.code, f.why) } else { 0 }
+}
+
+priv fn hush(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    if (try signals.close()) is .Err(e) { std.sys.Stdio.eprintln("bramley: signals are still watched: ${e.kind}") }
+}
+
+pub fn program(args: [str], keys: player.Keys, bell: player.Bell) -> u8
+    needs {
+        api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Spawner, player.Sys, Extra, Shell, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, ui.WindowHost
+    } {
+    if without_window(args, keys) is .Some(code) { return code }
+    let launch = try { window_args(args)? } catch { desk.Failure { code, why } => return said("Error", code, why) }
+    open_window(launch, keys, bell)
+}
+
+pub fn open_window(launch: Launch, keys: player.Keys, bell: player.Bell) -> u8
+    needs {
+        api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Spawner, player.Sys, Extra, Shell, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, ui.WindowHost
+    } {
+    let first = first_one(launch)
+    let front = match move first {
+        .Ok(front) => move front,
+        .Err(code) => return code,
+    }
+    front.run(keys, bell)
+}
+
+priv fn Front.run(move f: Front, keys: player.Keys, bell: player.Bell) -> u8
+    needs {
+        api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Spawner, player.Sys, Extra, Shell, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost
+    } {
+    let Front { launch, config, slot, held, signals } = move f
+    defer hush(move signals)
+    let setup = core.Setup { slot, bell, cache_dir: api.cache_dir(), status_file: launch.status.clone(), media_keys: media_keys_on(config) }
+    let office = core.Office.open(setup, move held)
+    defer core.Office.close(move office)
+    let colours: Option<str> = if std.os.target() is .MacOs { .None } else { colors_file(std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME")) }
+    let theme = Theme.new(.Omarchy, colours)
+    let _ = theme.tick(std.sys.Clock.now())
+    let a = App.new(theme.palette, WINDOW_W_PT, WINDOW_H_PT)
+    a.keys.mac = std.os.target() is .MacOs
+    a.screens.library.mac = a.keys.mac
+    let s = Screen.open(a, ui.SurfaceMode.Standard { min_w_pt: MIN_W_PT, min_h_pt: MIN_H_PT })
+    if !s.sh.is_open() { return said("Error", 1, "no window could be opened") }
+    defer s.sh.close()
+    Shell.right_button(s.sh.host_handle())
+    Shell.rest_with(Shell.lend_body())
+    keys.user.with({ user => keys.developer.with({ developer => session(office, user, developer, mut a, mut s, mut theme, bell, signals) }) })
+    0
+}
+
+priv fn session(office: core.Office, user: desk.Credentials, developer: desk.DeveloperToken, mut a: App, mut s: Screen, mut theme: Theme, bell: player.Bell, signals: std.sys.SignalWatcher)
+    needs {
+        api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Spawner, player.Sys, Extra, Shell, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost
+    } {
+    scope {
+        let crew = fork { office.work(user, developer) }
+        let c = core.Core.open(office, user, developer)
+        c.check_sign_in()
+        s.live(mut a, mut c, mut theme, bell, signals)
+        s.sh.close()
+        core.Core.close(move c, a.screens)
+        if !office.settle() || !player.settle(PLAYER_GRACE_MS) {
+            let _ = office.abandon()
+            std.os.exit(0)
+        }
+        std.tasks.Task.join_ok(move crew)
+    }
+}

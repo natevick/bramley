@@ -1,0 +1,209 @@
+namespace core
+
+pub const DETAIL_DEADLINE_NS: u64 = 10_000_000_000
+pub const MAX_TRACKS: u64 = 1_000
+pub const WINDOW: u64 = 100
+
+@derive(Eq)
+pub struct Model {
+    pub item: api.Item
+    pub tracks: Vec<api.Item> = []
+    pub at: Vec<Option<u64>> = []
+    pub first_page: u64 = 0
+    pub next: Option<str> = .None
+    pub broken: bool = false
+    priv queued: u64 = 0
+}
+
+pub fn Model.new(move detail: api.Detail) -> Model {
+    let api.Detail { item, tracks } = move detail
+    let m = Model { item }
+    m.add(move tracks)
+    m.first_page = m.queued
+    m
+}
+
+pub fn Model.add(mut m: Model, move page: api.Page) {
+    let api.Page { items, next, total: _ } = move page
+    for track in move items {
+        let song = track.kind == .Songs
+        let queued = track.kind == .MusicVideos || (song && track.playable)
+        if song && m.tracks.len() == MAX_TRACKS { m.broken = true } else if song {
+            m.at.push(if queued { .Some(m.queued) } else { .None })
+            m.tracks.push(track)
+        }
+        if queued { m.queued += 1 }
+    }
+    let capped = m.tracks.len() >= MAX_TRACKS
+    if capped && next.is_some() { m.broken = true }
+    m.next = if capped { .None } else { next }
+}
+
+pub fn Model.first_playable(m: Model) -> Option<u64> {
+    for i in 0..m.at.len() { if m.at[i].is_some() { return .Some(i) } }
+    .None
+}
+
+pub fn Model.summary(m: Model) -> str {
+    let n = m.tracks.len()
+    if m.next.is_some() || m.broken { return "$n+ songs" }
+    let ms: u64 = 0
+    for t in m.tracks { ms = std.u64.saturating_add(ms, t.duration_ms ?? 0) }
+    let minutes = std.u64.saturating_add(ms, 30_000) / 60_000
+    let length = if minutes < 60 { "$minutes min" } else { "${minutes / 60} hr ${minutes % 60} min" }
+    "$n song${if n == 1 { "" } else { "s" }}, $length"
+}
+
+@derive(Eq)
+pub enum Opening { Idle, Loading(u64), Loaded(Model), Failed(str) }
+
+@derive(Copy)
+priv struct Paging { id: u64, deadline: u64 }
+
+pub struct Detail {
+    pub state: Opening = .Idle
+    pub art: Art
+    priv open: Option<player.Queue> = .None
+    priv first: u64 = 0
+    priv more: Option<Paging> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DetailStatus { pub state: str, pub tracks: u64, pub complete: bool, pub art: bool, pub track_ids: Vec<str> }
+
+pub fn container(route: desk.Route) -> Option<player.Queue> {
+    match route {
+        .Album(id) if !id.starts_with("l.") => .Some(.Album(id.clone())),
+        .Playlist(id) if !id.starts_with("p.") => .Some(.Playlist(id.clone())),
+        _ => .None,
+    }
+}
+
+pub fn play_from(open: player.Queue, m: Model, index: u64) -> Option<player.Action> {
+    if index >= m.at.len() { return .None }
+    let .Some(at) = m.at[index] else { return .None }
+    if at < m.first_page { return .Some(.PlayIn(open.clone(), at)) }
+    let ids: Vec<str> = []
+    for i in index..m.at.len() { if m.at[i].is_some() && ids.len() < WINDOW { ids.push(m.tracks[i].id.clone()) } }
+    .Some(.PlayIn(.Songs(ids), 0))
+}
+
+pub fn Detail.new(art_prefix: Option<str>) -> Detail { Detail { art: Art.new(.Detail, art_prefix) } }
+
+priv fn Detail.replace(mut d: Detail, open: Option<player.Queue>, move state: Opening) {
+    d.open = open.clone()
+    d.state = state
+    d.first = 0
+    d.more = .None
+    d.art.clear()
+}
+
+pub fn Detail.next_due(d: Detail) -> Option<u64> {
+    earlier(if d.state is .Loading(deadline) { .Some(deadline + 1) } else { .None }, if d.more is .Some(p) { .Some(p.deadline + 1) } else { .None })
+}
+
+pub fn Detail.tick(mut d: Detail, now: u64, signed_in: bool, route: desk.Route, mut ids: Ids) -> Option<api.Job> {
+    let want: Option<player.Queue> = if signed_in { container(route) } else { .None }
+    let deadline = after(now, DETAIL_DEADLINE_NS)
+    if want != d.open {
+        let call: api.Call = match want {
+            .Some(.Album(id)) => .Album(id.clone()),
+            .Some(.Playlist(id)) => .Playlist(id.clone()),
+            .Some(.Songs(_)) | .None => {
+                d.replace(.None, .Idle)
+                return .None
+            }
+        }
+        d.replace(want, .Loading(deadline))
+        d.first = ids.next()
+        return .Some(api.Job { id: d.first, call, deadline, revalidate: true })
+    }
+    if d.state is .Loading(until) && now > until {
+        d.state = .Failed("Apple Music did not answer in time")
+        d.first = 0
+        return .None
+    }
+    let next: Option<str> = if d.state is .Loaded(m) { m.next.clone() } else { .None }
+    let .Some(link) = next else { return .None }
+    if d.more is .Some(p) {
+        if now > p.deadline { d.give_up() }
+        return .None
+    }
+    let id = ids.next()
+    d.more = .Some(Paging { id, deadline })
+    .Some(api.Job { id, call: .Next(link), deadline })
+}
+
+priv fn Detail.give_up(mut d: Detail) {
+    d.more = .None
+    let was = std.mem.replace(mut d.state, .Idle)
+    d.state = match move was {
+        .Loaded(m) => .Loaded(Model { broken: true, next: .None, ..m }),
+        other => other,
+    }
+}
+
+priv fn Detail.add(mut d: Detail, page: api.Page) {
+    let was = std.mem.replace(mut d.state, .Idle)
+    d.state = match move was {
+        .Loaded(m) => {
+            m.add(page.clone())
+            .Loaded(m)
+        }
+        other => other,
+    }
+}
+
+pub fn Detail.receive(mut d: Detail, a: api.Answer, now: u64) -> bool {
+    if d.more is .Some(p) && p.id == a.id {
+        d.more = .None
+        if a.result is .Ok(.Page(page)) { d.add(page) } else { d.give_up() }
+        return true
+    }
+    if d.first == 0 || a.id != d.first { return false }
+    if a.refresh { return d.refreshed(a) }
+    d.state = match a.result {
+        .Ok(.Detail(found)) => .Loaded(Model.new(found.clone())),
+        .Ok(_) => .Failed("Apple Music sent an unexpected reply"),
+        .Err(e) => .Failed(cause(e)),
+    }
+    true
+}
+
+priv fn Detail.refreshed(mut d: Detail, a: api.Answer) -> bool {
+    d.first = 0
+    d.more = .None
+    match a.result {
+        .Ok(.Detail(found)) => d.state = .Loaded(Model.new(found.clone())),
+        .Err(.SignInNeeded) => d.open = .None,
+        _ => d.give_up(),
+    }
+    true
+}
+
+pub fn Detail.click(d: Detail, index: u64) -> Option<player.Action> {
+    if d.open is .Some(open) && d.state is .Loaded(m) { return play_from(open, m, index) }
+    .None
+}
+
+pub fn Detail.play_all(d: Detail) -> Option<player.Action> {
+    if d.state is .Loaded(m) && m.first_playable() is .Some(index) { return d.click(index) }
+    .None
+}
+
+pub fn Detail.shuffle(d: Detail) -> Option<player.Action> {
+    if d.open is .Some(open) && d.state is .Loaded(m) && m.first_playable().is_some() { return .Some(.Shuffle(open.clone())) }
+    .None
+}
+
+pub fn Detail.status(d: Detail) -> DetailStatus {
+    let state = match d.state {
+        .Idle => "idle",
+        .Loading(_) => "loading",
+        .Loaded(_) => "loaded",
+        .Failed(_) => "error",
+    }
+    let .Loaded(m) = d.state else { return DetailStatus { state, tracks: 0, complete: false, art: false, track_ids: [] } }
+    DetailStatus { state, tracks: m.tracks.len(), complete: m.next.is_none() && !m.broken, art: d.art.has(m.item), track_ids: [t.id.clone() for t in m.tracks] }
+}

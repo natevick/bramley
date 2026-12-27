@@ -1,0 +1,226 @@
+namespace player
+
+@derive(Copy)
+struct Pending { seq: u64, state: Option<PlayState>, position: Option<f64>, since: u64 }
+
+pub struct Playback {
+    priv link: Option<Link> = .None
+    priv answered: bool = false
+    priv queued: Vec<Command> = []
+    priv seq: u64 = 0
+    priv engine: u64 = 0
+    priv snap: Snapshot = Snapshot {}
+    priv pending: Option<Pending> = .None
+    priv signed_out: Option<str> = .None
+    priv shuffled: bool = false
+    priv volume: f32 = 1.0
+    priv generation: u64 = 0
+    priv background: u64 = 0
+}
+
+pub fn Playback.new(signed_out: bool) -> Playback {
+    Playback { signed_out: if signed_out { .Some("boot-unchecked") } else { .None } }
+}
+
+pub fn Playback.generation(p: Playback) -> u64 { p.generation }
+
+pub fn Playback.snapshot(p: Playback) -> Snapshot { p.snap.clone() }
+
+pub fn Playback.volume(p: Playback) -> f32 { p.volume }
+
+pub fn Playback.background_settled(p: Playback) -> bool { p.snap.background_done >= p.background }
+
+pub fn Playback.seq(p: Playback) -> u64 { p.seq }
+
+pub fn Playback.engine(p: Playback) -> u64 { p.engine }
+
+pub fn Playback.started(p: Playback) -> bool { p.link.is_some() }
+
+pub fn Playback.apply(mut p: Playback, action: Action) -> bool needs { Spawner, std.sys.Clock } {
+    if action is .Volume(v) { p.volume = v }
+    match action {
+        .PlaySong(id) => return p.play(.Songs([id.clone()]), 0, false)
+        .PlayIn(queue, start) => return p.play(queue, start, false)
+        .Shuffle(queue) => return p.play(queue, 0, true)
+        _ => {}
+    }
+    if !p.started() { return action is .Volume }
+    match action {
+        .PlaySong | .PlayIn | .Shuffle => {}
+        .TopUp(ids) => {
+            p.background += 1
+            p.dispatch(.TopUp(.Songs(ids.clone())))
+        }
+        .Play => p.send(.Play, .Some(.Playing), .None)
+        .Pause => p.send(.Pause, .Some(.Paused), .None)
+        .Seek(t) => p.send(.Seek(t), .None, .Some(t))
+        .Next => p.send(.Next, .None, .Some(0.0))
+        .Previous => p.send(.Previous, .None, .Some(0.0))
+        .Volume(v) => p.send(.Volume(v), .None, .None)
+        .SetShuffle(on) => {
+            p.shuffled = false
+            p.send(.Shuffle(on), .None, .None)
+        }
+        .SetRepeat(mode) => p.send(.Repeat(mode), .None, .None)
+        .QueueAdd(id) => p.send(.PlayLater(.Songs([id.clone()])), .None, .None)
+        .PlayNext(id) => p.send(.PlayNext(.Songs([id.clone()])), .None, .None)
+        .JumpTo(index, id) => p.send(.JumpTo { index, id: id.clone() }, .None, .Some(0.0))
+    }
+    true
+}
+
+priv fn Playback.play(mut p: Playback, queue: Queue, start: u64, shuffle: bool) -> bool needs { Spawner, std.sys.Clock } {
+    if p.signed_out.is_some() { return false }
+    p.generation += 1
+    if !p.started() {
+        p.link = .Some(Spawner.spawn())
+        p.answered = false
+        p.queued = []
+        p.seq = 0
+        p.snap = Snapshot {}
+        p.shuffled = false
+        p.engine += 1
+        p.background = 0
+        if p.volume != 1.0 { p.send(.Volume(p.volume), .None, .None) }
+    }
+    if p.shuffled && !shuffle {
+        p.shuffled = false
+        p.send(.Shuffle(false), .None, .None)
+    }
+    p.send(.SetQueue { queue: queue.clone(), start }, .None, .Some(0.0))
+    if shuffle && !p.shuffled {
+        p.shuffled = true
+        p.send(.Shuffle(true), .None, .None)
+    }
+    p.send(.Play, .Some(.Playing), .None)
+    true
+}
+
+priv fn Playback.send(mut p: Playback, move command: Command, state: Option<PlayState>, position: Option<f64>) needs { std.sys.Clock } {
+    p.seq += 1
+    let now = std.sys.Clock.now()
+    let held = p.pending ?? Pending { seq: 0, state: .None, position: .None, since: now }
+    held.seq = p.seq
+    held.since = now
+    if state.is_some() { held.state = state }
+    if position.is_some() { held.position = position }
+    p.pending = .Some(held)
+    p.dispatch(move command)
+}
+
+priv fn Playback.dispatch(mut p: Playback, move command: Command) {
+    if p.link.is_some() && !p.answered {
+        p.queued.push(move command)
+        return
+    }
+    let sent = if p.link is .Some(link) { link.send(move command) } else { false }
+    if !sent { p.pending = .None }
+}
+
+pub fn Playback.receive(mut p: Playback) -> bool needs { std.sys.Clock } { p.receive_at(std.sys.Clock.now()) }
+
+pub fn Playback.receive_at(mut p: Playback, now: u64) -> bool {
+    let changed = false
+    while p.link is .Some(link) {
+        match link.poll() {
+            .Err(.Empty) => break
+            .Err(.Closed) => p.lost(link)
+            .Ok(.Started) => {
+                p.answered = true
+                for command in std.mem.replace(mut p.queued, []) { p.dispatch(command.clone()) }
+            }
+            .Ok(.Refused(why)) => p.refused(link, why)
+            .Ok(.Shown(snap)) => p.show(snap, now)
+        }
+        changed = true
+    }
+    if p.pending is .Some(held) && now > held.since + HOLD_LIMIT_NS {
+        p.pending = .None
+        changed = true
+    }
+    changed
+}
+
+priv fn Playback.lost(mut p: Playback, link: Link) {
+    if !p.answered { return p.refused(link, .Failed("the player did not start")) }
+    link.hang_up()
+    p.link = .None
+    p.pending = .None
+}
+
+priv fn Playback.refused(mut p: Playback, link: Link, why: StartError) {
+    link.hang_up()
+    p.link = .None
+    p.pending = .None
+    match why {
+        .SignedOut => p.mark_signed_out("boot-noentry")
+        .Failed(text) => p.snap.error = .Some(.LoadFailed(text.clone()))
+    }
+}
+
+priv fn Playback.show(mut p: Playback, snap: Snapshot, now: u64) {
+    let fatal = match snap.error {
+        .Some(.SignInNeeded(_)) | .Some(.LoadFailed(_)) => true
+        .Some(.Playback(_)) | .None => false
+    }
+    if p.pending is .Some(was) {
+        let held = was
+        if snap.applied > p.snap.applied { held.since = now }
+        p.pending = if fatal || snap.applied >= held.seq { .None } else { .Some(held) }
+    }
+    if snap.error is .Some(.SignInNeeded(reason)) { p.mark_signed_out(reason) }
+    p.snap = snap.clone()
+    if fatal { p.shutdown() }
+}
+
+priv fn Playback.restart(mut p: Playback, signed_out: Option<str>) {
+    p.shutdown()
+    p.signed_out = signed_out.clone()
+    p.snap = Snapshot {}
+    p.pending = .None
+    p.background = 0
+}
+
+pub fn Playback.signed_in(mut p: Playback) { p.restart(.None) }
+
+pub fn Playback.sign_out(mut p: Playback) { p.restart(.Some("user-sign-out")) }
+
+pub fn Playback.relabel_signed_out(mut p: Playback, reason: str) {
+    if p.signed_out.is_some() { p.signed_out = .Some(reason.clone()) }
+}
+
+pub fn Playback.mark_signed_out(mut p: Playback, reason: str) {
+    if p.signed_out.is_none() { p.signed_out = .Some(reason.clone()) }
+}
+
+pub fn Playback.sign_in_reason(p: Playback) -> Option<str> { p.signed_out.clone() }
+
+pub fn Playback.shutdown(mut p: Playback) {
+    let .Some(link) = p.link else { return }
+    p.link = .None
+    p.queued = []
+    let _ = link.send(.Shutdown)
+    link.hang_up()
+}
+
+pub fn Playback.shown(p: Playback) -> Snapshot {
+    let shown = p.snap.clone()
+    if p.pending is .Some(held) {
+        shown.state = held.state ?? shown.state
+        if held.position.is_some() { shown.position = held.position }
+    }
+    shown
+}
+
+pub fn Playback.hold_ends(p: Playback) -> Option<u64> {
+    if p.pending is .Some(held) { .Some(held.since + HOLD_LIMIT_NS) } else { .None }
+}
+
+pub fn Playback.banner(p: Playback) -> Option<Banner> {
+    if p.signed_out.is_some() || p.snap.preview_only { return .Some(.SignInNeeded) }
+    match p.snap.error {
+        .Some(.SignInNeeded(_)) => .Some(.SignInNeeded)
+        .Some(.Playback(why)) | .Some(.LoadFailed(why)) => .Some(.Error(why.clone()))
+        .None => .None
+    }
+}

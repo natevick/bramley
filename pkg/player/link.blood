@@ -1,0 +1,101 @@
+namespace player
+
+pub shareable extern service Sys {
+    priv fn script_size() -> std.ffi.CSize = "bplayer_script_size"
+    priv fn script_copy(mut out: [u8]) = "bplayer_script_copy"
+    priv fn start(run: std.ffi.CFn<fn(u64) -> u64>, state: u64) -> i32 = "bplayer_start"
+    priv fn settle(limit_ms: u64) -> i32 = "bplayer_settle"
+    priv fn bell_new() -> i32 = "bplayer_bell_new"
+    priv fn bell_copy(fd: i32) -> i32 = "bplayer_bell_copy"
+    priv fn bell_ring(fd: i32) = "bplayer_bell_ring"
+    priv fn bell_answer(fd: i32) -> u64 = "bplayer_bell_answer"
+    priv fn bell_close(fd: i32) = "bplayer_bell_close"
+}
+
+pub fn settle(limit_ms: u64) -> bool needs { Sys } { Sys.settle(limit_ms) == 1 }
+
+@derive(Copy, Eq, Show)
+pub struct Bell { pub fd: i32 }
+
+pub fn Bell.none() -> Bell { Bell { fd: -1 } }
+
+pub fn Bell.new() -> Bell needs { Sys } { Bell { fd: Sys.bell_new() } }
+
+pub fn Bell.another(b: Bell) -> Bell needs { Sys } { if b.fd < 0 { b } else { Bell { fd: Sys.bell_copy(b.fd) } } }
+
+pub fn Bell.ring(b: Bell) needs { Sys } { if b.fd >= 0 { Sys.bell_ring(b.fd) } }
+
+pub fn Bell.answer(b: Bell) -> u64 needs { Sys } { if b.fd < 0 { 0 } else { Sys.bell_answer(b.fd) } }
+
+pub fn Bell.close(b: Bell) needs { Sys } { Sys.bell_close(b.fd) }
+
+@derive(Eq, Show)
+pub enum StartError { SignedOut, Failed(str) }
+
+@derive(Eq, Show)
+pub enum Report { Started, Refused(StartError), Shown(Snapshot) }
+
+pub linear struct Stage { pub commands: std.sync.Channel<Command>, priv reports: std.sync.Sink<Report>, priv bell: Bell }
+
+pub fn Stage.report(s: Stage, move report: Report) -> bool needs { Sys } {
+    let sent = s.reports.send(move report).is_ok()
+    s.bell.ring()
+    sent
+}
+
+pub fn Stage.free(move s: Stage) needs { Sys } {
+    let Stage { commands, reports, bell } = move s
+    std.sync.Channel.release(move commands)
+    std.sync.Sink.release(move reports)
+    bell.close()
+}
+
+linear struct Line { commands: std.sync.Sink<Command>, reports: std.sync.Channel<Report> }
+
+fn Line.new(bell: Bell) -> (Line, Stage) needs { Sys } {
+    let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded<Command>()
+    let reports: std.sync.Channel<Report> = std.sync.Channel.unbounded<Report>()
+    let to_player = commands.sink()
+    let from_player = reports.sink()
+    (Line { commands: move to_player, reports: move reports }, Stage { commands: move commands, reports: move from_player, bell: bell.another() })
+}
+
+fn Line.free(move l: Line) {
+    let Line { commands, reports } = move l
+    std.sync.Sink.release(move commands)
+    std.sync.Channel.release(move reports)
+}
+
+@derive(Copy, Eq)
+pub struct Link { priv line: u64 }
+
+pub fn connect(bell: Bell) -> (Link, Stage) needs { Sys } {
+    let (line, stage) = Line.new(bell)
+    match std.hot.try_box_new<Line>(move line) {
+        .Ok(id) => (Link { line: id }, move stage)
+        .Err(back) => {
+            Line.free(move back)
+            (Link { line: 0 }, move stage)
+        }
+    }
+}
+
+pub fn Link.send(l: Link, move command: Command) -> bool {
+    if l.line == 0 { return false }
+    let line = std.hot.box_take<Line>(l.line)
+    let sent = line.commands.send(move command).is_ok()
+    std.hot.box_put<Line>(l.line, move line)
+    sent
+}
+
+pub fn Link.poll(l: Link) -> Result<Report, std.sync.TryRecvError> {
+    if l.line == 0 { return .Err(.Closed) }
+    let line = std.hot.box_take<Line>(l.line)
+    let got = line.reports.try_recv()
+    std.hot.box_put<Line>(l.line, move line)
+    got
+}
+
+pub fn Link.hang_up(l: Link) { if l.line != 0 { Line.free(std.hot.box_into_inner<Line>(l.line)) } }
+
+pub service Spawner { fn spawn() -> Link }

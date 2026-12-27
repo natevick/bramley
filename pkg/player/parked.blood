@@ -1,0 +1,31 @@
+namespace player
+
+pub const WAKE_EVERY_NS: u64 = 30_000_000_000
+priv const SLIVER_PT: f64 = 8.0
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub fn is_parked(window: Option<Rect>, displays: [Rect]) -> bool {
+    let .Some(w) = window else { return false }
+    for d in displays {
+        let across = std.num.min(w.x + w.width, d.x + d.width) - std.num.max(w.x, d.x)
+        let down = std.num.min(w.y + w.height, d.y + d.height) - std.num.max(w.y, d.y)
+        if std.num.min(across, down) > SLIVER_PT { return false }
+    }
+    displays.len() > 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wake { Now, After(u64), Skip }
+
+@derive(Copy)
+pub struct Parking { pub parked: bool = false, priv asked: Option<u64> = .None }
+
+pub fn Parking.wake(mut p: Parking, now: u64) -> Wake {
+    if !p.parked { return .Now }
+    let due = if p.asked is .Some(at) { at + WAKE_EVERY_NS } else { now }
+    if now < due { return .Skip }
+    p.asked = .Some(now)
+    .After(WAKE_EVERY_NS)
+}

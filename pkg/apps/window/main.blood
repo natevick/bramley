@@ -1,0 +1,182 @@
+namespace window
+
+priv const W: f32 = 848.0
+priv const H: f32 = 1062.0
+priv const ROW_PT: f32 = 72.0
+priv const ART_PT: f32 = 64.0
+priv const LRU: u64 = 96
+priv const UI_MAX_IMAGES: u64 = 256
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Copy, Eq) pub enum Msg { Quit }
+
+pub struct State {
+    list: ui.VList
+    art: Art
+}
+
+pub struct Plan {
+    pub secs: u64 = 0
+    pub leg: u64 = 30
+    pub hold_all: bool = false
+    pub hold_textures: bool = false
+    pub shots: str = ""
+    pub stuck: bool = false
+}
+
+priv struct Tally {
+    frames: u64 = 0
+    uploads: u64 = 0
+    failed: u64 = 0
+    first: u64 = 1000
+    last: u64 = 0
+    slowest_ns: u64 = 0
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(236u8, 236u8, 240u8, 1.0)
+    let dim = ui.Color.srgb(150u8, 150u8, 160u8, 1.0)
+    let page = v.style(ui.Style { bg: .Some(ui.Color.srgb(18u8, 18u8, 22u8, 1.0)), clip_children: true })
+    let line = v.style(ui.Style { pad: ui.Insets.xy(16.0, 4.0) })
+    let title = v.style(ui.Style { color: .Some(ink) })
+    let sub = v.style(ui.Style { color: .Some(dim) })
+    let at = s.list.shown()
+    v.list("rows", ui.Box { h: .Fill, style: page }, at) { mut v =>
+        for i in at.first..at.end {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_PT }, gap: 12.0, align: .Center, style: line }) { mut v =>
+                v.image("art", ui.Size { w: ART_PT, h: ART_PT }, ui.ImageId { raw: s.art.id(i) })
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("title", "Row ${i + 1}: a generated album", title)
+                    v.text("sub", "Artist ${(i * 7919) % 613}, picture ${i + 1} of $ROWS", sub)
+                }
+            }
+        }
+    }
+}
+
+priv fn on(mut _s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Quit => cmds.quit() }
+    cmds
+}
+
+priv fn load_shown(mut s: State, mut sh: ui.Window, mut px: Vec<u8>, mut n: Tally) needs { ui.WindowHost } {
+    let at = s.list.shown()
+    for row in at.first..at.end { let _ = s.art.touch(row) }
+    for row in at.first..at.end {
+        if s.art.id(row) != 0u32 { continue }
+        let reuse = s.art.claim(row) ?? 0u32
+        paint_art(row, mut px)
+        let id = sh.replace_image(ui.ImageId { raw: reuse }, px.view_of(), ART_PX, ART_PX)
+        if id.is_none() { n.failed += 1 } else {
+            s.art.put(row, id.raw)
+            n.uploads += 1
+        }
+    }
+    if at.first < n.first { n.first = at.first }
+    if at.end > n.last { n.last = at.end }
+}
+
+priv fn far() -> f32 { ROWS.to_f32() * ROW_PT - H }
+
+priv fn fresh(cap: u64) -> State {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..ROWS {
+        heights.push(ui.engine.units(ROW_PT))
+        heads.push(false)
+    }
+    State { list: ui.VList.from(ROWS, 0, heights, heads, H, ROW_PT), art: Art.new(cap) }
+}
+
+priv fn shots(dir: str, stuck: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(W, H, "Gate 3 window", .Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let s = fresh(LRU)
+    let w = ui.Scene.open<Msg>(256, W, H)
+    let px: Vec<u8> = []
+    let n = Tally {}
+    for shot in 0..2u64 {
+        let _ = s.list.scroll_to(ui.engine.units(if shot == 0 || stuck { 0.0 } else { far() }))
+        load_shown(mut s, mut sh, mut px, mut n)
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let name = if shot == 0 { "top" } else { "end" }
+        if !sh.screenshot("$dir/$name.png") {
+            std.sys.Stdio.eprintln("no picture of the $name of the list")
+            return 3u8
+        }
+        let at = s.list.shown()
+        std.sys.Stdio.eprintln("shot $name rows=${at.first + 1}..${at.end}")
+    }
+    if n.failed > 0 { 4u8 } else { 0u8 }
+}
+
+pub fn scroll(p: Plan, over: () -> bool from { over }) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(W, H, "Gate 3 window", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let s = fresh(if p.hold_all || p.hold_textures { UI_MAX_IMAGES } else { LRU })
+    let kept: Vec<Vec<u8>> = []
+    if p.hold_all {
+        for row in 0..ROWS {
+            let one: Vec<u8> = []
+            paint_art(row, mut one)
+            kept.push(move one)
+        }
+    }
+    let w = ui.Scene.open<Msg>(256, W, H)
+    let px: Vec<u8> = []
+    let n = Tally {}
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let start = std.perf.now_ns()
+    let told = start
+    let before = start
+    loop {
+        let now = std.perf.now_ns()
+        n.slowest_ns = std.num.max(n.slowest_ns, now - before)
+        before = now
+        let _ = s.list.scroll_to(ui.engine.units(scroll_at(now - start, p.leg * SECOND, far())))
+        load_shown(mut s, mut sh, mut px, mut n)
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present(mut w, kind, true)
+        n.frames += 1
+        let alive = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(16u64, mut into, mut w, mut s, ui.OutlineText {}, draw, on)
+        }
+        if !alive { return 0u8 }
+        if now - told >= SECOND {
+            told = now
+            std.sys.Stdio.eprintln("t=${(now - start) / SECOND} frames=${n.frames} uploads=${n.uploads} failed=${n.failed} textures=${s.art.live()} kept=${kept.len()} rows=${n.first + 1}..${n.last} slowest_ms=${n.slowest_ns / 1_000_000}")
+            n.slowest_ns = 0
+            n.first = ROWS
+            n.last = 0
+        }
+        if over() { return 0u8 }
+        if p.secs > 0 && now - start > p.secs * SECOND { return 0u8 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let p = Plan {}
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let val = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if a == "--hold-all" { p.hold_all = true }
+        else if a == "--hold-textures" { p.hold_textures = true }
+        else if a == "--stuck" { p.stuck = true }
+        else if a == "--shots" { p.shots = move val; i += 1 }
+        else if a == "--secs" { p.secs = std.num.parse_u64(val) ?? 0; i += 1 }
+        else if a == "--leg" { p.leg = std.num.parse_u64(val) ?? 30; i += 1 }
+        else { std.sys.Stdio.eprintln("unknown option $a"); return 64u8 }
+        i += 1
+    }
+    provide { ui.WindowHost } {
+        if p.shots.is_empty() { scroll(p) { false } } else { shots(p.shots, p.stuck) }
+    }
+}

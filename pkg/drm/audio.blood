@@ -1,0 +1,436 @@
+namespace drm
+
+@repr(C)
+@derive(Copy)
+priv struct SampleSpec { format: i32, rate: u32, channels: u8 }
+
+@repr(C)
+@derive(Copy)
+priv struct BufferAttr { max_length: u32, target_length: u32, prebuf: u32, min_request: u32, fragment: u32 }
+
+@repr(C)
+priv struct Volume { channels: u8, values: [u32; 32] }
+
+pub shareable extern service Pulse {
+    priv fn mainloop_new() -> u64 = "pa_mainloop_new"
+    priv fn mainloop_free(m: u64) = "pa_mainloop_free"
+    priv fn mainloop_api(m: u64) -> u64 = "pa_mainloop_get_api"
+    priv fn mainloop_prepare(m: u64, timeout_us: i32) -> i32 = "pa_mainloop_prepare"
+    priv fn mainloop_poll(m: u64) -> i32 = "pa_mainloop_poll"
+    priv fn mainloop_dispatch(m: u64) -> i32 = "pa_mainloop_dispatch"
+    priv fn mainloop_wakeup(m: u64) = "pa_mainloop_wakeup"
+    priv fn context_new(api: u64, name: std.ffi.CStr) -> u64 = "pa_context_new"
+    priv fn context_connect(c: u64, server: Option<std.ffi.CStr>, flags: u32, spawn_api: u64) -> i32 = "pa_context_connect"
+    priv fn context_state(c: u64) -> i32 = "pa_context_get_state"
+    priv fn context_errno(c: u64) -> i32 = "pa_context_errno"
+    priv fn context_disconnect(c: u64) = "pa_context_disconnect"
+    priv fn context_unref(c: u64) = "pa_context_unref"
+    priv fn sink_info(c: u64, name: std.ffi.CStr, cb: std.ffi.CFn<fn(u64, u64, i32, u64) -> ()>, state: u64) -> u64 = "pa_context_get_sink_info_by_name"
+    priv fn error_text(code: i32) -> std.ffi.CStr = "pa_strerror"
+    priv fn stream_new(c: u64, name: std.ffi.CStr, spec: SampleSpec, map: u64) -> u64 = "pa_stream_new"
+    priv fn stream_connect(s: u64, device: Option<std.ffi.CStr>, attr: BufferAttr, flags: u32, volume: Volume, sync: u64) -> i32 = "pa_stream_connect_playback"
+    priv fn stream_state(s: u64) -> i32 = "pa_stream_get_state"
+    priv fn stream_device(s: u64) -> Option<std.ffi.CStr> = "pa_stream_get_device_name"
+    priv fn stream_disconnect(s: u64) -> i32 = "pa_stream_disconnect"
+    priv fn stream_unref(s: u64) = "pa_stream_unref"
+    priv fn stream_room(s: u64) -> std.ffi.CSize = "pa_stream_writable_size"
+    priv fn stream_write(s: u64, data: [u8], free_cb: u64, offset: i64, seek: i32) -> i32 = "pa_stream_write"
+    priv fn stream_cork(s: u64, corked: i32, cb: u64, state: u64) -> u64 = "pa_stream_cork"
+    priv fn stream_flush(s: u64, cb: u64, state: u64) -> u64 = "pa_stream_flush"
+    priv fn stream_drain(s: u64, cb: std.ffi.CFn<fn(u64, i32, u64) -> ()>, state: u64) -> u64 = "pa_stream_drain"
+    priv fn stream_underflow_at(s: u64) -> i64 = "pa_stream_get_underflow_index"
+    priv fn operation_state(o: u64) -> i32 = "pa_operation_get_state"
+    priv fn operation_cancel(o: u64) = "pa_operation_cancel"
+    priv fn operation_unref(o: u64) = "pa_operation_unref"
+}
+
+pub shareable extern service PulseCallbacks {
+    @c_symbol("bdrm_on_sink") fn on_sink() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> ()>
+    @c_symbol("bdrm_on_drained") fn on_drained() -> std.ffi.CFn<fn(u64, i32, u64) -> ()>
+}
+
+priv const NO_AUTOSPAWN: u32 = 1
+priv const START_CORKED: u32 = 0x1
+priv const DONT_MOVE: u32 = 0x200
+priv const CONTEXT_READY: i32 = 4
+priv const STREAM_READY: i32 = 2
+priv const OPERATION_RUNNING: i32 = 0
+priv const S16LE: i32 = 3
+priv const FULL_VOLUME: u32 = 0x10000
+priv const SERVER_CHOICE: u32 = 0xffff_ffff
+priv const FOREVER: i32 = -1
+priv const NO_POSITION: i64 = std.i64.MIN
+priv const NO_GENERATION: u64 = std.u64.MAX
+
+@derive(Eq, Show)
+pub struct AudioError { pub text: str }
+
+pub struct OutputOptions { pub app_name: str, pub device: Option<str>, pub server: Option<str> }
+
+priv struct Pcm { generation: u64, pts_us: i64, rate: u32, channels: u64, samples: Vec<i16> }
+
+priv enum AudioMessage { Pcm(Pcm), Flush, Cork(bool), Drain(u64), Stop }
+
+pub struct Output {
+    priv options: OutputOptions
+    priv mainloop: u64
+    priv inbox: Mutex<Vec<AudioMessage>>
+    priv generation: Atomic<u64>
+    priv played: Atomic<u64>
+    priv position: Atomic<i64>
+    priv gain: Atomic<u32>
+    priv drained_generation: Atomic<u64>
+    priv broken: Atomic<bool>
+    priv underflows: Atomic<u64>
+}
+
+pub fn Output.new(move options: OutputOptions) -> Output needs { Pulse } fails { AudioError } {
+    let mainloop = Pulse.mainloop_new()
+    if mainloop == 0 { fail AudioError { text: "libpulse could not start" } }
+    Output {
+        options, mainloop
+        inbox: Mutex.new([])
+        generation: Atomic.new(0)
+        played: Atomic.new(0)
+        position: Atomic.new(NO_POSITION)
+        gain: Atomic.new((1.0f32).to_bits())
+        drained_generation: Atomic.new(NO_GENERATION)
+        broken: Atomic.new(false)
+        underflows: Atomic.new(0)
+    }
+}
+
+pub fn Output.free(move o: Output) needs { Pulse } {
+    let Output { mainloop, inbox, .. } = move o
+    let _ = Mutex.into_inner(move inbox)
+    Pulse.mainloop_free(mainloop)
+}
+
+priv fn Output.post(o: Output, move m: AudioMessage) needs { Pulse } {
+    o.inbox.with { mut v => v.push(move m) }
+    Pulse.mainloop_wakeup(o.mainloop)
+}
+
+pub fn Output.write(o: Output, pts_us: i64, rate: u32, channels: u64, move samples: Vec<i16>) needs { Pulse } {
+    o.post(.Pcm(Pcm { generation: o.generation.load(.SeqCst), pts_us, rate, channels, samples }))
+}
+
+pub fn Output.played_frames(o: Output) -> u64 { o.played.load(.SeqCst) }
+
+pub fn Output.position_us(o: Output) -> Option<i64> {
+    let at = o.position.load(.SeqCst)
+    if at == NO_POSITION { .None } else { .Some(at) }
+}
+
+pub fn Output.flush(o: Output) needs { Pulse } {
+    let _ = o.generation.fetch_add(1, .SeqCst)
+    o.post(.Flush)
+}
+
+pub fn Output.set_paused(o: Output, paused: bool) needs { Pulse } { o.post(.Cork(paused)) }
+
+pub fn Output.set_gain(o: Output, gain: f32) { o.gain.store(gain.to_bits(), .SeqCst) }
+
+pub fn Output.drain(o: Output) needs { Pulse } { o.post(.Drain(o.generation.load(.SeqCst))) }
+
+pub fn Output.drained(o: Output) -> bool {
+    o.drained_generation.load(.SeqCst) == o.generation.load(.SeqCst)
+}
+
+pub fn Output.failed(o: Output) -> bool { o.broken.load(.SeqCst) }
+
+pub fn Output.take_underflows(o: Output) -> u64 { o.underflows.swap(0, .SeqCst) }
+
+pub fn Output.stop(o: Output) needs { Pulse } { o.post(.Stop) }
+
+@derive(Copy)
+priv struct Answers { sink_found: bool, drained: bool }
+
+@target(os: "linux")
+@c_fn("bdrm_on_sink")
+pub fn on_sink(context: u64, info: u64, end: i32, state: u64) {
+    let _ = context
+    if end == 0 && info != 0 { std.hot.with_box_mut<Answers, ()>(state) { mut a => a.sink_found = true } }
+}
+
+@target(os: "linux")
+@c_fn("bdrm_on_drained")
+pub fn on_drained(stream: u64, success: i32, state: u64) {
+    let _ = stream
+    if success != 0 { std.hot.with_box_mut<Answers, ()>(state) { mut a => a.drained = true } }
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Idle, Connecting, Looking, Opening, Playing }
+
+priv struct Player {
+    phase: Phase
+    answers: u64
+    context: u64
+    stream: u64
+    lookup: u64
+    rate: u32
+    channels: u64
+    corked: bool
+    pending: std.bytes.Bytes
+    pending_at: u64
+    pending_generation: u64
+    head_pts_us: i64
+    head_frames: u64
+    drain_wanted: Option<u64>
+    drain_sent: Option<(u64, u64)>
+    underflow_at: i64
+}
+
+pub fn Output.run(o: Output) needs { Pulse, PulseCallbacks } fails { AudioError } {
+    let p = Player {
+        phase: .Idle, answers: std.hot.box_new<Answers>(Answers { sink_found: false, drained: false })
+        context: 0, stream: 0, lookup: 0, rate: 0, channels: 0, corked: false
+        pending: std.bytes.Bytes.new(), pending_at: 0, pending_generation: 0
+        head_pts_us: 0, head_frames: 0, drain_wanted: .None, drain_sent: .None, underflow_at: -1
+    }
+    let result = try play(o, mut p)
+    p.close()
+    if result is .Err(e) {
+        o.broken.store(true, .SeqCst)
+        fail AudioError { text: e.text.clone() }
+    }
+}
+
+priv fn Player.close(mut p: Player) needs { Pulse } {
+    if p.lookup != 0 { Pulse.operation_unref(p.lookup) }
+    p.forget_drain()
+    if p.stream != 0 {
+        let _ = Pulse.stream_disconnect(p.stream)
+        Pulse.stream_unref(p.stream)
+    }
+    if p.context != 0 {
+        Pulse.context_disconnect(p.context)
+        Pulse.context_unref(p.context)
+    }
+    std.hot.box_drop<Answers>(p.answers)
+}
+
+priv fn Player.forget_drain(mut p: Player) needs { Pulse } {
+    if p.drain_sent is .Some(d) {
+        Pulse.operation_cancel(d.0)
+        Pulse.operation_unref(d.0)
+    }
+    p.drain_sent = .None
+}
+
+priv fn play(o: Output, mut p: Player) needs { Pulse, PulseCallbacks } fails { AudioError } {
+    loop {
+        for m in move o.inbox.with({ mut v => std.mem.take(mut v) }) {
+            if m is .Stop { return }
+            p.take(o, move m)?
+        }
+        p.advance(o)?
+        if p.phase == .Playing { p.pump(o)? }
+        turn(o)?
+    }
+}
+
+priv fn turn(o: Output) needs { Pulse } fails { AudioError } {
+    let prepared = Pulse.mainloop_prepare(o.mainloop, FOREVER)
+    if !o.inbox.with({ mut v => v.is_empty() }) { Pulse.mainloop_wakeup(o.mainloop) }
+    if prepared < 0 || Pulse.mainloop_poll(o.mainloop) < 0 || Pulse.mainloop_dispatch(o.mainloop) < 0 {
+        fail AudioError { text: "the PulseAudio main loop failed" }
+    }
+}
+
+priv fn Player.take(mut p: Player, o: Output, move m: AudioMessage) needs { Pulse } fails { AudioError } {
+    match move m {
+        .Pcm(pcm) => p.queue(o, pcm)?
+        .Flush => {
+            p.clear_pending()
+            p.drain_wanted = .None
+            p.forget_drain()
+            if p.phase == .Playing { p.command(Pulse.stream_flush(p.stream, 0, 0))? }
+        }
+        .Cork(corked) => {
+            p.corked = corked
+            if p.phase == .Playing { p.command(Pulse.stream_cork(p.stream, if corked { 1 } else { 0 }, 0, 0))? }
+        }
+        .Drain(generation) => p.drain_wanted = .Some(generation)
+        .Stop => {}
+    }
+}
+
+priv fn Player.command(p: Player, operation: u64) needs { Pulse } fails { AudioError } {
+    if operation == 0 { fail p.pulse_error("a stream command was refused") }
+    Pulse.operation_unref(operation)
+}
+
+priv fn Player.clear_pending(mut p: Player) {
+    p.pending.clear()
+    p.pending_at = 0
+}
+
+priv fn Player.drop_played(mut p: Player) {
+    if p.pending_at < p.pending.len() && p.pending_at * 2 < p.pending.len() { return }
+    let rest = p.pending.view_of()[p.pending_at..p.pending.len()].to_vec()
+    p.clear_pending()
+    p.pending.push_bytes(rest)
+}
+
+priv fn Player.queue(mut p: Player, o: Output, pcm: Pcm) needs { Pulse } fails { AudioError } {
+    if pcm.generation != o.generation.load(.SeqCst) { return }
+    if p.phase == .Idle {
+        if pcm.channels < 1 || pcm.channels > 2 { fail AudioError { text: "${pcm.channels} channels are not supported" } }
+        p.rate = pcm.rate
+        p.channels = pcm.channels
+        p.connect(o)?
+    }
+    if pcm.rate != p.rate || pcm.channels != p.channels {
+        fail AudioError { text: "the stream plays ${p.rate} Hz x${p.channels} and was given ${pcm.rate} Hz x${pcm.channels}" }
+    }
+    if pcm.generation != p.pending_generation || p.pending.is_empty() {
+        p.clear_pending()
+        p.pending_generation = pcm.generation
+        p.head_pts_us = pcm.pts_us
+        p.head_frames = 0
+    }
+    push_samples(mut p.pending, pcm.samples)
+}
+
+priv fn push_samples(mut out: std.bytes.Bytes, samples: [i16]) {
+    for s in samples { out.push_u16_le(s.to_u16()) }
+}
+
+pub fn push_scaled(mut out: std.bytes.Bytes, samples: [i16], gain: f32) {
+    for s in samples { out.push_u16_le(scaled(s, gain).to_u16()) }
+}
+
+priv fn scaled(s: i16, gain: f32) -> i16 {
+    if gain == 1.0 { return s }
+    let v = std.f32.round(s.to_f32() * gain)
+    if v >= 32767.0 { 32767 } else if v <= -32768.0 { -32768 } else { v.to_i16() }
+}
+
+priv fn Player.pulse_error(p: Player, what: str) -> AudioError needs { Pulse } {
+    let code = if p.context == 0 { 0 } else { Pulse.context_errno(p.context) }
+    AudioError { text: "$what: ${Pulse.error_text(code).to_str() ?? ""}" }
+}
+
+priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { AudioError } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail AudioError { text: "a name holds a NUL byte" } }
+}
+
+priv fn c_option(s: Option<str>) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { AudioError } {
+    if s is .Some(v) { .Some(c_text(v)?) } else { .None }
+}
+
+priv fn Player.connect(mut p: Player, o: Output) needs { Pulse } fails { AudioError } {
+    provide { std.mem.Arena } {
+        p.context = Pulse.context_new(Pulse.mainloop_api(o.mainloop), c_text(o.options.app_name)?)
+        if p.context == 0 { fail AudioError { text: "no PulseAudio context" } }
+        if Pulse.context_connect(p.context, c_option(o.options.server)?, NO_AUTOSPAWN, 0) < 0 {
+            fail p.pulse_error("cannot connect to PulseAudio")
+        }
+    }
+    p.phase = .Connecting
+}
+
+priv fn Player.advance(mut p: Player, o: Output) needs { Pulse, PulseCallbacks } fails { AudioError } {
+    if p.phase == .Idle { return }
+    let context = Pulse.context_state(p.context)
+    if context > CONTEXT_READY { fail p.pulse_error("the PulseAudio connection was lost") }
+    if p.phase == .Connecting && context == CONTEXT_READY {
+        if o.options.device is .Some(name) {
+            provide { std.mem.Arena } {
+                p.lookup = Pulse.sink_info(p.context, c_text(name)?, PulseCallbacks.on_sink(), p.answers)
+            }
+            if p.lookup == 0 { fail p.pulse_error("cannot look up $name") }
+            p.phase = .Looking
+        } else {
+            p.open(o)?
+        }
+    }
+    if p.phase == .Looking && Pulse.operation_state(p.lookup) != OPERATION_RUNNING {
+        if !std.hot.with_box<Answers, bool>(p.answers, { a => a.sink_found }) {
+            fail AudioError { text: "output device ${o.options.device.clone() ?? ""} not found" }
+        }
+        p.open(o)?
+    }
+    if p.phase == .Opening || p.phase == .Playing { p.check_stream(o)? }
+}
+
+priv fn Player.open(mut p: Player, o: Output) needs { Pulse } fails { AudioError } {
+    let second = p.rate * p.channels.to_u32() * 2
+    let attr = BufferAttr {
+        max_length: SERVER_CHOICE, target_length: second / 5, prebuf: SERVER_CHOICE, min_request: SERVER_CHOICE
+        fragment: SERVER_CHOICE
+    }
+    let volume = Volume { channels: p.channels.to_u8(), values: [FULL_VOLUME; 32] }
+    let flags = if p.corked { START_CORKED } else { 0u32 }
+    if o.options.device is .Some(_) { flags |= DONT_MOVE }
+    provide { std.mem.Arena } {
+        let spec = SampleSpec { format: S16LE, rate: p.rate, channels: p.channels.to_u8() }
+        p.stream = Pulse.stream_new(p.context, c"playback", spec, 0)
+        if p.stream == 0 { fail p.pulse_error("cannot make a stream") }
+        if Pulse.stream_connect(p.stream, c_option(o.options.device)?, attr, flags, volume, 0) < 0 {
+            fail p.pulse_error("cannot open a stream")
+        }
+    }
+    p.phase = .Opening
+}
+
+priv fn Player.check_stream(mut p: Player, o: Output) needs { Pulse } fails { AudioError } {
+    let state = Pulse.stream_state(p.stream)
+    if state > STREAM_READY { fail p.pulse_error("the stream was lost") }
+    if p.phase == .Opening && state == STREAM_READY {
+        if o.options.device is .Some(wanted) {
+            let got = if Pulse.stream_device(p.stream) is .Some(name) { name.to_str() ?? "" } else { "" }
+            if got != wanted { fail AudioError { text: "asked for output device $wanted and was given $got" } }
+        }
+        p.phase = .Playing
+        p.command(Pulse.stream_cork(p.stream, if p.corked { 1 } else { 0 }, 0, 0))?
+    }
+    if p.phase != .Playing { return }
+    let underflow_at = Pulse.stream_underflow_at(p.stream)
+    if underflow_at != p.underflow_at {
+        p.underflow_at = underflow_at
+        let _ = o.underflows.fetch_add(1, .SeqCst)
+    }
+    if p.drain_sent is .Some(d) && Pulse.operation_state(d.0) != OPERATION_RUNNING {
+        if !std.hot.with_box<Answers, bool>(p.answers, { a => a.drained }) { fail p.pulse_error("the drain failed") }
+        o.drained_generation.store(d.1, .SeqCst)
+        p.forget_drain()
+    }
+}
+
+priv fn Player.pump(mut p: Player, o: Output) needs { Pulse, PulseCallbacks } fails { AudioError } {
+    let generation = o.generation.load(.SeqCst)
+    if p.pending_generation != generation { p.clear_pending() }
+    let room = Pulse.stream_room(p.stream).to_u64()
+    if room == std.u64.MAX { fail p.pulse_error("the stream takes no samples") }
+    let frame = p.channels * 2
+    let n = std.num.min(room, p.pending.len() - p.pending_at) / frame * frame
+    if n > 0 {
+        let chunk = p.pending.view_of()[p.pending_at..p.pending_at + n]
+        let gain = std.f32.from_bits(o.gain.load(.SeqCst))
+        let rc = if gain == 1.0 { Pulse.stream_write(p.stream, chunk, 0, 0, 0) } else {
+            let samples: Vec<i16> = [std.bytes.load_u16_le(chunk, i * 2).to_i16() for i in 0..n / 2]
+            let quieter = std.bytes.Bytes.with_capacity(n)
+            push_scaled(mut quieter, samples, gain)
+            Pulse.stream_write(p.stream, quieter, 0, 0, 0)
+        }
+        if rc < 0 { fail p.pulse_error("cannot write samples") }
+        p.pending_at += n
+        p.head_frames += n / frame
+        let _ = o.played.fetch_add(n / frame, .SeqCst)
+        o.position.store(p.head_pts_us + (p.head_frames * 1_000_000 / p.rate.to_u64()).to_i64(), .SeqCst)
+        p.drop_played()
+    }
+    if p.pending.is_empty() && p.drain_wanted is .Some(wanted) {
+        p.drain_wanted = .None
+        if wanted == generation {
+            p.forget_drain()
+            std.hot.with_box_mut<Answers, ()>(p.answers) { mut a => a.drained = false }
+            let operation = Pulse.stream_drain(p.stream, PulseCallbacks.on_drained(), p.answers)
+            if operation == 0 { fail p.pulse_error("cannot drain") }
+            p.drain_sent = .Some((operation, wanted))
+        }
+    }
+}

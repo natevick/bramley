@@ -1,0 +1,131 @@
+namespace core
+
+pub const ART_CAP: u64 = 96
+pub const ART_RETRY_NS: u64 = 60_000_000_000
+pub const ROW_PT: f32 = 40.0
+pub const CELL_PT: f32 = 140.0
+pub const RECENT_PT: f32 = 96.0
+pub const HEADER_PT: f32 = 160.0
+
+@derive(Copy, Eq, Show)
+pub enum Lane { Search, Recent, Detail, Library }
+
+@derive(Eq, Show)
+pub struct Want { pub lane: Lane, pub set: u64, pub key: str, pub url: str, pub px: u32 }
+
+pub struct Painted { pub lane: Lane, pub set: u64, pub key: str, pub picture: Option<image.Image> }
+
+pub struct Picture { pub key: str, pub image: image.Image }
+
+priv struct Slot { key: str, raw: u32, used: u64, pixels: Option<image.Image> }
+
+priv struct Failure { key: str, until: u64 }
+
+pub struct Art {
+    priv lane: Lane
+    priv prefix: Option<str>
+    priv slots: Vec<Slot> = []
+    priv wanted: Vec<Want> = []
+    priv recent: Vec<str> = []
+    priv failed: Vec<Failure> = []
+    priv dropped: Vec<u32> = []
+    priv set: u64 = 1
+    priv frame: u64 = 0
+    priv drawn: u64 = 0
+    priv shown: u64 = 0
+    decoded: u64 = 0
+    asking: bool = false
+}
+
+pub fn Art.new(lane: Lane, prefix: Option<str>) -> Art { Art { lane, prefix: prefix.clone() } }
+
+pub fn Art.held(a: Art) -> u64 { a.slots.len() }
+
+pub fn Art.decoded(a: Art) -> u64 { a.decoded }
+
+pub fn art_key(item: api.Item) -> str { "${item.kind}/${item.id}" }
+
+priv fn Art.slot(a: Art, key: str) -> Option<u64> {
+    for i in 0..a.slots.len() { if a.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn Art.has(a: Art, item: api.Item) -> bool { a.slot(art_key(item)).is_some() }
+
+pub fn Art.want(mut a: Art, item: api.Item, points: f32, scale: f32, now: u64) -> u32 {
+    a.drawn += 1
+    let key = art_key(item)
+    if a.slot(key) is .Some(i) {
+        a.slots[i].used = a.frame
+        return a.slots[i].raw
+    }
+    for f in a.failed { if f.key == key && now < f.until { return 0 } }
+    let .Some(template) = item.artwork else { return 0 }
+    let px = app.px(points, scale)
+    let .Some(url) = api.art_url(template, px) else { return 0 }
+    if !app.allowed_art(url, a.prefix) { return 0 }
+    let want = Want { lane: a.lane, set: a.set, key, url, px }
+    if !a.wanted.contains(want) { a.wanted.push(want) }
+    0
+}
+
+pub fn Art.flush(mut a: Art) -> Vec<Want> {
+    a.frame += 1
+    a.shown = a.drawn
+    a.drawn = 0
+    a.recent = [w.key.clone() for w in a.wanted]
+    let asked = std.mem.replace(mut a.wanted, [])
+    asked.reverse()
+    asked
+}
+
+pub fn Art.receive(mut a: Art, move p: Painted, now: u64) -> bool {
+    let Painted { lane: _, set, key, picture } = move p
+    a.decoded += 1
+    if set != a.set { return false }
+    let .Some(pixels) = move picture else {
+        a.failed.retain({ f => f.until > now && f.key != key })
+        a.failed.push(Failure { key, until: after(now, ART_RETRY_NS) })
+        return false
+    }
+    if !a.recent.contains(key) || a.slot(key).is_some() { return false }
+    a.slots.push(Slot { key, raw: 0, used: a.frame, pixels: .Some(move pixels) })
+    a.evict()
+    true
+}
+
+priv fn Art.evict(mut a: Art) {
+    let cap = std.num.max(ART_CAP, a.shown * 3 / 2)
+    while a.slots.len() > cap {
+        let oldest: u64 = 0
+        for i in 1..a.slots.len() { if a.slots[i].used < a.slots[oldest].used { oldest = i } }
+        if a.slots[oldest].used + 1 >= a.frame { return }
+        if a.slots[oldest].raw != 0 { a.dropped.push(a.slots[oldest].raw) }
+        let key = a.slots[oldest].key.clone()
+        a.slots.retain({ s => s.key != key })
+    }
+}
+
+pub fn Art.take_fresh(mut a: Art) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for slot in mut a.slots {
+        let pixels: Option<image.Image> = std.mem.replace(mut slot.pixels, .None)
+        if move pixels is .Some(found) { out.push(Picture { key: slot.key.clone(), image: found }) }
+    }
+    out
+}
+
+pub fn Art.placed(mut a: Art, key: str, raw: u32) {
+    if a.slot(key) is .Some(i) { a.slots[i].raw = raw } else { a.dropped.push(raw) }
+}
+
+pub fn Art.take_dropped(mut a: Art) -> Vec<u32> { std.mem.replace(mut a.dropped, []) }
+
+pub fn Art.clear(mut a: Art) {
+    a.set += 1
+    for s in a.slots { if s.raw != 0 { a.dropped.push(s.raw) } }
+    a.slots = []
+    a.wanted = []
+    a.recent = []
+    a.failed = []
+}

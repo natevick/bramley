@@ -1,0 +1,15 @@
+Package {
+    name: "desk"
+    entry: "desk.gate.main"
+    deps: [Dep { name: "api", source: .Path { path: "../api" }, caps: [.Clock, .Env, .Fs, .Random] }]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Process]
+    ffi: Ffi {
+        symbols: ["desk_*"]
+        linux: Link {
+            c_sources: ["c/dbus_shim.c", "c/crypt_shim.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include"]
+            libs: ["dbus-1"]
+        }
+    }
+}

@@ -2,30 +2,31 @@
 
 **A small, fast, native desktop player for Apple Music.** For Linux and macOS.
 
-Bramley is built in Rust with [egui](https://github.com/emilk/egui) and [fastframe](https://github.com/crmne/fastframe), in the spirit of [Spotifast](https://github.com/crmne/spotifast). There is no browser engine.
+Bramley is written in [Blood](https://github.com/anomalyco/blood). There is no browser engine, and the window is drawn by the processor, so it needs no graphics driver. Versions up to 0.7.3 were written in Rust.
 
 - On Linux, Apple's own MusicKit JS runs unmodified, fetched from Apple at runtime, inside a small embedded JavaScript engine (QuickJS-NG). The web interfaces it needs (media element, Media Source Extensions, Encrypted Media Extensions, fetch) are provided natively and backed by the Widevine CDM from your installed Chrome. Bramley never ships or modifies that CDM.
 - On macOS, Bramley plays through Apple's native MusicKit framework.
 
-Memory is a hard requirement. The budget is 200 MiB for the whole app while playing on Linux (173 MiB measured at v0.7.2), and 100 MiB at idle on macOS (95.7 MiB measured at v0.7.2).
+Memory is a hard requirement. The budget for the whole app is 200 MiB while playing and 100 MiB while browsing on Linux, and 150 MB and 80 MB on macOS. Version 0.8.0 measures 133 and 38 MiB on Linux, and 109 and 77 MB on macOS.
 
 ## Status
 
-Bramley is at v0.7 and releases for Linux and macOS ship together from [GitHub Releases](https://github.com/natevick/bramley/releases). It works today:
+Bramley is at v0.8 and releases for Linux and macOS ship together from [GitHub Releases](https://github.com/natevick/bramley/releases). It works today:
 
 - Sign in with your Apple Music account, then play full songs with play, pause, next, previous, seek, shuffle, repeat and a queue.
 - Home, search, and your library (playlists, albums, songs, artists), with album and playlist pages.
 - Keyboard navigation. Press `?` in the app for the shortcuts.
+- Media keys. On Linux, Bramley tells your desktop's media controls (MPRIS) the title, artist and album that is playing, so every program on your session can see them. To turn that off: `echo off > ~/.config/bramley/media-keys`, then restart Bramley.
 - A volume control on Linux. macOS has none, because MusicKit offers no volume API: use the system volume.
 - A command line (`bramley play`, `pause`, `next`, `search <term>` and more) and an MCP server (`bramley mcp`) for scripts and AI agents. Run `bramley help` to print the full command list.
 
-Not supported: Intel Macs, and 32-bit or ARM Linux. There is no in-app update check.
+Not supported: Intel Macs, macOS 14 or older, and 32-bit or ARM Linux. There is no in-app update check.
 
 ## Requirements
 
 - An Apple Music subscription.
-- **Linux:** x86_64, and Google Chrome. Bramley loads the Widevine CDM that Chrome installs at `/opt/google/chrome/WidevineCdm`, because Bramley does not ship one. Also a PulseAudio-compatible sound server (PulseAudio, or PipeWire with `pipewire-pulse`), and `xdg-open` (the `xdg-utils` package), which sign-in uses to open your browser. At run time Bramley opens Wayland or X11, EGL and xkbcommon libraries.
-- **macOS:** an Apple silicon Mac on macOS 14 or later. No Chrome is needed.
+- **Linux:** x86_64 with glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39, or a current Arch), and Google Chrome. Bramley loads the Widevine CDM that Chrome installs at `/opt/google/chrome/WidevineCdm`, because Bramley does not ship one. Also a PulseAudio-compatible sound server (PulseAudio, or PipeWire with `pipewire-pulse`), and `xdg-open` (the `xdg-utils` package), which sign-in uses to open your browser. Bramley uses your system's OpenSSL 3 or 4, libcurl, D-Bus, libpulse, Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig libraries.
+- **macOS:** an Apple silicon Mac on macOS 15 or later. (Version 0.7.3 is the last one for macOS 14.) No Chrome is needed.
 
 ## Install on Linux
 
@@ -58,11 +59,15 @@ The tarball also holds a desktop entry, an icon and the warm-cache units under `
 
 ### From source
 
-You need stable Rust, a C and C++ compiler and `pkg-config`.
+You need Docker. The container holds Blood 0.0.21 and every library, and `./b` runs a command inside it.
 
 ```
-cargo build --release -p bramley
-target/release/bramley
+docker build -t bramley-blood toolchain
+git clone --branch v0.0.21 https://github.com/anomalyco/blood .blood-src
+sh spikes/window/vendor.sh .blood-src
+B_DIR=pkg ./b blood pkg fetch
+B_DIR=pkg ./b blood build bramley.main --release -o build/bramley
+pkg/build/bramley
 ```
 
 ## Install on macOS
@@ -81,7 +86,7 @@ Bramley keeps the token in your desktop's Secret Service keyring (for example gn
 
 ## Updates
 
-Bramley does not update itself. Download the new release and replace the old one: unzip the new Mac app over the old one, or untar and reinstall on Linux. With the PKGBUILD, set `pkgver` to the new version, run `updpkgsums`, and run `makepkg -si` again.
+Bramley does not update itself. Your sign-in and settings from 0.7 carry over. Download the new release and replace the old one: unzip the new Mac app over the old one, or untar and reinstall on Linux. With the PKGBUILD, set `pkgver` to the new version, run `updpkgsums`, and run `makepkg -si` again.
 
 ## Reporting bugs
 
@@ -103,8 +108,10 @@ Bramley is not affiliated with or endorsed by Apple. Apple and Apple Music are t
 
 ## Development
 
-`AGENTS.md` is the guide for working on the code, and `docs/` holds the decisions, budgets and test results.
+Bramley up to 0.7.3 was written in Rust. That code is on the `rust` branch and under its release tags.
+
+`docs/` holds the rules, measurements and test results. `./b blood test --all-reaching` runs the main tests, and `B_DIR=pkg ./b blood test bramley bramley_dev bramley_sabotage combined window` the window ones. `mac/test.sh` runs them on a Mac.
 
 ## License
 
-MIT. See `LICENSE`. `crates/engine/cdm-api/` contains Chromium's BSD-licensed CDM interface header; see `LICENSE.chromium` there.
+MIT. See `LICENSE`. Bramley also contains work by others, listed with its licences in `THIRD-PARTY-NOTICES.md`. One file, `pkg/media/aac_tables.blood`, is under the Mozilla Public License 2.0.

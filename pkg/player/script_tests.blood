@@ -1,0 +1,392 @@
+namespace player
+
+priv const PLAYER_JS_SHA256: str = "b048f745b128348d6ce096f81c6c13de31902bf0c1013179611130385af590dd"
+priv const FAKE_MK: str = r#"
+globalThis.mklog = [];
+globalThis.storefrontCalls = 0;
+globalThis.storefrontReply = async () => ({});
+globalThis.mkError = (code, status) => Object.assign(new Error(code), { name: code, reason: code, errorCode: code, data: { status } });
+const later = (ms, f) => new Promise(r => setTimeout(() => r(f && f()), ms));
+globalThis.fakeM = { isAuthorized: true, previewOnly: false, api: { music: () => { storefrontCalls++; return storefrontReply(); } }, bitrate: 0, q: null, handlers: {},
+  addEventListener(ev, f) { (this.handlers[ev] = this.handlers[ev] || []).push(f); },
+  fire(ev) { (this.handlers[ev] || []).forEach(f => f({})); },
+  setQueue(o) {
+    const id = o.songs[0];
+    mklog.push("setQueue-start " + id);
+    if (id === "HUNG") return new Promise(() => {});
+    if (id === "BAD") return Promise.reject(new Error("NOT_FOUND"));
+    return later(id === "A" ? 80 : 10, () => { fakeM.q = id; mklog.push("setQueue-done " + id); });
+  },
+  play() { mklog.push("play q=" + fakeM.q); return Promise.resolve(); },
+  pause() { mklog.push("pause"); return Promise.resolve(); },
+  playLater(o) { mklog.push("playLater " + o.songs.join(",") + " q=" + fakeM.q); return Promise.resolve(); },
+  stop() { mklog.push("stop"); return Promise.resolve(); },
+  skipToNextItem() { mklog.push("next-start"); return later(50, () => mklog.push("next-done")); },
+  seekToTime() { return Promise.reject(new Error("seek while loading")); },
+};
+globalThis.MusicKit = { configure: async () => {}, getInstance: () => fakeM, PlaybackBitrate: { HIGH: 256 } };
+"#
+
+bundle Js = { js.Quick, js.OpSymbols, engine.Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads }
+
+linear struct Bench { e: engine.Engine, sinks: u64, cdms: u64 }
+
+priv fn bare() -> Bench needs { Js, std.sys.Clock } fails { js.Error } {
+    let sinks = std.hot.box_new<engine.FakeSinks>(engine.FakeSinks {})
+    let cdms = std.hot.box_new<engine.FakeCdms>(engine.FakeCdms {})
+    let page = js.PageOptions { net: net.Options { https_only: false } }
+    Bench { e: engine.Engine.new(engine.Options { page: move page, sink: .Fake(sinks), cdm: .Fake(cdms) })?, sinks, cdms }
+}
+
+priv fn bench(wait_ms: u64, deadline_ms: u64) -> Bench needs { Sys, Js, std.sys.Clock } fails { js.Error } {
+    let b = bare()?
+    let ready = try {
+        b.run("fake.js", FAKE_MK)?
+        b.run("config.js", "globalThis.__bramley_player = { developerToken: 'x.' + btoa('{\"iss\":\"T\"}') + '.y', userToken: 'u', musickitUrl: 'http://127.0.0.1:9/none.js', build: '0', commandWaitMs: $wait_ms, storefrontDeadlineMs: $deadline_ms, storefrontBackoffMs: [250, 750], queueShown: 4 };")?
+        b.run("player.js", player_script())?
+    }
+    if ready is .Err(e) {
+        Bench.free(move b)
+        fail e.clone()
+    }
+    b
+}
+
+fn Bench.free(move b: Bench) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let Bench { e, sinks, cdms } = move b
+    engine.Engine.free(move e)
+    std.hot.box_drop<engine.FakeSinks>(sinks)
+    std.hot.box_drop<engine.FakeCdms>(cdms)
+}
+
+fn Bench.run(mut b: Bench, name: str, source: str) needs { js.Quick } fails { js.Error } { b.e.run_script(name, source)? }
+
+fn Bench.run_for(mut b: Bench, ms: u64) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let wait = b.e.tick()
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        b.e.rest(std.num.min(wait, (end - now).to_f64() / 1_000_000.0))
+    }
+}
+
+fn Bench.ready(mut b: Bench) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    b.run("loaded", "document.dispatchEvent(new Event('musickitloaded'));")?
+    b.run_for(30)
+}
+
+fn Bench.boot(mut b: Bench, reply: str, ms: u64) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    b.run("reply", "storefrontReply = $reply;")?
+    b.run("loaded", "document.dispatchEvent(new Event('musickitloaded'));")?
+    b.run_for(ms)
+}
+
+fn Bench.send(mut b: Bench, commands: Vec<Command>, settle_ms: u64) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    for c in commands { b.run("command", command_js(c))? }
+    b.run_for(settle_ms)
+}
+
+fn Bench.ask(mut b: Bench, expression: str) -> str needs { js.Quick } fails { js.Error } { b.e.eval_json(expression)?.encode() }
+
+fn Bench.state(mut b: Bench, field: str) -> str needs { js.Quick } fails { js.Error } { b.ask("__player.state().$field")? }
+
+fn Bench.log(mut b: Bench) -> str needs { js.Quick } fails { js.Error } { b.ask("mklog.splice(0)")? }
+
+priv fn one(id: str) -> Queue { .Songs([id.clone()]) }
+
+priv fn set(id: str) -> Command { .SetQueue { queue: one(id), start: 0 } }
+
+test "player.js is Rust Bramley's file, byte for byte" {
+    provide { Sys, std.sys.Host } {
+        let ours = player_script()
+        assert js.sha256_hex(std.bytes.of_str(ours)) == PLAYER_JS_SHA256
+        assert std.bytes.of_str(ours) == std.sys.Fs.read("pkg/player/js/player.js")?
+    }
+}
+
+priv const EVIL: str = "x\");globalThis.pwned=1;(\""
+
+test "ids are passed as JSON so they cannot run script" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bare()?
+        defer Bench.free(move b)
+        b.run("stub", "globalThis.calls = []; globalThis.__player = new Proxy({}, { get: (_, k) => (...a) => calls.push([k, a]) });")?
+        b.send([
+            .SetQueue { queue: one(EVIL), start: 2 }, .SetQueue { queue: .Album(EVIL), start: 2 }, .SetQueue { queue: .Playlist(EVIL), start: 2 },
+            .Seek(30.5), .PlayLater(one(EVIL)), .Shuffle(true), .Repeat(.All), .Repeat(.One), .Repeat(.Off), .TopUp(one(EVIL)), .PlayNext(one(EVIL)),
+            .JumpTo { index: 4, id: EVIL }, .Volume(0.4),
+        ], 0)?
+        assert b.ask("typeof globalThis.pwned")? == "\"undefined\""
+        let quoted = std.json.encode(EVIL)
+        assert b.ask("calls")? == "[[\"setQueue\",[{\"songs\":[ID],\"startWith\":2}]],[\"setQueue\",[{\"album\":ID,\"startWith\":2}]],[\"setQueue\",[{\"playlist\":ID,\"startWith\":2}]],[\"seek\",[30.5]],[\"playLater\",[{\"songs\":[ID]}]],[\"shuffle\",[true]],[\"repeat\",[\"all\"]],[\"repeat\",[\"one\"]],[\"repeat\",[\"none\"]],[\"topUp\",[{\"songs\":[ID]}]],[\"playNext\",[{\"songs\":[ID]}]],[\"jumpTo\",[[4,ID]]],[\"volume\",[0.4]]]".replace("ID", quoted)
+    }
+}
+
+test "commands wait for sign-in, then run in arrival order" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.send([.Pause], 50)?
+        assert b.log()? == "[]"
+        b.ready()?
+        assert b.log()? == "[\"pause\"]"
+        b.send([.Next, .Pause], 300)?
+        assert b.log()? == "[\"next-start\",\"next-done\",\"pause\"]"
+        assert b.state("applied")? == "3"
+    }
+}
+
+test "a newer set queue supersedes one still waiting and play uses it" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.send([set("A"), set("B"), set("C"), .Play], 400)?
+        assert b.log()? == "[\"setQueue-start A\",\"setQueue-done A\",\"setQueue-start C\",\"setQueue-done C\",\"play q=C\"]"
+        b.send([set("A"), set("B"), .Play], 400)?
+        assert b.log()? == "[\"setQueue-start A\",\"setQueue-done A\",\"setQueue-start B\",\"setQueue-done B\",\"play q=B\"]"
+        assert b.state("applied")? == "7"
+    }
+}
+
+test "a hung last command is never applied until another command arrives" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(50, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.send([set("HUNG")], 500)?
+        assert b.state("applied")? == "0"
+        b.send([.Pause], 200)?
+        assert b.state("applied")? == "2"
+    }
+}
+
+test "a hung set queue holds later commands only until the bound" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(150, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.send([set("HUNG"), .Pause, .Play], 40)?
+        assert b.log()? == "[\"setQueue-start HUNG\"]"
+        b.run_for(450)
+        assert b.log()? == "[\"pause\",\"play q=null\"]"
+    }
+}
+
+test "playback errors survive skipped steps and clear on the next success" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.send([set("BAD"), .Play], 100)?
+        assert b.state("playbackError")? == "\"setQueue: Error NOT_FOUND\""
+        b.send([set("B"), .Seek(10.0)], 100)?
+        assert b.state("playbackError")? == "\"seek: Error seek while loading\""
+        b.send([.Pause], 50)?
+        assert b.state("playbackError")? == "null"
+        assert b.log()? == "[\"setQueue-start BAD\",\"setQueue-start B\",\"setQueue-done B\",\"pause\"]"
+    }
+}
+
+test "losing sign-in or a preview-only account stops playback" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("fakeM.isAuthorized = false; fakeM.fire('authorizationStatusDidChange');", "[\"stop\"]", "[\"pause\"]", "\"isAuthorized became false\""),
+        ("fakeM.previewOnly = true;", "[]", "[\"stop\",\"pause\"]", "\"previewOnly is true\""),
+    ]
+    provide { std.sys.Host, Sys, Js } {
+        for (flip, stopped_by_event, rest, reason) in cases {
+            let b = bench(1000, 10_000)?
+            defer Bench.free(move b)
+            b.ready()?
+            b.send([set("B"), .Play], 100)?
+            let _ = b.log()?
+            b.run("flip", flip)?
+            b.run_for(50)
+            assert b.log()? == stopped_by_event
+            b.send([.Play, .Pause], 100)?
+            assert b.state("signInNeeded")? == reason
+            assert b.log()? == rest
+        }
+    }
+}
+
+test "play later appends after the queue and is skipped once the queue failed" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.send([set("A"), .PlayLater(one("L"))], 300)?
+        assert b.log()? == "[\"setQueue-start A\",\"setQueue-done A\",\"playLater L q=A\"]"
+        b.send([set("BAD"), .PlayLater(one("L"))], 300)?
+        assert b.log()? == "[\"setQueue-start BAD\"]"
+    }
+}
+
+priv const FAKE_QUEUE: str = r#"
+const item = id => ({ id, title: "T" + id, attributes: { durationInMillis: 1000 } });
+fakeM.queue = { position: 0, list: [item("A")], get length() { return this.list.length; }, get items() { return this.list.slice(); } };
+fakeM.playLater = async o => { fakeM.queue.list.push(...o.songs.map(item)); };
+fakeM.queue.list.push({ id: 7 });
+fakeM.playNext = async o => { fakeM.queue.list.splice(fakeM.queue.position + 1, 0, ...o.songs.map(item)); };
+fakeM.changeToMediaAtIndex = async i => { mklog.push("change " + i); fakeM.queue.position = i; };
+"#
+
+priv const IDS: str = "__player.state().queue.items.map(i => i.id)"
+
+test "the queue window reads the public queue and jumps only to the item shown" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.run("queue.js", FAKE_QUEUE)?
+        b.send([.PlayLater(one("B")), .PlayLater(one("C")), .PlayNext(one("X")), .PlayLater(one("D"))], 300)?
+        assert b.ask(IDS)? == "[\"A\",\"X\",null,\"B\"]"
+        assert b.state("queue.position")? == "0" && b.state("queue.length")? == "6"
+        assert b.state("queue.items[1]")? == "{\"id\":\"X\",\"title\":\"TX\",\"durationInMillis\":1000}"
+        b.send([.JumpTo { index: 4, id: "B" }, .JumpTo { index: 4, id: "C" }], 300)?
+        assert b.log()? == "[\"change 4\"]"
+        assert b.ask(IDS)? == "[\"C\",\"D\"]"
+    }
+}
+
+priv const FAKE_MODES: str = r#"
+MusicKit.PlayerRepeatMode = { none: 0, one: 1, all: 2 };
+let shuffleMode = 0;
+fakeM.repeatMode = 0;
+Object.defineProperty(fakeM, "shuffleMode", {
+  get: () => shuffleMode,
+  set: v => { shuffleMode = v; const [now, ...rest] = fakeM.queue.list; fakeM.queue.list = [now, ...rest.reverse()]; },
+});
+"#
+
+test "shuffle and repeat use MusicKit's public modes and the queue window follows the shuffled order" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.run("queue.js", FAKE_QUEUE)?
+        b.run("modes.js", FAKE_MODES)?
+        b.send([.PlayLater(one("B")), .PlayLater(one("C")), .PlayLater(one("D"))], 300)?
+        assert b.state("shuffleMode")? == "0" && b.state("repeatMode")? == "0"
+        assert b.ask(IDS)? == "[\"A\",null,\"B\",\"C\"]"
+        b.send([.Shuffle(true)], 100)?
+        assert b.state("shuffleMode")? == "1" && b.ask(IDS)? == "[\"A\",\"D\",\"C\",\"B\"]"
+        let modes: Vec<(desk.Repeat, str)> = [(.One, "1"), (.All, "2"), (.Off, "0")]
+        for (mode, wanted) in modes {
+            b.send([.Repeat(mode)], 100)?
+            assert b.state("repeatMode")? == wanted
+        }
+        b.send([.Shuffle(false)], 100)?
+        assert b.state("shuffleMode")? == "0" && b.ask(IDS)? == "[\"A\",null,\"B\",\"C\"]"
+    }
+}
+
+priv const SLOW_ADD: str = r#"
+fakeM.q = "OLD";
+fakeM.playLater = o => later(300, () => mklog.push("added " + o.songs + " to " + fakeM.q));
+"#
+
+test "a new queue waits for a top-up in flight but a pause does not" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(100, 10_000)?
+        defer Bench.free(move b)
+        b.ready()?
+        b.run("slow.js", SLOW_ADD)?
+        b.send([.TopUp(one("T")), .Pause], 100)?
+        assert b.log()? == "[\"pause\"]"
+        b.run_for(400)
+        assert b.log()? == "[\"added T to OLD\"]"
+        assert b.state("background")? == "1"
+        b.send([.TopUp(one("T")), set("NEW")], 600)?
+        assert b.log()? == "[\"added T to OLD\",\"setQueue-start NEW\",\"setQueue-done NEW\"]"
+    }
+}
+
+test "a transient storefront failure is retried twice, then is a load failure and not a sign-in" {
+    let cases: Vec<(str, str)> = [
+        ("async () => { throw mkError('SERVICE_UNAVAILABLE', 503); }", "503"),
+        ("async () => { throw new TypeError('fetch failed'); }", "network error"),
+    ]
+    provide { std.sys.Host, Sys, Js } {
+        for (reply, seen) in cases {
+            let b = bench(1000, 10_000)?
+            defer Bench.free(move b)
+            b.boot("async () => { (globalThis.at = globalThis.at || []).push(performance.now()); return ($reply)(); }", 1600)?
+            assert b.ask("storefrontCalls")? == "3"
+            assert b.ask("[at[1] - at[0] >= 249, at[2] - at[1] >= 749]")? == "[true,true]"
+            assert b.state("signInNeeded")? == "null"
+            assert b.state("loadFailed")? == "\"the Apple Music storefront check failed ($seen)\""
+        }
+    }
+}
+
+test "a storefront failure that clears on retry still signs in and plays" {
+    provide { std.sys.Host, Sys, Js } {
+        for (code, status) in [("SERVER_ERROR", "500"), ("ACCESS_DENIED", "403")] {
+            let b = bench(1000, 10_000)?
+            defer Bench.free(move b)
+            b.boot("async () => { if (storefrontCalls < 2) throw mkError('$code', $status); return {}; }", 600)?
+            assert b.ask("storefrontCalls")? == "2" && b.state("signInNeeded")? == "null"
+            b.send([set("A"), .Play], 300)?
+            assert b.log()? == "[\"setQueue-start A\",\"setQueue-done A\",\"play q=A\"]"
+        }
+    }
+}
+
+test "a storefront 401 asks for sign-in without retrying" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.boot("async () => { throw mkError('UNAUTHORIZED_ERROR', 401); }", 1600)?
+        assert b.ask("storefrontCalls")? == "1"
+        assert b.state("signInNeeded")? == "\"engine-auth-401\"" && b.state("loadFailed")? == "null"
+    }
+}
+
+test "a persistent storefront 403 asks for sign-in after three calls" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.boot("async () => { throw mkError('ACCESS_DENIED', 403); }", 1600)?
+        assert b.ask("storefrontCalls")? == "3"
+        assert b.state("signInNeeded")? == "\"engine-auth-403\"" && b.state("loadFailed")? == "null"
+    }
+}
+
+test "an unauthorized user asks for sign-in without calling the storefront" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 10_000)?
+        defer Bench.free(move b)
+        b.run("off", "fakeM.isAuthorized = false;")?
+        b.boot("async () => ({})", 100)?
+        assert b.ask("storefrontCalls")? == "0"
+        assert b.state("signInNeeded")? == "\"engine-unauthorized\""
+    }
+}
+
+test "the storefront check gives up at one overall deadline whether it hangs or keeps failing" {
+    let cases: Vec<(str, str, str)> = [
+        ("() => new Promise(() => {})", "1", "timed out"),
+        ("async () => { throw mkError('SERVICE_UNAVAILABLE', 503); }", "2", "503"),
+    ]
+    provide { std.sys.Host, Sys, Js } {
+        for (reply, calls, seen) in cases {
+            let b = bench(1000, 600)?
+            defer Bench.free(move b)
+            b.boot(reply, 1000)?
+            assert b.ask("storefrontCalls")? == calls && b.state("signInNeeded")? == "null"
+            assert b.state("loadFailed")? == "\"the Apple Music storefront check failed ($seen)\""
+        }
+    }
+}
+
+test "a storefront 403 that outlasts the deadline still asks for sign-in" {
+    provide { std.sys.Host, Sys, Js } {
+        let b = bench(1000, 600)?
+        defer Bench.free(move b)
+        b.boot("async () => { throw mkError('ACCESS_DENIED', 403); }", 1000)?
+        assert b.ask("storefrontCalls")? == "2"
+        assert b.state("signInNeeded")? == "\"engine-auth-403\"" && b.state("loadFailed")? == "null"
+    }
+}

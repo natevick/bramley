@@ -1,0 +1,70 @@
+namespace engine
+
+priv const AAC: str = r#"{"contentType":"audio/mp4; codecs=\"mp4a.40.2\""}"#
+priv const AUDIO_PERSISTENT: str = r#"{"initDataTypes":["cenc","keyids"],"audioCapabilities":[{"contentType":"audio/mp4;codecs=\"mp4a.40.2\""}],"distinctiveIdentifier":"optional","persistentState":"required"}"#
+
+test "key system access grants only audio widevine temporary sessions" {
+    let audio = "[{\"audioCapabilities\":[$AAC]}]"
+    let .Some(g) = eme_check("com.widevine.alpha", audio) else { assert false; return }
+    assert g.persistentState == "not-allowed" && g.sessionTypes == ["temporary"]
+    assert eme_check("org.w3.clearkey", audio).is_none()
+    assert eme_check("com.widevine.alpha", "[{\"videoCapabilities\":[{\"contentType\":\"video/mp4; codecs=\\\"avc1.640028\\\"\"}],\"audioCapabilities\":[$AAC]}]").is_none()
+    assert eme_check("com.widevine.alpha", r#"[{"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"mp4a.40.2\"","robustness":"HW_SECURE_ALL"}]}]"#).is_none()
+    for he_aac in ["mp4a.40.5", "mp4a.40.29"] {
+        assert eme_check("com.widevine.alpha", audio.replace("mp4a.40.2", he_aac)).is_none()
+    }
+    assert eme_check("com.widevine.alpha", audio.replace("[{\"audio", "[{\"sessionTypes\":[\"persistent-license\"],\"audio")).is_none()
+    for broken in ["", "{", "null", "7", "[null]", "[[]]", "{\"a\":1}"] { assert eme_check("com.widevine.alpha", broken).is_none() }
+}
+
+test "eme check grants required persistent state and keyids but not unsupported video" {
+    let .Some(g) = eme_check("com.widevine.alpha", "[$AUDIO_PERSISTENT]") else { assert false; return }
+    assert g.persistentState == "required" && g.distinctiveIdentifier == "not-allowed" && g.initDataTypes == ["cenc", "keyids"]
+    let with_video = AUDIO_PERSISTENT.replace("\"audioCapabilities\"", r#""videoCapabilities":[{"contentType":"video/mp4;codecs=\"avc1.42E01E\"","robustness":"SW_SECURE_DECODE"}],"audioCapabilities""#)
+    assert eme_check("com.widevine.alpha", "[$with_video]").is_none()
+    assert eme_check("com.widevine.alpha", "[$with_video,$AUDIO_PERSISTENT]") == .Some(g)
+    let distinctive = AUDIO_PERSISTENT.replace("\"optional\"", "\"required\"")
+    assert eme_check("com.widevine.alpha", "[$distinctive]").is_none()
+}
+
+priv fn video_config(codec: str, robustness: str) -> str {
+    r#"[{"initDataTypes":["keyids","cenc"],"distinctiveIdentifier":"optional","persistentState":"required","videoCapabilities":[{"contentType":"video/mp4;codecs=\"CODEC\"","robustness":"ROBUSTNESS"}],"audioCapabilities":[{"contentType":"audio/mp4;codecs=\"mp4a.40.2\""}]}]"#
+        .replace("CODEC", codec).replace("ROBUSTNESS", robustness)
+}
+
+test "eme check grants video only for exactly avc1.42E01E at SW_SECURE_CRYPTO" {
+    let .Some(g) = eme_check("com.widevine.alpha", video_config("avc1.42E01E", "SW_SECURE_CRYPTO")) else { assert false; return }
+    assert text_field(g.videoCapabilities[0], "contentType") == .Some("video/mp4;codecs=\"avc1.42E01E\"")
+    for (codec, robustness) in [
+        ("avc1.42E01E", ""),
+        ("mp4a.40.2", "SW_SECURE_CRYPTO"),
+        ("avc1.42E01E,mp4a.40.2", "SW_SECURE_CRYPTO"),
+        ("avc1.42E01E", "SW_SECURE_DECODE"),
+        ("avc1.42E01E", "HW_SECURE_CRYPTO"),
+        ("avc1.42E01E", "HW_SECURE_ALL"),
+        ("avc1.640028", "SW_SECURE_CRYPTO"),
+        ("hev1.1.6.L93.B0", "SW_SECURE_CRYPTO"),
+        ("vp09.00.10.08", "SW_SECURE_CRYPTO"),
+    ] {
+        assert eme_check("com.widevine.alpha", video_config(codec, robustness)).is_none()
+    }
+}
+
+test "can play type answers maybe only for avc1 mp4 video" {
+    for (t, answer) in [
+        ("audio/mp4; codecs=\"mp4a.40.2\"", "probably"),
+        ("video/mp4", ""),
+        ("video/mp4;codecs=\"avc1.42E01E\"", "maybe"),
+        ("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", ""),
+        ("video/mp4;codecs=\"mp4a.40.2\"", ""),
+        ("video/mp4;codecs=\"avc1.640028\"", ""),
+        ("video/mp4;codecs=\"hev1.1.6.L93.B0\"", ""),
+        ("video/webm;codecs=\"vp9\"", ""),
+        ("application/vnd.apple.mpegurl", ""),
+        ("", ""),
+        ("video/mp4;codecs=\"avc1.4\"2e01e\"", ""),
+        ("audio/mp4;codecs=\"\"\"", ""),
+    ] {
+        assert can_play_type(t) == answer
+    }
+}

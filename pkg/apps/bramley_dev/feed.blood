@@ -1,0 +1,123 @@
+namespace bramley_dev
+
+priv const PAGE: u64 = 100
+priv const ART: str = "https://a1.mzstatic.com/made-up"
+priv const WORDS: [str; 26] = ["Amber", "Blue", "Copper", "Drifting", "Evening", "Falling", "Golden", "Harbour", "Idle", "Juniper", "Kindly", "Lantern", "Midnight", "Northern", "Open", "Paper", "Quiet", "Riverside", "Silver", "Tidal", "Under", "Velvet", "Winter", "Xylophone", "Yellow", "Zephyr"]
+priv const NOUNS: [str; 7] = ["Lines", "Weather", "Hours and the Long Way Round the Lake by Moonlight Again", "Rooms", "Signals", "Letters", "Ferry"]
+priv const BANDS: [str; 4] = ["The Invented Quartet", "Nobody in Particular", "Placeholder Orchestra", "Ms. Example"]
+
+@derive(Copy, Eq, Show)
+pub enum Mood { Full, Loading, Empty, Failing }
+
+pub struct Feed { ids: core.Ids, pub mood: Mood = .Full, pub count: u64 = 300, waiting: Vec<core.Want> = [] }
+
+pub fn Feed.new(mood: Mood, count: u64) -> Feed { Feed { ids: core.Ids.new(), mood, count } }
+
+priv fn thing(kind: api.Kind, n: u64, of: u64) -> api.Item {
+    let word = WORDS[n * 26 / std.num.max(of, 1) % 26]
+    let id = match kind {
+        .Songs | .Albums | .Artists | .Playlists => "${n + 1}",
+        .LibraryArtists => "r.$n",
+        .LibraryPlaylists => "p.$n",
+        .LibraryAlbums => "l.$n",
+        _ => "i.$n",
+    }
+    let artist: Option<str> = if kind is .LibraryArtists | .Artists | .LibraryPlaylists { .None } else { .Some(BANDS[n % 4].clone()) }
+    api.Item { id, kind, name: .Some("$word ${NOUNS[n % 7]}"), artist, duration_ms: .Some(150_000 + n * 7_919 % 170_000), artwork: .Some("$ART/${n % 97}/{w}x{h}bb.jpg"), playable: n % 9 != 4 }
+}
+
+priv fn page(kind: api.Kind, name: str, from: u64, of: u64) -> api.Page {
+    let end = std.num.min(from + PAGE, of)
+    api.Page { items: [thing(kind, n, of) for n in from..end], next: if end < of { .Some("$name:$end") } else { .None }, total: .Some(of.to_u32()) }
+}
+
+priv fn kind_of(name: str) -> api.Kind {
+    match name {
+        "playlists" => .LibraryPlaylists,
+        "albums" => .LibraryAlbums,
+        "artists" => .LibraryArtists,
+        "tracks" => .Songs,
+        _ => .LibrarySongs,
+    }
+}
+
+priv fn some(kind: api.Kind, count: u64) -> api.Page { api.Page { items: [thing(kind, n, count) for n in 0..count] } }
+
+priv fn shelf(name: str, of: u64) -> api.Reply { .Page(page(kind_of(name), name, 0, of)) }
+
+priv fn Feed.reply(f: Feed, call: api.Call) -> Result<api.Reply, api.Error> {
+    if f.mood is .Failing { return .Err(.Network("made up")) }
+    let of: u64 = if f.mood is .Empty { 0 } else { f.count }
+    .Ok(match call {
+        .Search(_) => if of == 0 { api.Reply.Search(api.SearchResults { songs: api.Page {}, albums: api.Page {}, artists: api.Page {}, playlists: api.Page {} }) } else { api.Reply.Search(api.SearchResults { songs: some(.Songs, 8), albums: some(.Albums, 6), artists: some(.Artists, 3), playlists: some(.Playlists, 4) }) },
+        .Album(_) => api.Reply.Detail(api.Detail { item: api.Item { track_count: .Some(24), ..thing(.Albums, 2, 26) }, tracks: page(.Songs, "tracks", 0, 24) }),
+        .Playlist(_) => api.Reply.Detail(api.Detail { item: thing(.Playlists, 9, 26), tracks: page(.Songs, "tracks", 0, 24) }),
+        .Library(.Playlists) => shelf("playlists", std.num.min(of, 40)),
+        .Library(.Albums) => shelf("albums", of),
+        .Library(.Songs) => shelf("songs", of),
+        .Library(.Artists) => shelf("artists", of),
+        .RecentlyPlayed => api.Reply.Page(some(.Albums, std.num.min(of, 10))),
+        .LibraryArtist(_) => api.Reply.Page(some(.LibraryArtists, 1)),
+        .ArtistAlbums(_) | .CatalogArtistAlbums(_) => api.Reply.Page(some(.LibraryAlbums, std.num.min(of, 7))),
+        .Next(link) => {
+            let at = link.find(":") ?? 0
+            api.Reply.Page(page(kind_of(link[..at]), link[..at], std.num.parse_u64(link[at + 1..]) ?? 0, of))
+        }
+        .AlbumTracks(id) if id == "l.1" => return .Err(.Http { status: 404, why: "made up" }),
+        _ => api.Reply.Page(some(.LibrarySongs, std.num.min(of, 9))),
+    })
+}
+
+priv fn Feed.jobs(mut f: Feed, mut a: bramley.App, now: u64) -> Vec<api.Job> {
+    let signed_in = a.model.signed_in
+    let route = a.screens.shell.route.clone()
+    let jobs = a.screens.library.tick(now, signed_in, mut f.ids)
+    if a.screens.search.tick(now, signed_in, mut f.ids) is .Some(job) { jobs.push(job) }
+    if a.screens.search.recent_job(now, signed_in && route is .Search, mut f.ids) is .Some(job) { jobs.push(job) }
+    if a.screens.detail.tick(now, signed_in, route, mut f.ids) is .Some(job) { jobs.push(job) }
+    jobs
+}
+
+pub fn Feed.answer(mut f: Feed, mut a: bramley.App, now: u64) {
+    let jobs = f.jobs(mut a, now)
+    if jobs.len() > 0 { a.dirty = true }
+    if f.mood is .Loading { return }
+    for job in jobs {
+        let answer = api.Answer { id: job.id, refresh: false, result: f.reply(job.call) }
+        let _ = a.screens.library.receive(answer, now) || a.screens.search.receive(answer, now) || a.screens.detail.receive(answer, now)
+    }
+}
+
+pub fn Feed.fill_songs(mut f: Feed, mut a: bramley.App) {
+    let before: u64 = 0
+    loop {
+        let have = a.screens.library.items(.Songs).len()
+        if have >= f.count { return }
+        a.screens.library.near(.Songs, have)
+        f.answer(mut a, 0)
+        if a.screens.library.items(.Songs).len() == before && before > 0 { return }
+        before = a.screens.library.items(.Songs).len()
+    }
+}
+
+priv fn tile(key: str, px: u32) -> image.Image {
+    let row: u64 = 0
+    for i in 0..key.len() { row = (row * 31 + key.byte(i).to_u64()) % 1_000_003 }
+    let whole = painted(row)
+    let side = std.num.max(px, 1).to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(side * side * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let at = (y * 256 / side * 256 + x * 256 / side) * 4
+            for c in 0..4 { pixels.push(whole.pixels[at + c]) }
+        }
+    }
+    image.Image { w: side.to_u32(), h: side.to_u32(), pixels }
+}
+
+pub fn Feed.want(mut f: Feed, wants: [core.Want]) { for w in wants { f.waiting.push(w.clone()) } }
+
+pub fn Feed.paint(mut f: Feed, mut a: bramley.App, now: u64) {
+    let wants = std.mem.replace(mut f.waiting, [])
+    for w in wants { a.painted(core.Painted { lane: w.lane, set: w.set, key: w.key.clone(), picture: .Some(tile(w.key, w.px)) }, now) }
+}

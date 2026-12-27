@@ -1,0 +1,454 @@
+namespace api
+
+test "search reads each section, ignores unknown fields and sends the user token only to me" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        searchable([ok(fixture("search")?)])?
+        let c = plain()
+        defer Client.close(move c)
+        let found = c.session()?.search("bohemian rhapsody")?
+        let song = found.songs.items[0]
+        assert song.id == "1000001" && song.kind == .Songs && song.name == .Some("Song A") && song.artist == .Some("Band A")
+        assert song.album == .Some("Album A") && song.duration_ms == .Some(354320)
+        assert art_url(song.artwork.clone().unwrap_or(""), 96) == .Some("https://is1.mzstatic.com/x/96x96bb.jpg")
+        assert found.songs.items[1].artwork == .None
+        assert found.albums.items[0].track_count == .Some(12) && found.artists.items[0].kind == .Artists
+        assert found.playlists.items[0].id == "pl.0123456789abcdef"
+        let hits = Fake.hits()
+        assert hits[0].target == "/v1/me/storefront"
+        assert hits[1].target == "/v1/catalog/us/search?term=bohemian%20rhapsody&types=songs%2Calbums%2Cartists%2Cplaylists&limit=10"
+        assert header(hits[0], "music-user-token") == .Some(USER) && header(hits[1], "music-user-token") == .None
+        for hit in hits {
+            assert header(hit, "authorization") == .Some("Bearer $DEVELOPER")
+            assert header(hit, "user-agent") == .Some("Bramley/test (linux)") && header(hit, "origin") == .None
+        }
+    }
+}
+
+test "a search term cannot add to the address" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        searchable([ok("{}")])?
+        let c = plain()
+        defer Client.close(move c)
+        let _ = c.session()?.search("a&limit=1#/?é\r\nx: y")?
+        assert targets()[1].starts_with("/v1/catalog/us/search?term=a%26limit%3D1%23%2F%3F%C3%A9%0D%0Ax%3A%20y&types=")
+    }
+}
+
+test "library pages follow next with the library limit and report the total" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/library/playlists", [ok(fixture("library-playlists-1")?), ok(fixture("library-playlists-2")?)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let first = api.library(.Playlists)?
+        assert first.items.len() == 2 && first.total == .Some(3)
+        let (all, truncated) = api.all(move first)?
+        assert !truncated
+        assert [i.id.clone() for i in all] == ["p.AAAAAAAAAAAAAAA", "p.BBBBBBBBBBBBBBB", "p.CCCCCCCCCCCCCCC", "i.DDDDDDDDDDDDDDD"]
+        assert [i.kind for i in all] == [Kind.LibraryPlaylists, .LibraryPlaylists, .LibraryPlaylists, .Other]
+        assert targets() == ["/v1/me/library/playlists?limit=100", "/v1/me/library/playlists?offset=2&limit=100"]
+    }
+}
+
+test "an empty library playlist is an empty page, not an error" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let none = r#"{"errors": [{"status": "404", "detail": "No related resources found for tracks"}]}"#
+        let gone = r#"{"errors": [{"status": "404", "detail": "Resource with requested id was not found"}]}"#
+        Fake.route("/v1/me/library/playlists/p.EMPTY/tracks", [status(404, none)])
+        Fake.route("/v1/me/library/playlists/p.GONE/tracks", [status(404, gone)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let lost: Result<Page, Error> = try api.playlist_tracks("p.GONE")
+        assert lost == .Err(.Http { status: 404, why: "Resource with requested id was not found" })
+        assert api.playlist_tracks("p.EMPTY")? == Page { total: .Some(0) }
+    }
+}
+
+priv fn refuses(got: Result<Page, Error>) -> bool { got is .Err(e) && e is .Refused(_) }
+
+test "an artist lists its albums and an album its tracks, and none is empty" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let artists = r#"{"data": [{"id": "r.A", "type": "library-artists", "attributes": {"name": "N"}}], "next": "/v1/me/library/artists?offset=1", "meta": {"total": 2}}"#
+        let albums = r#"{"data": [{"id": "l.B", "type": "library-albums"}], "meta": {"total": 1}}"#
+        Fake.route("/v1/me/library/artists", [ok(artists)])
+        Fake.route("/v1/me/library/artists/r.A/albums", [ok(albums)])
+        Fake.route("/v1/me/library/artists/r.Z/albums", [status(404, r#"{"errors": [{"detail": "No related resources found for albums"}]}"#)])
+        Fake.route("/v1/me/library/artists/r.Y/albums", [status(404, r#"{"errors": [{"detail": "No related resources found for tracks"}]}"#)])
+        Fake.route("/v1/me/library/artists/r.A", [ok(artists)])
+        Fake.route("/v1/me/library/albums/l.B/tracks", [ok(albums)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let first = api.library(.Artists)?
+        assert first.items[0].kind == .LibraryArtists && first.total == .Some(2)
+        assert first.next == .Some("/v1/me/library/artists?offset=1")
+        assert api.artist_albums("r.A")?.items[0].id == "l.B"
+        assert api.album_tracks("l.B")?.total == .Some(1)
+        assert api.artist_albums("r.Z")?.total == .Some(0)
+        let other: Result<Page, Error> = try api.artist_albums("r.Y")
+        assert other is .Err(e) && e is .Http { status, .. } && status == 404
+        assert api.library_artist("r.A")?.items[0].name == .Some("N")
+        assert targets() == [
+            "/v1/me/library/artists?limit=100",
+            "/v1/me/library/artists/r.A/albums?limit=100",
+            "/v1/me/library/albums/l.B/tracks?limit=100",
+            "/v1/me/library/artists/r.Z/albums?limit=100",
+            "/v1/me/library/artists/r.Y/albums?limit=100",
+            "/v1/me/library/artists/r.A",
+        ]
+        for bad in ["../x", "r.A/albums"] {
+            assert refuses(try api.artist_albums(bad)) && refuses(try api.album_tracks(bad)) && refuses(try api.library_artist(bad))
+        }
+        assert Fake.hits().len() == 6
+    }
+}
+
+test "a catalog artist lists albums with the developer token and recent plays use the user token" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let albums = r#"{"data": [{"id": "1440", "type": "albums"}], "next": "/v1/catalog/us/artists/136975/albums?offset=25"}"#
+        Fake.route("/v1/me/storefront", [ok(fixture("storefront")?)])
+        Fake.route("/v1/catalog/us/artists/136975/albums", [ok(albums)])
+        Fake.route("/v1/me/recent/played", [ok(albums)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let page = api.catalog_artist_albums("136975")?
+        assert page.items[0].id == "1440" && page.next == .Some("/v1/catalog/us/artists/136975/albums?offset=25")
+        assert api.recently_played()?.items.len() == 1
+        assert targets() == ["/v1/me/storefront", "/v1/catalog/us/artists/136975/albums?limit=25", "/v1/me/recent/played"]
+        let hits = Fake.hits()
+        assert header(hits[1], "music-user-token") == .None && header(hits[2], "music-user-token") == .Some(USER)
+        assert refuses(try api.catalog_artist_albums("../x"))
+    }
+}
+
+test "an album brings its first tracks and pages the rest" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/storefront", [ok(fixture("storefront")?)])
+        Fake.route("/v1/catalog/us/albums/2000001", [ok(fixture("album")?)])
+        Fake.route("/v1/catalog/us/albums/2000001/tracks", [ok(fixture("album-tracks-2")?)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let Detail { item, tracks } = api.album("2000001")?
+        assert item.name == .Some("Album A") && item.track_count == .Some(3)
+        let (all, _) = api.all(move tracks)?
+        assert [t.id.clone() for t in all] == ["1000001", "1000003", "1000004"]
+        assert targets()[2] == "/v1/catalog/us/albums/2000001/tracks?offset=2"
+    }
+}
+
+test "statuses map to typed errors without either token in the text" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        let echo = "{\"errors\": [{\"detail\": \"bad $DEVELOPER for $USER\"}]}"
+        let masked = "bad <redacted> for <redacted>"
+        let cases: Vec<(u16, Error)> = [
+            (401, .DeveloperToken),
+            (403, .SignInNeeded),
+            (500, .Http { status: 500, why: masked.clone() }),
+            (503, .Http { status: 503, why: masked.clone() }),
+        ]
+        for (code, want) in cases {
+            Fake.route("/v1/me/library/songs", [status(code, echo)])
+            let got: Result<Page, Error> = try c.session()?.library(.Songs)
+            assert got == .Err(want.clone())
+            assert !"$want".contains(DEVELOPER) && !"$want".contains(USER)
+        }
+        Fake.route("/v1/me/library/songs", [Step.Reset])
+        let gone: Result<Page, Error> = try c.session()?.library(.Songs)
+        assert gone == .Err(.Network("reset while sending <redacted> and <redacted>"))
+    }
+}
+
+test "a 429 waits out a short retry-after and refuses a long one or an endless one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let second: u64 = 1_000_000_000
+        searchable([wait("1"), ok(fixture("search")?)])?
+        let _ = api.search("a")?
+        assert std.sys.Clock.now() == second && Fake.hits().len() == 3
+
+        searchable([wait("120")])?
+        let long: Result<SearchResults, Error> = try api.search("a")
+        assert long == .Err(.RateLimited(120)) && std.sys.Clock.now() == second
+
+        searchable([wait("0")])?
+        let before = Fake.hits().len()
+        let endless: Result<SearchResults, Error> = try api.search("a")
+        assert endless == .Err(.RateLimited(0)) && Fake.hits().len() == before + 3
+
+        Fake.route("/v1/me/library/songs", [wait("1"), wait("1"), ok("{}")])
+        let twice: Result<Page, Error> = try api.library(.Songs)
+        assert twice == .Err(.RateLimited(1)) && std.sys.Clock.now() == 2 * second
+    }
+}
+
+test "only documented API paths are requested" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        for good in [
+            "/v1/me/storefront",
+            "/v1/me/library/songs",
+            "/v1/me/library/playlists/p.AAA/tracks",
+            "/v1/me/library/artists",
+            "/v1/me/library/artists/r.A",
+            "/v1/me/library/artists/r.A/albums",
+            "/v1/me/library/albums/l.B/tracks",
+            "/v1/catalog/us/search",
+            "/v1/catalog/us/albums/2000001",
+            "/v1/catalog/gb/playlists/pl.u-abc_d/tracks",
+            "/v1/catalog/us/artists/136975/albums",
+            "/v1/me/recent/played",
+        ] {
+            assert allowed(good) && allowed("$good?offset=2&term=a%20b")
+        }
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        for bad in [
+            "https://evil.example/v1/me/library/songs",
+            "//evil.example/v1/me/library/songs",
+            "/v1/me/library/../storefront",
+            "/v1/me/library/songs/../../x",
+            "/v1/catalog/us/charts",
+            "/v1/catalog/us/artists/136975",
+            "/v1/catalog/us/artists/136975/songs",
+            "/v1/me/recent/played/extended",
+            "/v1/catalog/us/albums/1/tracks/2",
+            "/v1/me/library/artists/r.A/tracks",
+            "/v1/me/library/songs/i.A/tracks",
+            "v1/me/storefront",
+            "@evil.example/v1/me/storefront",
+            ".evil.example/v1/me/storefront",
+            ":443@evil.example/v1/me/library/songs",
+            "/v1/me/library/songs?offset=1\r\nHost: evil.example",
+            "/v1/me/library/songs?a b",
+            "/v1/me/library/songs#x",
+            "/v1/me/library/songs/",
+            "/",
+            "",
+        ] {
+            assert refuses(try api.next(bad))
+        }
+        for bad in ["1/tracks", "..", "", "1?x=y"] {
+            assert refuses(try api.playlist_tracks(bad))
+            let album: Result<Detail, Error> = try api.album(bad)
+            assert album is .Err(e) && e is .Refused(_)
+        }
+        assert Fake.hits().len() == 0
+    }
+}
+
+test "a page whose next link names another host sends the tokens nowhere" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        for link in ["https://evil.example/v1/me/library/songs?offset=1", "//evil.example/v1/me/library/songs", "@evil.example/v1/me/library/songs"] {
+            Fake.route("/v1/me/library/songs", [ok("{\"data\":[],\"next\":\"$link\"}")])
+            let before = Fake.hits().len()
+            let first = api.library(.Songs)?
+            let walked: Result<(Vec<Item>, bool), Error> = try api.all(move first)
+            assert walked is .Err(e) && e is .Refused(_)
+            assert Fake.hits().len() == before + 1
+        }
+    }
+}
+
+test "a redirect is refused and never followed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        for code in [301u16, 302, 307, 308] {
+            Fake.route("/v1/me/storefront", [status(code, "")])
+            let got: Result<str, Error> = try c.session()?.storefront()
+            assert got == .Err(.Refused("redirect (HTTP $code) not followed"))
+        }
+        assert Fake.hits().len() == 4
+    }
+}
+
+test "an oversized body is refused, whoever counts it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        let big = "{\"data\": [{\"id\": \"us\", \"type\": \"storefronts\", \"pad\": \"${std.text.repeat("x", 3_145_728)}\"}]}"
+        for step in [ok(big), Step.TooLarge] {
+            Fake.route("/v1/me/storefront", [step.clone()])
+            let got: Result<str, Error> = try c.session()?.storefront()
+            assert got == .Err(.TooLarge)
+        }
+        assert Fake.hits().len() == 2
+    }
+}
+
+test "signed-out library calls ask for sign-in without a request" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.sign_in(.None)
+        let c = plain()
+        defer Client.close(move c)
+        let got: Result<Page, Error> = try c.session()?.library(.Albums)
+        assert got == .Err(.SignInNeeded) && Fake.hits().len() == 0
+    }
+}
+
+test "the storefront is kept per user and dropped on sign-out, 401 and 403" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let found = ok(fixture("search")?)
+        searchable([found.clone(), found.clone(), status(401, "{}"), found.clone(), status(403, "{}"), found.clone()])?
+        let c = plain()
+        defer Client.close(move c)
+        let refused: Error = .Http { status: 403, why: "Apple Music returned an error" }
+        let steps: Vec<(str, Option<str>, Option<Error>, u64)> = [
+            ("ok", .Some(USER), .None, 1),
+            ("ok", .Some(USER), .None, 1),
+            ("401", .Some(USER), .Some(.DeveloperToken), 1),
+            ("ok", .Some(USER), .None, 2),
+            ("403", .Some(USER), .Some(move refused), 2),
+            ("ok", .Some(USER), .None, 3),
+            ("signed out", .None, .Some(.SignInNeeded), 3),
+            ("back", .Some(USER), .None, 4),
+            ("new user", .Some("user-token-fixture-other"), .None, 5),
+        ]
+        for (step, user, want, fronts) in steps {
+            Fake.sign_in(user.clone())
+            let got: Result<SearchResults, Error> = try c.session()?.search("a")
+            std.r#test.assert_eq(step, got.err(), want.clone())
+            std.r#test.assert_eq(step, asked("/v1/me/storefront"), fronts)
+        }
+        assert Fake.readings() == 9
+    }
+}
+
+test "a decode error names the position, not the value" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let private = r#"{"data": [{"id": "1", "type": "library-albums", "attributes": {"trackCount": "Private Name"}}]}"#
+        Fake.route("/v1/me/library/albums", [ok(private)])
+        let c = plain()
+        defer Client.close(move c)
+        let got: Result<Page, Error> = try c.session()?.library(.Albums)
+        assert got == .Err(.Decode("unreadable response at line 1 column 78"))
+    }
+}
+
+test "all returns what it collected and flags a truncated walk" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/library/songs", [ok(r#"{"data": [{"id": "1", "type": "library-songs"}], "next": "/v1/me/library/songs?offset=1"}"#)])
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let (items, truncated) = api.all(api.library(.Songs)?)?
+        assert items.len() == 201 && truncated
+    }
+}
+
+test "a developer token 401 renews once and retries only with a new token" {
+    for renews in [true, false] {
+        provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+            searchable([status(401, ""), ok(fixture("search")?)])?
+            if renews { Fake.renew_with("renewed-token") }
+            let c = plain()
+            defer Client.close(move c)
+            let ran: Result<Reply, Error> = try c.run(.Search("queen"))
+            let hits = Fake.hits()
+            assert Fake.rejected() == [DEVELOPER] && ran.is_ok() == renews
+            if renews {
+                assert header(hits[hits.len() - 1], "authorization") == .Some("Bearer renewed-token")
+            } else {
+                assert ran == .Err(.DeveloperToken)
+            }
+        }
+    }
+}
+
+test "a search only returns results after the storefront accepted the user token" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/storefront", [status(403, "{}")])
+        Fake.route("/v1/catalog/us/search", [ok(fixture("search")?)])
+        let c = plain()
+        defer Client.close(move c)
+        let got: Result<Reply, Error> = try c.run(.Search("a"))
+        assert got == .Err(.SignInNeeded) && targets() == ["/v1/me/storefront"]
+    }
+}
+
+test "a storefront that is not a path segment is refused" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let c = plain()
+        defer Client.close(move c)
+        for body in [r#"{"data":[]}"#, r#"{"data":[{"id":"../x","type":"storefronts"}]}"#] {
+            Fake.route("/v1/me/storefront", [ok(body)])
+            let got: Result<SearchResults, Error> = try c.session()?.search("a")
+            assert got == .Err(.Decode("no usable storefront"))
+        }
+    }
+}
+
+test "a request that found its connection reset is sent once more on a fresh one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let found = ok(fixture("search")?)
+        searchable([found.clone(), Step.Reset, found.clone()])?
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let _ = api.search("queen")?
+        assert api.search("queen")?.songs.items.len() > 0
+        assert [hit.fresh for hit in Fake.hits()] == [false, false, false, true]
+    }
+}
+
+test "a connection that went silent is given up after 10 s and the request sent on a fresh one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        let found = ok(fixture("search")?)
+        searchable([found.clone(), Step.Silent, found.clone()])?
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let _ = api.search("queen")?
+        let at = std.sys.Clock.now()
+        assert api.search("queen")?.songs.items.len() > 0
+        assert std.sys.Clock.now() - at == 10_000_000_000
+        assert [hit.fresh for hit in Fake.hits()] == [false, false, false, true]
+    }
+}
+
+test "a peer that resets every connection is retried once, then the error returns" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/storefront", [Step.Reset])
+        let c = plain()
+        defer Client.close(move c)
+        let got: Result<str, Error> = try c.session()?.storefront()
+        assert got is .Err(e) && e is .Network(_)
+        assert Fake.hits().len() == 2
+    }
+}
+
+test "after one dead pooled connection the pool is dropped, so its dead sibling is never used" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        searchable([ok(fixture("search")?)])?
+        let c = plain()
+        defer Client.close(move c)
+        let api = c.session()?
+        let _ = api.storefront()?
+        Fake.kill_pool()
+        let _ = api.search("queen")?
+        let (at, sent) = (std.sys.Clock.now(), Fake.hits().len())
+        let _ = api.search("queen")?
+        assert std.sys.Clock.now() == at && Fake.hits().len() == sent + 1
+    }
+}
+
+test "retry-after is seconds capped at an hour, and an unreadable value waits the 60 s step" {
+    assert retry_after([]) == 1
+    let cases: Vec<(str, u64)> = [("45", 45), (" 45 ", 45), ("18446744073709551615", 3600), ("18446744073709551616", 60), ("Wed, 21 Oct 2099 07:28:00 GMT", 60), ("-1", 60), ("", 60)]
+    for (value, want) in cases {
+        for name in ["retry-after", "Retry-After"] {
+            let headers = [Header { name: "date", value: "7" }, Header { name: name.clone(), value: value.clone() }]
+            assert retry_after(headers) == want
+        }
+    }
+}

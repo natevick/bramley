@@ -1,0 +1,156 @@
+namespace app
+
+priv const WORKERS: u64 = 8
+
+pub enum Act { Say(u16, str, Vec<u8>), Raw(Vec<u8>), Hang, Drip, Reset }
+
+@derive(Eq, Show)
+pub struct Ask { conn: u64, served: u64, method: str, path: str, head: str }
+
+@derive(Copy, Eq)
+pub enum Plan {
+    Hi,
+    Redirect,
+    Sized(u64),
+    Chunked(u64),
+    Zipped(u64),
+    Stalled,
+    Slow,
+    QuietPooled,
+    ResetPooled,
+    ResetAll,
+    Together(u64),
+    PictureThenQuiet,
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { [0u8 for _ in 0..n] }
+
+priv fn chunked(n: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let left = n
+    while left > 0 {
+        let part = std.num.min(left, 4_096)
+        out.push_bytes(std.bytes.of_str("${std.enc.hex_str([(part >> 8).to_u8(), (part & 255).to_u8()])}\r\n"))
+        out.push_bytes(zeros(part))
+        out.push_bytes(std.bytes.of_str("\r\n"))
+        left -= part
+    }
+    out.push_bytes(std.bytes.of_str("0\r\n\r\n"))
+    out
+}
+
+priv fn hello(path: str) -> Act {
+    let body = if path.starts_with("/v1/me/storefront") { r#"{"data":[{"id":"us","type":"storefronts"}]}"# } else if path.starts_with("/v1/") { r#"{"results":{}}"# } else { "hi" }
+    .Say(200, "", std.bytes.of_str(body))
+}
+
+priv fn answer_for(plan: Plan, ask: Ask) -> Act {
+    match plan {
+        .Hi | .Together(_) => hello(ask.path),
+        .Redirect => .Say(302, "Location: /elsewhere\r\n", []),
+        .Sized(n) => .Say(200, "", zeros(n)),
+        .Chunked(n) => .Raw(chunked(n)),
+        .Zipped(n) => .Say(200, "Content-Encoding: gzip\r\n", std.compress.gzip.compress(zeros(n))),
+        .Stalled => .Hang,
+        .Slow => .Drip,
+        .QuietPooled => if ask.served > 0 { .Hang } else { hello(ask.path) },
+        .ResetPooled => if ask.served > 0 { .Reset } else { hello(ask.path) },
+        .ResetAll => .Reset,
+        .PictureThenQuiet => if ask.conn == 0 && ask.served > 0 { .Hang } else { .Say(200, "", picture(8)) },
+    }
+}
+
+priv struct SiteLog { accepted: u64 = 0, stopping: bool = false, asks: Vec<Ask> = [] }
+
+pub struct Site { listener: std.os.Fd, port: u16, log: Mutex<SiteLog> }
+
+pub fn Site.open() -> Site needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    Site { listener: move listener, port, log: Mutex.new(SiteLog {}) }
+}
+
+pub fn Site.base(s: Site) -> str { "http://127.0.0.1:${s.port}" }
+pub fn Site.url(s: Site, path: str) -> str { "${s.base()}$path" }
+pub fn Site.asks(s: Site) -> Vec<Ask> { s.log.with { l => l.asks.clone() } }
+
+pub fn Site.stop(s: Site) needs { std.sys.Net } {
+    s.log.with { l => l.stopping = true }
+    for _ in 0..WORKERS {
+        let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)
+        if move sock is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+pub fn Site.close(move s: Site) -> Vec<Ask> needs { std.sys.Net } {
+    let Site { listener, port: _, log } = move s
+    std.sys.Net.close_quiet(move listener)
+    let SiteLog { asks, .. } = Mutex.into_inner(move log)
+    asks
+}
+
+pub fn Site.run(s: Site, plan: Plan) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.parallel_for(WORKERS) { _ => s.work(plan) }
+}
+
+priv fn Site.stopping(s: Site) -> bool { s.log.with { l => l.stopping } }
+
+priv fn Site.work(s: Site, plan: Plan) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(s.listener)
+        let .Ok(sock) = move accepted else { return }
+        if s.stopping() {
+            std.sys.Net.close_quiet(move sock)
+            return
+        }
+        let conn = s.log.with { l =>
+            l.accepted += 1
+            l.accepted - 1
+        }
+        let _ = try s.talk(sock, conn, plan)
+        std.sys.Net.close_quiet(move sock)
+    }
+}
+
+priv fn Site.talk(s: Site, sock: std.os.Fd, conn: u64, plan: Plan) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let served: u64 = 0
+    loop {
+        while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") {
+            while !desk.ready(sock, .Readable, .Some(std.sync.wait_clock_ns() + 20_000_000)) { if s.stopping() { return } }
+            if std.sys.Net.recv_upto(sock, mut rx, 65_536)? == 0 { return }
+        }
+        let head = std.text.from_utf8_lossy(rx)
+        rx.clear()
+        let words = head.lines()[0].split(" ")
+        let ask = Ask { conn, served, method: words[0].clone(), path: words[1].clone(), head: head.clone() }
+        s.log.with { l => l.asks.push(ask.clone()) }
+        served += 1
+        if plan is .Together(n) {
+            let until = std.sync.wait_clock_ns() + 5_000_000_000
+            while s.asks().len() < n && std.sync.wait_clock_ns() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+        match answer_for(plan, ask) {
+            .Say(status, extra, body) => {
+                let out = std.bytes.of_str("HTTP/1.1 $status X\r\n${extra}Content-Length: ${body.len()}\r\n\r\n")
+                out.push_bytes(body)
+                std.sys.Net.send(sock, out)?
+            }
+            .Raw(bytes) => {
+                std.sys.Net.send(sock, bytes)?
+                return
+            }
+            .Drip => {
+                std.sys.Net.send(sock, std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: 1000\r\n\r\n"))?
+                while !s.stopping() {
+                    std.sys.Net.send(sock, [0u8])?
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+            }
+            .Hang => { while !s.stopping() { std.sys.Clock.sleep(std.time.millis(5)) } }
+            .Reset => return
+        }
+    }
+}
+
+pub fn get(url: str) -> api.Request { api.Request { method: "GET", url: url.clone(), headers: [], body: [] } }

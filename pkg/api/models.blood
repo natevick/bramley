@@ -1,0 +1,207 @@
+namespace api
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Kind {
+    Songs,
+    Albums,
+    Artists,
+    Playlists,
+    MusicVideos,
+    LibrarySongs,
+    LibraryAlbums,
+    LibraryPlaylists,
+    LibraryArtists,
+    Other,
+}
+
+priv fn Kind.from_name(name: str) -> Kind {
+    match name {
+        "songs" => .Songs,
+        "albums" => .Albums,
+        "artists" => .Artists,
+        "playlists" => .Playlists,
+        "music-videos" => .MusicVideos,
+        "library-songs" => .LibrarySongs,
+        "library-albums" => .LibraryAlbums,
+        "library-playlists" => .LibraryPlaylists,
+        "library-artists" => .LibraryArtists,
+        _ => .Other,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub id: str
+    pub kind: Kind
+    pub name: Option<str> = .None
+    pub artist: Option<str> = .None
+    pub album: Option<str> = .None
+    pub duration_ms: Option<u64> = .None
+    pub artwork: Option<str> = .None
+    pub track_count: Option<u32> = .None
+    pub playable: bool
+    pub catalog_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Page {
+    pub items: Vec<Item> = []
+    pub next: Option<str> = .None
+    pub total: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchResults {
+    pub songs: Page
+    pub albums: Page
+    pub artists: Page
+    pub playlists: Page
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Detail {
+    pub item: Item
+    pub tracks: Page
+}
+
+@derive(std.Json)
+priv struct ArtworkWire { url: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PlayParamsWire { catalog_id: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AttributesWire {
+    name: Option<str> = .None
+    artist_name: Option<str> = .None
+    album_name: Option<str> = .None
+    duration_in_millis: Option<u64> = .None
+    artwork: Option<ArtworkWire> = .None
+    track_count: Option<u32> = .None
+    play_params: Option<PlayParamsWire> = .None
+}
+
+
+@derive(std.Json)
+priv struct ItemWire {
+    id: str
+    @std.Json(rename: "type")
+    kind: str
+    attributes: AttributesWire = AttributesWire {}
+}
+
+@derive(Copy, std.Json)
+priv struct MetaWire { total: Option<u32> = .None }
+
+@derive(std.Json)
+priv struct PageWire {
+    data: Vec<ItemWire> = []
+    next: Option<str> = .None
+    meta: Option<MetaWire> = .None
+}
+
+@derive(std.Json)
+priv struct SectionsWire {
+    songs: PageWire = PageWire {}
+    albums: PageWire = PageWire {}
+    artists: PageWire = PageWire {}
+    playlists: PageWire = PageWire {}
+}
+
+@derive(std.Json)
+priv struct SearchWire { results: SectionsWire = SectionsWire {} }
+
+@derive(std.Json)
+priv struct RelationshipsWire { tracks: PageWire = PageWire {} }
+
+@derive(std.Json)
+priv struct DetailItemWire {
+    id: str
+    @std.Json(rename: "type")
+    kind: str
+    attributes: AttributesWire = AttributesWire {}
+    relationships: RelationshipsWire = RelationshipsWire {}
+}
+
+@derive(std.Json)
+priv struct DetailWire { data: Vec<DetailItemWire> }
+
+@derive(std.Json)
+priv struct ItemsWire { data: Vec<ItemWire> }
+
+priv fn item_of(move id: str, kind: str, move a: AttributesWire) -> Item {
+    let AttributesWire { name, artist_name, album_name, duration_in_millis, artwork, track_count, play_params } = move a
+    let playable = play_params.is_some()
+    let catalog_id: Option<str> = match move play_params {
+        .Some(p) if id.starts_with("a.") => p.catalog_id,
+        _ => .None,
+    }
+    let art: Option<str> = match move artwork {
+        .Some(found) => found.url,
+        .None => .None,
+    }
+    Item {
+        id: move id
+        kind: Kind.from_name(kind)
+        name
+        artist: artist_name
+        album: album_name
+        duration_ms: duration_in_millis
+        artwork: art
+        track_count
+        playable
+        catalog_id
+    }
+}
+
+priv fn page_of(move w: PageWire) -> Page {
+    let PageWire { data, next, meta } = move w
+    let total: Option<u32> = match meta {
+        .Some(m) => m.total,
+        .None => .None,
+    }
+    let items: Vec<Item> = Vec.with_capacity(data.len())
+    for row in move data {
+        let ItemWire { id, kind, attributes } = move row
+        items.push(item_of(move id, kind, move attributes))
+    }
+    Page { items, next, total }
+}
+
+pub fn Page.parse(body: [u8]) -> Page fails { std.json.Bad } {
+    page_of(std.json.decode_bytes<PageWire>(body)?)
+}
+
+pub fn SearchResults.parse(body: [u8]) -> SearchResults fails { std.json.Bad } {
+    let SearchWire { results } = std.json.decode_bytes<SearchWire>(body)?
+    let SectionsWire { songs, albums, artists, playlists } = move results
+    SearchResults {
+        songs: page_of(move songs)
+        albums: page_of(move albums)
+        artists: page_of(move artists)
+        playlists: page_of(move playlists)
+    }
+}
+
+pub fn Detail.parse(body: [u8]) -> Option<Detail> fails { std.json.Bad } {
+    let DetailWire { data } = std.json.decode_bytes<DetailWire>(body)?
+    for row in move data {
+        let DetailItemWire { id, kind, attributes, relationships } = move row
+        let RelationshipsWire { tracks } = move relationships
+        return .Some(Detail { item: item_of(move id, kind, move attributes), tracks: page_of(move tracks) })
+    }
+    .None
+}
+
+priv fn first_id(body: [u8]) -> Option<str> fails { std.json.Bad } {
+    let ItemsWire { data } = std.json.decode_bytes<ItemsWire>(body)?
+    if data.len() == 0 { .None } else { .Some(data[0].id.clone()) }
+}
+
+pub fn art_url(template: str, px: u32) -> Option<str> {
+    let url = template.replace("{w}", "$px").replace("{h}", "$px")
+    if url.contains("{") || url.contains("}") { .None } else { .Some(url) }
+}

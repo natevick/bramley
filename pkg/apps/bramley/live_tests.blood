@@ -1,0 +1,52 @@
+namespace bramley
+
+test "a pass that starts too soon after the last one waits out the floor" {
+    assert pace(.None, 100, 50).is_none()
+    assert pace(.Some(100), 120, 50) == .Some(30)
+    assert pace(.Some(100), 150, 50).is_none() && pace(.Some(100), 900, 50).is_none()
+}
+
+test "causes are counted by name and the list stops growing" {
+    let n = Counts {}
+    for i in 0..40 { n.cause("c$i") }
+    n.cause("c1")
+    n.cause("c39")
+    let all = std.json.decode<std.json.Value>(n.causes_json()) ?? .Null
+    assert all.get_view("c1") is .Some(two) && std.json.encode(two) == "2"
+    assert all.get_view("c31").is_some() && all.get_view("c32").is_none() && all.get_view("c39").is_none()
+    assert Counts {}.causes_json() == "{}"
+}
+
+test "the window waits for the first thing that is due and rounds up" {
+    assert soonest_ms(5_000_000, [.None, .None]) == 3_600_000
+    assert soonest_ms(5_000_000, [.Some(9_000_000), .Some(7_000_001), .None]) == 3
+    assert soonest_ms(5_000_000, [.Some(4_000_000), .Some(9_000_000)]) == 0
+}
+
+test "media keys are on until the file in the config folder says off" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert media_keys_on(dir.path())
+        for (text, on) in [("off", false), (" OFF\n", false), ("on\n", true), ("", true), ("nonsense", true)] {
+            std.sys.write_text(std.path.join(dir.path(), "media-keys"), text)?
+            assert media_keys_on(dir.path()) == on
+        }
+    }
+}
+
+test "the theme file is looked at once a second and no more" {
+    provide { std.sys.Host } {
+        let t = Theme.new(.Omarchy, .Some("/nowhere/colors.toml"))
+        let _ = t.tick(5)
+        assert t.due() == .Some(5 + POLL_NS)
+        assert Theme.new(.Fixed(.Dark), .None).due().is_none()
+    }
+}
+
+test "a window start takes only a status path and names what it does not know" {
+    assert window_args([])?.status.is_none()
+    assert window_args(["--status", "/x/s.json"])?.status == .Some("/x/s.json")
+    let bad: Vec<(Vec<str>, str)> = [(["--status"], "--status needs a value"), (["--api-base", "x"], "unknown argument --api-base"), (["--status", "a", "-x"], "unknown argument -x")]
+    for (args, why) in bad { assert (try window_args(args)) is .Err(f) && f.why == why && f.code == 1 }
+}

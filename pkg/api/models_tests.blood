@@ -1,0 +1,48 @@
+namespace api
+
+test "only a. rows keep the catalog id from their play params" {
+    let row = "{\"id\":\"ID\",\"type\":\"library-songs\",\"attributes\":{PARAMS}}"
+    let with = r#""playParams":{"id":"x","catalogId":"123"}"#
+    let without = r#""playParams":{"id":"x"}"#
+    let rows: Vec<str> = []
+    for (id, params) in [("a.1", with.clone()), ("a.2", without), ("a.3", ""), ("i.4", with.clone())] {
+        rows.push(row.replace("ID", id).replace("PARAMS", params))
+    }
+    let page = Page.parse("{\"data\":[${std.text.join(rows, ",")}]}")?
+    let kept = [item.catalog_id.clone() for item in page.items]
+    assert kept == [.Some("123"), .None, .None, .None]
+    assert [item.playable for item in page.items] == [true, true, false, true]
+}
+
+test "a page skips unknown fields, takes nulls and refuses a wrong type or broken JSON" {
+    let page = Page.parse(r#"{"x":[{}],"next":null,"meta":null,"data":[{"id":"1","type":"stations","attributes":{"name":null,"artwork":null}}]}"#)?
+    assert page.items.len() == 1 && page.items[0].kind == .Other && page.items[0].name == .None
+    assert Page.parse("{}")? == Page {}
+    let bad: Vec<str> = [
+        "", "{", "[]", "null", "{} x", r#"{"data":null}"#, r#"{"data":[{"type":"songs"}]}"#, r#"{"data":[{"id":1,"type":"songs"}]}"#,
+        r#"{"data":[{"id":"1","type":"songs","attributes":{"trackCount":4294967296}}]}"#,
+        r#"{"data":[{"id":"1","type":"songs","attributes":{"durationInMillis":-1}}]}"#,
+        r#"{"meta":{"total":1.5}}"#, r#"{"next":"\u12"}"#,
+    ]
+    for text in bad {
+        let got: Result<Page, std.json.Bad> = try Page.parse(text)
+        if got.is_ok() { return std.r#test.fail_msg("read as a page: ${text}") }
+        let found: Result<SearchResults, std.json.Bad> = try SearchResults.parse("{\"results\":{\"songs\":$text}}")
+        assert found.is_err()
+    }
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200_000 { deep.push_byte('[') }
+    let got: Result<Page, std.json.Bad> = try Page.parse(deep)
+    assert got.is_err()
+}
+
+test "art_url fills in the size and refuses a template with anything else in it" {
+    assert art_url("https://a/{w}x{h}bb.jpg", 96) == .Some("https://a/96x96bb.jpg")
+    assert art_url("https://a/{w}x{h}{c}.jpg", 96) == .None
+}
+
+test "an item is written with the kind names Apple uses" {
+    let page = Page.parse(r#"{"data":[{"id":"p.1","type":"library-playlists","attributes":{"name":"A"}}]}"#)?
+    let text = std.json.encode(page)
+    assert text.contains(r#""kind":"library-playlists""#) && text.contains(r#""name":"A""#)
+}

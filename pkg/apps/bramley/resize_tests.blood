@@ -1,0 +1,26 @@
+namespace bramley
+
+test "a window that changes size lays the page out again at the new size" {
+    provide { Shell, ui.WindowHost } {
+        let a = App.new(Palette.plain(.Dark), 900.0, 700.0)
+        let s = Screen.open(a, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert s.sh.is_open()
+        for turn in 0..6 {
+            s.show(mut a, turn * 20_000_000, from_grid, ask_nobody)
+            let _ = s.listen(mut a, 0)
+        }
+        a.dirty = false
+        let _ = ui.WindowHost.post_event(s.sh.host_handle(), ui.engine.EV_RESIZE.to_u64(), 0, 1728 * 16, 1084 * 16)
+        for _ in 0..3 { assert s.listen(mut a, 0) }
+        assert a.w == 1728.0 && a.h == 1084.0
+        assert a.dirty
+        s.sh.close()
+    }
+}
+
+test "the app's name is shown once: in the Mac title bar, or in the sidebar elsewhere" {
+    let panel = ui.Rect.new(0.0, 0.0, SIDEBAR_PT, 700.0)
+    let (mac, linux) = (Sidebar.of(panel, true, true), Sidebar.of(panel, true, false))
+    assert mac.name.is_none() && linux.name.is_some()
+    assert mac.spots[0].rect.y < linux.spots[0].rect.y && mac.spots[0].rect.y >= 0.0
+}

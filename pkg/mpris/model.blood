@@ -1,0 +1,264 @@
+namespace mpris
+
+pub const NAME: str = "org.mpris.MediaPlayer2.bramley"
+priv const PATH: str = "/org/mpris/MediaPlayer2"
+priv const ROOT: str = "org.mpris.MediaPlayer2"
+priv const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const INTROSPECT: str = "org.freedesktop.DBus.Introspectable"
+priv const PEER: str = "org.freedesktop.DBus.Peer"
+priv const ERRORS: str = "org.freedesktop.DBus.Error"
+priv const TRACKS: str = "/bramley/track"
+priv const MAX_US: f64 = 1e15
+priv const JUMP_US: i64 = 500_000
+
+pub struct Shown {
+    pub snapshot: player.Snapshot = player.Snapshot {}
+    pub album: Option<str> = .None
+    pub volume: f64 = 1.0
+    pub signed_in: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Wish { Do(player.Action), Raise }
+
+@derive(Eq, Show)
+pub struct News { pub changed: Vec<(str, desk.BusValue)> = [], pub seeked: Option<i64> = .None }
+
+pub struct Model { shown: Shown, track: u64, at: u64, told: Vec<(str, desk.BusValue)> }
+
+priv fn publishes(shown: Shown, enabled: bool) -> bool {
+    let barred = shown.snapshot.preview_only || shown.snapshot.error is .Some(.SignInNeeded(_))
+    enabled && shown.signed_in && !barred
+}
+
+pub fn Model.new() -> Model { Model { shown: Shown {}, track: 0, at: 0, told: [] } }
+
+priv fn micros(seconds: Option<f64>) -> i64 {
+    let us = (seconds ?? 0.0) * 1_000_000.0
+    if us != us || us < 0.0 { 0 } else { std.num.min(us, MAX_US).to_i64() }
+}
+
+priv fn clean(text: str) -> str { text.replace("\0", "\u{fffd}") }
+
+priv fn Model.has_item(m: Model) -> bool { m.shown.snapshot.item_id.is_some() }
+
+priv fn Model.running(m: Model) -> bool { m.shown.snapshot.state is .Playing | .Loading }
+
+priv fn Model.can_seek(m: Model) -> bool { m.has_item() && micros(m.shown.snapshot.duration) > 0 }
+
+priv fn Model.can_next(m: Model) -> bool {
+    let s = m.shown.snapshot
+    let more = match s.queue_position {
+        .Some(at) => at.saturating_add(1) < s.queue_length,
+        .None => true,
+    }
+    m.has_item() && (more || s.repeat != .Off)
+}
+
+priv fn Model.position(m: Model, now: u64) -> i64 {
+    let base = micros(m.shown.snapshot.position)
+    let length = micros(m.shown.snapshot.duration)
+    let ran = if m.shown.snapshot.state == .Playing { (std.u64.saturating_sub(now, m.at) / 1_000).to_i64() } else { 0 }
+    if length > 0 { std.num.min(base + ran, length) } else { base + ran }
+}
+
+priv fn Model.track_id(m: Model) -> str { "$TRACKS/${m.track}" }
+
+priv fn Model.metadata(m: Model) -> desk.BusValue {
+    if !m.has_item() { return .Dict([]) }
+    let s = m.shown.snapshot
+    let rows: Vec<(str, desk.BusValue)> = [("mpris:trackid", .Path(m.track_id()))]
+    if micros(s.duration) > 0 { rows.push(("mpris:length", .Whole(micros(s.duration)))) }
+    if s.title is .Some(t) { rows.push(("xesam:title", .Text(clean(t)))) }
+    if s.artist is .Some(a) { rows.push(("xesam:artist", .Texts([clean(a)]))) }
+    if m.shown.album is .Some(a) { rows.push(("xesam:album", .Text(clean(a)))) }
+    .Dict(rows)
+}
+
+priv fn status(state: player.PlayState) -> str {
+    match state {
+        .Playing | .Loading => "Playing",
+        .Paused => "Paused",
+        .Stopped => "Stopped",
+    }
+}
+
+priv fn loop_status(repeat: desk.Repeat) -> str {
+    match repeat {
+        .Off => "None",
+        .One => "Track",
+        .All => "Playlist",
+    }
+}
+
+priv fn level(volume: f64) -> f64 { if volume != volume { 0.0 } else { std.num.max(0.0, std.num.min(volume, 1.0)) } }
+
+priv fn Model.steady(m: Model) -> Vec<(str, desk.BusValue)> {
+    let s = m.shown.snapshot
+    let item = m.has_item()
+    [
+        ("PlaybackStatus", .Text(status(s.state))),
+        ("LoopStatus", .Text(loop_status(s.repeat))),
+        ("Rate", .Real(1.0)),
+        ("Shuffle", .Flag(s.shuffle)),
+        ("Metadata", m.metadata()),
+        ("Volume", .Real(level(m.shown.volume))),
+        ("MinimumRate", .Real(1.0)),
+        ("MaximumRate", .Real(1.0)),
+        ("CanGoNext", .Flag(m.can_next())),
+        ("CanGoPrevious", .Flag(item)),
+        ("CanPlay", .Flag(item)),
+        ("CanPause", .Flag(item)),
+        ("CanSeek", .Flag(m.can_seek())),
+        ("CanControl", .Flag(true)),
+    ]
+}
+
+pub fn Model.properties(m: Model, now: u64) -> Vec<(str, desk.BusValue)> {
+    let rows = m.steady()
+    rows.push(("Position", .Whole(m.position(now))))
+    rows
+}
+
+priv fn root_properties() -> Vec<(str, desk.BusValue)> {
+    [
+        ("CanQuit", .Flag(false)),
+        ("CanRaise", .Flag(true)),
+        ("HasTrackList", .Flag(false)),
+        ("Identity", .Text("Bramley")),
+        ("DesktopEntry", .Text("bramley")),
+        ("SupportedUriSchemes", .Texts([])),
+        ("SupportedMimeTypes", .Texts([])),
+    ]
+}
+
+pub fn Model.show(mut m: Model, shown: Shown, now: u64) -> News {
+    let expected = m.position(now)
+    let moved = m.shown.snapshot.item_id != shown.snapshot.item_id
+    m.shown = shown.clone()
+    m.at = now
+    if moved && m.has_item() { m.track += 1 }
+    let at = m.position(now)
+    let gap = if moved { at } else { at - expected }
+    let jumped = m.has_item() && shown.snapshot.position.is_some() && (gap > JUMP_US || gap < -JUMP_US)
+    let next = m.steady()
+    let changed: Vec<(str, desk.BusValue)> = [row.clone() for row in next if !m.told.any({ old => old == row })]
+    m.told = next
+    News { changed: changed, seeked: if jumped { .Some(at) } else { .None } }
+}
+
+priv fn refused(kind: str, why: str) -> desk.BusAnswer { .Refused("$ERRORS.$kind", why.clone()) }
+
+priv fn wrong_type(member: str) -> desk.BusAnswer { refused("InvalidArgs", "$member was called with the wrong arguments") }
+
+priv fn owner(member: str) -> str {
+    match member {
+        "Raise" | "Quit" => ROOT.clone(),
+        "Next" | "Previous" | "Pause" | "PlayPause" | "Stop" | "Play" | "Seek" | "SetPosition" | "OpenUri" => PLAYER.clone(),
+        "Get" | "GetAll" | "Set" => PROPERTIES.clone(),
+        "Introspect" => INTROSPECT.clone(),
+        "Ping" => PEER.clone(),
+        _ => "",
+    }
+}
+
+priv fn takes(member: str) -> str {
+    match member {
+        "Seek" => "x",
+        "SetPosition" => "ox",
+        "OpenUri" | "GetAll" => "s",
+        "Get" => "ss",
+        "Set" => "ssv",
+        _ => "",
+    }
+}
+
+pub fn Model.answer(m: Model, call: desk.BusCall, now: u64, mut wishes: Vec<Wish>) -> desk.BusAnswer {
+    let member = call.member
+    let iface = if call.iface == "" { owner(member) } else { call.iface.clone() }
+    let anywhere = iface == PEER || iface == INTROSPECT
+    if call.path != PATH && !anywhere { return refused("UnknownObject", "there is nothing at this path") }
+    if ![ROOT, PLAYER, PROPERTIES, INTROSPECT, PEER].any({ known => known == iface }) && iface != "" { return refused("UnknownInterface", "Bramley does not have this interface") }
+    if iface == "" || owner(member) != iface { return refused("UnknownMethod", "Bramley does not have this method") }
+    if call.signature != takes(member) || call.args.any({ a => a == .Unread }) { return wrong_type(member) }
+    if iface == PLAYER { return m.press(call, now, mut wishes) }
+    if iface == PROPERTIES { return m.property(call, now, mut wishes) }
+    if iface == INTROSPECT { return introspect(call.path) }
+    if member == "Raise" { wishes.push(.Raise) }
+    .Done([])
+}
+
+priv fn Model.press(m: Model, call: desk.BusCall, now: u64, mut wishes: Vec<Wish>) -> desk.BusAnswer {
+    let item = m.has_item()
+    match call.member {
+        "Play" => { if item && !m.running() { wishes.push(.Do(.Play)) } }
+        "Pause" => { if item && m.running() { wishes.push(.Do(.Pause)) } }
+        "PlayPause" => {
+            if !item { return refused("NotSupported", "nothing is playing yet; play a song first") }
+            wishes.push(.Do(player.play_or_pause(m.shown.snapshot.state)))
+        }
+        "Stop" => {
+            if item && m.shown.snapshot.state != .Stopped {
+                wishes.push(.Do(.Pause))
+                wishes.push(.Do(.Seek(0.0)))
+            }
+        }
+        "Next" => { if m.can_next() { wishes.push(.Do(.Next)) } }
+        "Previous" => { if item { wishes.push(.Do(.Previous)) } }
+        "OpenUri" => return refused("NotSupported", "Bramley does not open links from other programs"),
+        "Seek" => {
+            let .Whole(by) = call.args[0] else { return wrong_type("Seek") }
+            m.seek_by(by, now, mut wishes)
+        }
+        _ => {
+            let .Path(track) = call.args[0] else { return wrong_type("SetPosition") }
+            let .Whole(at) = call.args[1] else { return wrong_type("SetPosition") }
+            let inside = at >= 0 && at <= micros(m.shown.snapshot.duration)
+            if m.can_seek() && inside && track == m.track_id() { wishes.push(.Do(.Seek(at.to_f64() / 1_000_000.0))) }
+        }
+    }
+    .Done([])
+}
+
+priv fn Model.seek_by(m: Model, by: i64, now: u64, mut wishes: Vec<Wish>) {
+    if !m.can_seek() { return }
+    let to = std.i64.saturating_add(m.position(now), by)
+    if to > micros(m.shown.snapshot.duration) {
+        if m.can_next() { wishes.push(.Do(.Next)) }
+        return
+    }
+    wishes.push(.Do(.Seek(std.num.max(to, 0).to_f64() / 1_000_000.0)))
+}
+
+priv fn Model.rows(m: Model, iface: str, now: u64) -> Option<Vec<(str, desk.BusValue)>> {
+    if iface == ROOT { return .Some(root_properties()) }
+    if iface == PLAYER { return .Some(m.properties(now)) }
+    if iface == PROPERTIES || iface == INTROSPECT || iface == PEER { .Some([]) } else { .None }
+}
+
+priv fn Model.property(m: Model, call: desk.BusCall, now: u64, mut wishes: Vec<Wish>) -> desk.BusAnswer {
+    let .Text(iface) = call.args[0] else { return wrong_type(call.member) }
+    let .Some(rows) = m.rows(iface, now) else { return refused("UnknownInterface", "Bramley does not have this interface") }
+    if call.member == "GetAll" { return .Done([.Dict(rows)]) }
+    let .Text(name) = call.args[1] else { return wrong_type(call.member) }
+    for (key, value) in rows {
+        if key == name { return if call.member == "Get" { .Done([.Variant([value.clone()])]) } else { change(name, call.args[2], mut wishes) } }
+    }
+    refused("UnknownProperty", "Bramley does not have this property")
+}
+
+priv fn change(name: str, value: desk.BusValue, mut wishes: Vec<Wish>) -> desk.BusAnswer {
+    let .Variant(held) = value else { return wrong_type("Set") }
+    match (name, held[0]) {
+        ("Volume", .Real(v)) if v == v => wishes.push(.Do(.Volume(level(v).to_f32()))),
+        ("Rate", .Real(v)) if v == v => { if v == 0.0 { wishes.push(.Do(.Pause)) } }
+        ("Shuffle", .Flag(on)) => wishes.push(.Do(.SetShuffle(on))),
+        ("LoopStatus", .Text("None")) => wishes.push(.Do(.SetRepeat(.Off))),
+        ("LoopStatus", .Text("Track")) => wishes.push(.Do(.SetRepeat(.One))),
+        ("LoopStatus", .Text("Playlist")) => wishes.push(.Do(.SetRepeat(.All))),
+        ("Volume", _) | ("Rate", _) | ("Shuffle", _) | ("LoopStatus", _) => return wrong_type("Set"),
+        _ => return refused("PropertyReadOnly", "this property cannot be set"),
+    }
+    .Done([])
+}

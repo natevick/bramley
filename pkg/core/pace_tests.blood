@@ -1,0 +1,283 @@
+namespace core
+
+test "the status file is owner-only and holds no names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { title: .Some("Paper Lanterns"), artist: .Some("Invented Quartet"), item_id: .Some("7"), state: .Playing, queue: [player.QueueItem { id: "7", title: .Some("Paper Lanterns") }], queue_position: .Some(0), queue_length: 1 })
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, screens => screens.library.status().songs.loaded == 1 })
+            rest_awhile(mut c, mut s, h.bell)
+            let told = ask(mut c, mut s, h, "now")
+            assert field(told, "title") == "\"Paper Lanterns\"" && field(told, "artist") == "\"Invented Quartet\"" && field(told, "queueLength") == "1"
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        let path = "${h.root}/status.json"
+        let text = std.sys.Fs.read_text(path)?
+        assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        for key in ["title", "artist", "queue", "queuePosition", "queueLength"] { assert field(text, key) == "absent" }
+        for name in ["Paper Lanterns", "Invented Quartet", "Copper Rain", "Test Artist", "Road Songs"] { assert !text.contains(name) }
+        assert field(text, "itemId") == "\"7\"" && field(text, "state") == "\"Playing\""
+    }
+}
+
+test "the caller can add its own status keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.say("framesPainted", "3")
+            c.say("framesPainted", "4")
+            assert field(ask(mut c, mut s, h, "now"), "framesPainted") == "4"
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "signed out, typing or resting never spins the wake schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            for route in [desk.Route.Search, .Songs, .Home, .Album("7")] {
+                c.nav(mut s, .Go(route.clone()))
+                s.search.edited("lan", std.sys.Clock.now())
+                s.shell.query = "lan"
+                let now = std.sys.Clock.now()
+                let _ = c.tick(mut s, now)
+                let wakes: u64 = 0
+                while c.next_due(s) is .Some(at) && at < now + 5 * BEAT_NS && wakes < 50 {
+                    let _ = c.tick(mut s, at)
+                    wakes += 1
+                }
+                assert wakes < 6
+            }
+            assert World.done("/search?") == 0 && World.done("/albums/7") == 0 && World.done(SONGS) == 0
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "typing and an open album reach the API once signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.nav(mut s, .Go(.Search))
+            s.shell.query = "lanterns"
+            s.search.edited("lanterns", std.sys.Clock.now())
+            assert until(mut c, mut s, h.bell, { _, _ => World.done("/search?") > 0 })
+            c.nav(mut s, .Go(.Album("7")))
+            assert c.next_due(s) is .Some(at) && at <= std.sys.Clock.now()
+            assert until(mut c, mut s, h.bell, { _, _ => World.done("/albums/7") > 0 })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a playing song wakes the app each second, less often parked, and never hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { state: .Playing, applied: 99 })
+            rest_awhile(mut c, mut s, h.bell)
+            c.status_late = false
+            assert c.next_due(s) == .Some(c.now + BEAT_NS)
+            c.look(Sight { parked: true })
+            assert c.next_due(s) == .Some(c.now + player.WAKE_EVERY_NS)
+            c.look(Sight {})
+            assert c.next_due(s) == .Some(c.now)
+            c.look(Sight { hidden: true })
+            rest_awhile(mut c, mut s, h.bell)
+            c.status_late = false
+            assert c.next_due(s).is_none()
+            assert field(ask(mut c, mut s, h, "now"), "windowHidden") == "true"
+            c.look(Sight {})
+            assert c.next_due(s) == .Some(c.now) && step(mut c, mut s, h.bell).repaint
+            Deck.show(0, player.Snapshot { state: .Paused, applied: 100 })
+            rest_awhile(mut c, mut s, h.bell)
+            c.status_late = false
+            assert c.shown().state == .Paused
+            assert c.next_due(s).is_none()
+            c.look(Sight { parked: true })
+            assert c.next_due(s) == .Some(c.now + player.WAKE_EVERY_NS)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a command the player never answers is released by a timed wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { state: .Paused })
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.shown().state == .Playing
+            let release = c.playback.hold_ends() ?? 0
+            c.look(Sight { hidden: true })
+            rest_awhile(mut c, mut s, h.bell)
+            c.status_late = false
+            assert release > c.now && c.next_due(s) == .Some(release)
+            let turn = c.tick(mut s, release + 1)
+            assert turn.repaint && c.shown().state == .Paused
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "the status file gets one trailing write and then rests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            let now = std.sys.Clock.now() + 60 * BEAT_NS
+            let _ = c.tick(mut s, now)
+            assert !c.status_late
+            let _ = c.tick(mut s, now + 1)
+            assert c.status_late && c.next_due(s) == .Some(now + BEAT_NS)
+            let turn = c.tick(mut s, now + BEAT_NS)
+            assert !turn.repaint && !c.status_late && c.next_due(s).is_none()
+            c.say("texturesUploaded", "50")
+            c.status_behind()
+            assert c.next_due(s) == .Some(now + 2 * BEAT_NS)
+            let shown = c.tick(mut s, now + 2 * BEAT_NS)
+            assert !shown.repaint && !c.status_late && c.next_due(s).is_none()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+priv fn Office.cover_arrives(o: Office, index: u64) {
+    let cover = image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] }
+    let _ = o.loaded.send(Arrival { round: o.current_round(), loaded: .Cover { round: 9, index, id: "x", image: move cover } })
+}
+
+test "covers that arrive together are drawn together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            let now = std.sys.Clock.now() + 60 * BEAT_NS
+            h.office.cover_arrives(0)
+            assert c.tick(mut s, now).repaint && h.office.loaded.len() == 0
+            h.office.cover_arrives(1)
+            h.office.cover_arrives(2)
+            assert !c.tick(mut s, now + 1).repaint && h.office.loaded.len() == 2
+            assert c.next_due(s) == .Some(now + COVER_REST_NS)
+            assert c.tick(mut s, now + COVER_REST_NS).repaint && h.office.loaded.len() == 0
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a failed home chart wakes the app only while Home shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        World.route("/v1/me/library/albums", 500, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { _, screens => screens.covers.retry_due(true).is_some() })
+            c.status_late = false
+            assert c.next_due(s) == s.covers.retry_due(true)
+            c.nav(mut s, .Go(.Search))
+            let _ = c.tick(mut s, c.now + 1)
+            c.status_late = false
+            let due = c.next_due(s)
+            assert due.is_none() || due != s.covers.retry_due(true)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a turn says when only the player had news" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { state: .Playing, applied: 100, position: .Some(1.0) })
+            rest_awhile(mut c, mut s, h.bell)
+            Deck.show(0, player.Snapshot { state: .Playing, applied: 100, position: .Some(1.25) })
+            let turn = c.tick(mut s, c.now + 1)
+            assert turn.repaint && turn.player_only
+            Deck.show(0, player.Snapshot { state: .Playing, applied: 100, position: .Some(1.5) })
+            let late = c.tick(mut s, c.now + BEAT_NS + 1)
+            assert late.repaint && !late.player_only
+            assert !c.tick(mut s, c.now + 1).player_only
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+namespace bramley
+
+@derive(Copy)
+pub struct Moment { pub now: u64, pub frames: u64 }
+
+pub struct Wish { pub say: Vec<(str, str)> = [], pub due: Option<u64> = .None, pub stop: bool = false }
+
+pub service Extra { fn after_pass(mut a: App, at: Moment) -> Wish }
+
+pub layer Extra.Bare: Extra { fn after_pass(mut _a: App, _at: Moment) -> Wish { Wish {} } }

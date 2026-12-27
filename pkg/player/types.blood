@@ -1,0 +1,112 @@
+namespace player
+
+pub const QUEUE_SHOWN: u64 = 50
+pub const COMMAND_WAIT_NS: u64 = 5_000_000_000
+pub const HOLD_LIMIT_NS: u64 = COMMAND_WAIT_NS + 1_000_000_000
+
+@derive(Eq, Show)
+pub enum Queue { Songs(Vec<str>), Album(str), Playlist(str) }
+
+@derive(Eq, Show)
+pub enum Command {
+    SetQueue { queue: Queue, start: u64 },
+    Play,
+    Pause,
+    Seek(f64),
+    Next,
+    Previous,
+    Volume(f32),
+    PlayLater(Queue),
+    Shuffle(bool),
+    Repeat(desk.Repeat),
+    TopUp(Queue),
+    PlayNext(Queue),
+    JumpTo { index: u64, id: str },
+    Shutdown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayState { Stopped, Loading, Playing, Paused }
+
+@derive(Eq, Show)
+pub enum Error { SignInNeeded(str), Playback(str), LoadFailed(str) }
+
+@derive(Eq, Show)
+pub struct QueueItem {
+    pub id: str
+    pub title: Option<str> = .None
+    pub duration: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub item_id: Option<str> = .None
+    pub title: Option<str> = .None
+    pub artist: Option<str> = .None
+    pub position: Option<f64> = .None
+    pub duration: Option<f64> = .None
+    pub state: PlayState = .Stopped
+    pub error: Option<Error> = .None
+    pub preview_only: bool = false
+    pub applied: u64 = 0
+    pub drains_acked: u64 = 0
+    pub drain_timeouts: u64 = 0
+    pub sent_us: u64 = 0
+    pub skipped_us: u64 = 0
+    pub decrypted_us: u64 = 0
+    pub readiness_dips: u64 = 0
+    pub decrypt_fails: u64 = 0
+    pub output_underflows: u64 = 0
+    pub queue: Vec<QueueItem> = []
+    pub queue_position: Option<u64> = .None
+    pub queue_length: u64 = 0
+    pub shuffle: bool = false
+    pub repeat: desk.Repeat = .Off
+    pub background_done: u64 = 0
+}
+
+pub fn Snapshot.still(s: Snapshot) -> Snapshot {
+    Snapshot {
+        position: .None
+        applied: 0
+        drains_acked: 0
+        drain_timeouts: 0
+        sent_us: 0
+        skipped_us: 0
+        decrypted_us: 0
+        readiness_dips: 0
+        decrypt_fails: 0
+        output_underflows: 0
+        background_done: 0
+        ..s.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    PlaySong(str),
+    PlayIn(Queue, u64),
+    Shuffle(Queue),
+    SetShuffle(bool),
+    SetRepeat(desk.Repeat),
+    Play,
+    Pause,
+    Seek(f64),
+    Next,
+    Previous,
+    Volume(f32),
+    QueueAdd(str),
+    PlayNext(str),
+    JumpTo(u64, str),
+    TopUp(Vec<str>),
+}
+
+@derive(Eq, Show)
+pub enum Banner { SignInNeeded, SigningIn(str), Error(str) }
+
+pub fn play_or_pause(state: PlayState) -> Action {
+    match state {
+        .Playing | .Loading => .Pause,
+        .Stopped | .Paused => .Play,
+    }
+}

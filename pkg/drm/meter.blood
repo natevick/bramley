@@ -1,0 +1,72 @@
+namespace drm
+
+pub struct Meter {
+    priv rate: u64
+    priv channels: u64
+    priv at: u64
+    priv loud: bool
+    priv frames: u64
+    priv first: Option<u64>
+    priv last: u64
+    priv gap: u64
+    priv squares: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MeterReport {
+    pub frames: u64
+    pub first_ms: Option<f64>
+    pub span_ms: f64
+    pub gap_ms: f64
+    pub rms: f64
+}
+
+pub fn Meter.new(rate: u64, channels: u64) -> Meter {
+    Meter { rate, channels, at: 0, loud: false, frames: 0, first: .None, last: 0, gap: 0, squares: 0.0 }
+}
+
+pub fn Meter.push(mut m: Meter, samples: [f32]) {
+    for v in samples {
+        if v != 0.0 { m.loud = true }
+        m.squares += v.to_f64() * v.to_f64()
+        m.at += 1
+        if m.at == m.channels { m.end_frame() }
+    }
+}
+
+priv fn Meter.end_frame(mut m: Meter) {
+    if m.loud {
+        if m.first is .None { m.first = .Some(m.frames) } else { m.gap = std.num.max(m.gap, m.frames - m.last - 1) }
+        m.last = m.frames
+    }
+    m.frames += 1
+    m.at = 0
+    m.loud = false
+}
+
+pub fn Meter.push_raw(mut m: Meter, mut rest: std.bytes.Bytes, bytes: [u8]) {
+    rest.push_bytes(bytes)
+    let whole = rest.len() / 4
+    for i in 0..whole {
+        m.push([std.f32.from_bits(std.bytes.load_u32_le(rest.view_of(), i * 4))])
+    }
+    let tail = rest.view_of()[whole * 4..rest.len()].to_vec()
+    rest.clear()
+    rest.push_bytes(tail)
+}
+
+pub fn Meter.report(m: Meter) -> MeterReport {
+    let .Some(first) = m.first else {
+        return MeterReport { frames: m.frames, first_ms: .None, span_ms: 0.0, gap_ms: 0.0, rms: 0.0 }
+    }
+    let span = m.last + 1 - first
+    MeterReport {
+        frames: m.frames
+        first_ms: .Some(m.ms(first))
+        span_ms: m.ms(span)
+        gap_ms: m.ms(m.gap)
+        rms: std.f64.sqrt(m.squares / (span * m.channels).to_f64())
+    }
+}
+
+priv fn Meter.ms(m: Meter, frames: u64) -> f64 { frames.to_f64() * 1000.0 / m.rate.to_f64() }

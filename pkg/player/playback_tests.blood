@@ -1,0 +1,457 @@
+namespace player
+
+priv struct Ends { stages: Vec<u64> = [], refusals: Vec<Option<StartError>> = [] }
+
+service Rig {
+    fn refuse(refusals: Vec<Option<StartError>>)
+    fn spawned() -> u64
+    fn sent(at: u64) -> Vec<Command>
+    fn send(at: u64, snap: Snapshot)
+    fn hang_up(at: u64)
+}
+
+layer Rig.Fake: Spawner, Rig needs { Sys } {
+    let state: Shared<Mutex<Ends>> = Shared.new_mutex<Ends>(Ends {})
+    fn spawn() -> Link {
+        let (link, stage) = connect(Bell.none())
+        let refusal = Shared.with_mutex(state, { e =>
+            let at = e.stages.len()
+            if at < e.refusals.len() { e.refusals[at].clone() } else { Option<StartError>.None }
+        })
+        let _ = stage.report(if refusal is .Some(why) { .Refused(why.clone()) } else { .Started })
+        let id = held(move stage)
+        Shared.with_mutex(state, { e => e.stages.push(id) })
+        link
+    }
+    fn refuse(refusals: Vec<Option<StartError>>) { Shared.with_mutex(state, { e => e.refusals = refusals.clone() }) }
+    fn spawned() -> u64 { Shared.with_mutex(state, { e => e.stages.len() }) }
+    fn sent(at: u64) -> Vec<Command> { taken(Shared.with_mutex(state, { e => e.stages[at] })) }
+    fn send(at: u64, snap: Snapshot) { fed(Shared.with_mutex(state, { e => e.stages[at] }), snap) }
+    fn hang_up(at: u64) { Stage.free(std.hot.box_into_inner<Stage>(Shared.with_mutex(state, { e => e.stages[at] }))) }
+}
+
+priv fn held(move stage: Stage) -> u64 needs { Sys } {
+    match std.hot.try_box_new<Stage>(move stage) {
+        .Ok(id) => id
+        .Err(back) => {
+            Stage.free(move back)
+            0
+        }
+    }
+}
+
+priv fn taken(id: u64) -> Vec<Command> {
+    let stage = std.hot.box_take<Stage>(id)
+    let out: Vec<Command> = []
+    let _ = stage.commands.drain(mut out)
+    std.hot.box_put<Stage>(id, move stage)
+    out
+}
+
+priv fn fed(id: u64, snap: Snapshot) needs { Sys } {
+    let stage = std.hot.box_take<Stage>(id)
+    let _ = stage.report(.Shown(snap.clone()))
+    std.hot.box_put<Stage>(id, move stage)
+}
+
+priv fn snap(state: PlayState, position: f64, applied: u64, error: Option<Error>) -> Snapshot {
+    Snapshot { state, position: .Some(position), applied, error: error.clone() }
+}
+
+priv fn feed(mut p: Playback, state: PlayState, position: f64, applied: u64) needs { Rig, std.sys.Clock } {
+    Rig.send(0, snap(state, position, applied, .None))
+    let _ = p.receive()
+}
+
+priv fn shown(p: Playback) -> (PlayState, Option<f64>) {
+    let s = p.shown()
+    (s.state, s.position)
+}
+
+priv fn songs(ids: Vec<str>) -> Queue { .Songs(ids.clone()) }
+
+priv fn count(sent: Vec<Command>, wanted: Command) -> u64 {
+    let n: u64 = 0
+    for c in sent { if c == wanted { n += 1 } }
+    n
+}
+
+test "no player is spawned until the first play action" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        for action in [Action.Play, .Pause, .Seek(5.0), .Next, .Previous] { assert !p.apply(action) }
+        assert Rig.spawned() == 0 && !p.started()
+        assert p.apply(.PlaySong("6781024437")) && p.apply(.PlaySong("1"))
+        assert Rig.spawned() == 1 && p.started()
+        p.shutdown()
+    }
+}
+
+test "signed out shows the banner and never spawns" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(true)
+        assert !p.apply(.PlaySong("6781024437"))
+        assert Rig.spawned() == 0 && p.banner() == .Some(.SignInNeeded)
+    }
+}
+
+test "actions map to commands" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.apply(.Pause)
+        let _ = p.receive()
+        for action in [Action.Play, .Seek(12.5), .Next, .Previous] { assert p.apply(action) }
+        assert Rig.sent(0) == [.SetQueue { queue: songs(["42"]), start: 0 }, .Play, .Pause, .Play, .Seek(12.5), .Next, .Previous]
+        assert p.seq() == 7
+        p.shutdown()
+    }
+}
+
+test "queue actions send in order and a top-up runs in the background" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert !p.apply(.PlayNext("x"))
+        let _ = p.apply(.PlaySong("a"))
+        let generation = p.generation()
+        let _ = p.receive()
+        let seq = p.seq()
+        assert p.apply(.TopUp(["c", "d"]))
+        assert p.seq() == seq && !p.background_settled()
+        for action in [Action.QueueAdd("b"), .PlayNext("x"), .JumpTo(2, "b")] { assert p.apply(action) }
+        let sent = Rig.sent(0)
+        assert sent.slice(2, sent.len()) == [
+            .TopUp(songs(["c", "d"])), .PlayLater(songs(["b"])), .PlayNext(songs(["x"])), .JumpTo { index: 2, id: "b" },
+        ]
+        let done = snap(.Playing, 1.0, p.seq(), .None)
+        done.background_done = 1
+        Rig.send(0, done)
+        let _ = p.receive()
+        assert p.background_settled()
+        let _ = p.apply(.PlaySong("e"))
+        assert p.generation() == generation + 1
+        let _ = p.apply(.Shuffle(.Album("l.1")))
+        let _ = p.apply(.PlayIn(.Playlist("p.1"), 3))
+        assert p.generation() == generation + 3
+        p.shutdown()
+    }
+}
+
+test "play in starts the engine on its queue at the start index unless signed out" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let out = Playback.new(true)
+        assert !out.apply(.PlayIn(.Playlist("p.LIST"), 3)) && Rig.spawned() == 0
+        let p = Playback.new(false)
+        assert p.apply(.PlayIn(.Playlist("p.LIST"), 3))
+        let _ = p.receive()
+        assert Rig.sent(0) == [.SetQueue { queue: .Playlist("p.LIST"), start: 3 }, .Play]
+        p.shutdown()
+    }
+}
+
+test "shuffle sets the container then shuffles and the next play unshuffles" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.Shuffle(.Album("1")))
+        let _ = p.apply(.PlayIn(.Album("1"), 2))
+        let _ = p.apply(.PlayIn(.Album("1"), 3))
+        let _ = p.receive()
+        assert Rig.sent(0) == [
+            .SetQueue { queue: .Album("1"), start: 0 }, .Shuffle(true), .Play,
+            .Shuffle(false), .SetQueue { queue: .Album("1"), start: 2 }, .Play,
+            .SetQueue { queue: .Album("1"), start: 3 }, .Play,
+        ]
+        p.shutdown()
+        let out = Playback.new(true)
+        assert !out.apply(.Shuffle(.Album("1"))) && !out.apply(.PlayIn(.Album("1"), 0))
+        assert Rig.spawned() == 1
+    }
+}
+
+test "a chosen shuffle and repeat reach the engine and survive the next play" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert !p.apply(.SetShuffle(true))
+        for action in [Action.Shuffle(.Album("1")), .SetShuffle(true), .SetRepeat(.One), .PlayIn(.Album("1"), 2), .SetShuffle(false)] {
+            assert p.apply(action)
+        }
+        let _ = p.receive()
+        assert Rig.sent(0) == [
+            .SetQueue { queue: .Album("1"), start: 0 }, .Shuffle(true), .Play, .Shuffle(true), .Repeat(.One),
+            .SetQueue { queue: .Album("1"), start: 2 }, .Play, .Shuffle(false),
+        ]
+        p.shutdown()
+    }
+}
+
+test "shuffle and repeat are off before the engine starts and then follow its snapshots" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert !p.snapshot().shuffle && p.snapshot().repeat == .Off
+        let _ = p.apply(.PlaySong("1"))
+        let on = snap(.Playing, 1.0, 1, .None)
+        on.shuffle = true
+        on.repeat = .All
+        Rig.send(0, on)
+        let _ = p.receive()
+        assert p.snapshot().shuffle && p.snapshot().repeat == .All
+        p.shutdown()
+    }
+}
+
+test "the shown state holds until a snapshot has applied the command" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        feed(mut p, .Playing, 30.0, 2)
+        let _ = p.apply(.Pause)
+        let _ = p.apply(.Seek(100.0))
+        assert shown(p) == (PlayState.Paused, Option.Some(100.0))
+        feed(mut p, .Playing, 31.0, 3)
+        assert shown(p) == (PlayState.Paused, Option.Some(100.0))
+        feed(mut p, .Paused, 100.0, 4)
+        feed(mut p, .Paused, 100.2, 4)
+        assert shown(p) == (PlayState.Paused, Option.Some(100.2))
+        p.shutdown()
+    }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+test "a hung last command releases the hold after the limit without progress" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let sent = std.sys.Clock.now()
+        let _ = p.apply(.PlaySong("42"))
+        let advance = sent + 4 * SECOND
+        Rig.send(0, snap(.Stopped, 0.0, 1, .None))
+        let _ = p.receive_at(advance)
+        let _ = p.receive_at(sent + HOLD_LIMIT_NS + SECOND / 2)
+        assert shown(p).0 == .Playing
+        assert p.receive_at(advance + HOLD_LIMIT_NS + SECOND / 2)
+        assert shown(p) == (PlayState.Stopped, Option.Some(0.0))
+        p.shutdown()
+    }
+}
+
+test "a held command names when its hold ends and nothing once applied" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert p.hold_ends().is_none()
+        let sent = std.sys.Clock.now()
+        let _ = p.apply(.PlaySong("42"))
+        let ends_at = p.hold_ends() ?? 0
+        assert ends_at >= sent + HOLD_LIMIT_NS && ends_at <= std.sys.Clock.now() + HOLD_LIMIT_NS
+        feed(mut p, .Playing, 0.0, 2)
+        assert p.hold_ends().is_none()
+        p.shutdown()
+    }
+}
+
+test "a lingering playback error does not release a newer hold" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        let s = snap(.Playing, 30.0, 2, .Some(.Playback("seek: x")))
+        Rig.send(0, s)
+        let _ = p.receive()
+        let _ = p.apply(.Pause)
+        Rig.send(0, s)
+        let _ = p.receive()
+        assert shown(p).0 == .Paused
+        p.shutdown()
+    }
+}
+
+test "sign-in needed releases the hold, shows the banner and shuts the engine down" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.SignInNeeded("401"))))
+        let _ = p.receive()
+        assert shown(p).0 == .Stopped && p.banner() == .Some(.SignInNeeded) && !p.started()
+        let sent = Rig.sent(0)
+        assert sent[sent.len() - 1] == .Shutdown
+    }
+}
+
+test "a load failure drops the engine without signing out and the next play starts a fresh one" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        let why = "the Apple Music storefront check failed (503)"
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.LoadFailed(why.clone()))))
+        let _ = p.receive()
+        assert !p.started() && p.sign_in_reason().is_none() && p.banner() == .Some(.Error(why))
+        let sent = Rig.sent(0)
+        assert sent[sent.len() - 1] == .Shutdown
+        assert p.apply(.PlaySong("42"))
+        assert Rig.spawned() == 2 && p.started() && p.engine() == 2
+        p.shutdown()
+    }
+}
+
+test "a playback error mid-song keeps the engine" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        feed(mut p, .Playing, 30.0, 3)
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.Playback("eval failed: out of memory"))))
+        Rig.send(0, snap(.Playing, 30.5, 3, .None))
+        let _ = p.receive()
+        assert count(Rig.sent(0), .Shutdown) == 0 && p.started() && p.banner().is_none()
+        p.shutdown()
+    }
+}
+
+test "a late startup check answer neither signs a signed-in user out nor touches the engine" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(true)
+        p.signed_in()
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.receive()
+        p.relabel_signed_out("boot-no-token")
+        assert p.sign_in_reason().is_none() && p.started() && count(Rig.sent(0), .Shutdown) == 0
+        p.shutdown()
+        let out = Playback.new(true)
+        out.relabel_signed_out("boot-no-token")
+        assert out.sign_in_reason() == .Some("boot-no-token")
+    }
+}
+
+test "a missing token found while starting does not replace an earlier reason" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        Rig.refuse([.Some(.SignedOut)])
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        p.mark_signed_out("covers-403")
+        let _ = p.receive()
+        assert p.sign_in_reason() == .Some("covers-403")
+    }
+}
+
+test "every way of becoming signed out records its reason and signing in clears it" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        Rig.refuse([.None, .Some(.SignedOut)])
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.SignInNeeded("engine-auth-403"))))
+        let _ = p.receive()
+        p.mark_signed_out("covers-403")
+        assert p.sign_in_reason() == .Some("engine-auth-403")
+        p.signed_in()
+        assert p.sign_in_reason().is_none()
+        p.mark_signed_out("covers-403")
+        assert p.sign_in_reason() == .Some("covers-403")
+        p.sign_out()
+        assert p.sign_in_reason() == .Some("user-sign-out")
+        assert Playback.new(true).sign_in_reason() == .Some("boot-unchecked")
+        let gone = Playback.new(false)
+        let _ = gone.apply(.PlaySong("42"))
+        let _ = gone.receive()
+        assert gone.sign_in_reason() == .Some("boot-noentry") && !gone.started()
+    }
+}
+
+test "a click on a dead player still shows its last error" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.receive()
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.LoadFailed("the player thread stopped"))))
+        Rig.hang_up(0)
+        let _ = p.apply(.Pause)
+        let _ = p.receive()
+        assert shown(p).0 == .Stopped && p.banner() == .Some(.Error("the player thread stopped")) && !p.started()
+    }
+}
+
+test "a failed start shows its error, a vanished token reads as sign-in and play retries" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        Rig.refuse([.Some(.Failed("no CDM")), .None, .Some(.SignedOut)])
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.receive()
+        assert p.banner() == .Some(.Error("no CDM")) && !p.started() && p.hold_ends().is_none()
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.receive()
+        assert p.banner().is_none() && p.started() && Rig.sent(1).len() == 2
+        p.shutdown()
+        let gone = Playback.new(false)
+        let _ = gone.apply(.PlaySong("42"))
+        let _ = gone.receive()
+        assert gone.banner() == .Some(.SignInNeeded)
+    }
+}
+
+test "a player that vanishes before it answers is a failed start" {
+    provide { std.sys.Host, Sys } {
+        let (link, stage) = connect(Bell.none())
+        Stage.free(move stage)
+        let p = Playback.new(false)
+        p.link = .Some(link)
+        assert p.receive() && p.banner() == .Some(.Error("the player did not start")) && !p.started()
+    }
+}
+
+test "a volume set before the first play is kept and reaches the engine before the queue" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert p.apply(.Volume(0.4))
+        assert Rig.spawned() == 0 && p.volume() == 0.4 && p.seq() == 0
+        let _ = p.apply(.PlaySong("42"))
+        let _ = p.receive()
+        let _ = p.apply(.Volume(0.7))
+        assert Rig.sent(0) == [.Volume(0.4), .SetQueue { queue: songs(["42"]), start: 0 }, .Play, .Volume(0.7)]
+        assert p.seq() == 4
+        p.shutdown()
+    }
+}
+
+test "signing out before the player is ready hands it nothing but the shutdown" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        assert p.apply(.PlaySong("42")) && shown(p) == (PlayState.Playing, Option.Some(0.0))
+        assert Rig.sent(0) == []
+        p.sign_out()
+        assert Rig.sent(0) == [.Shutdown] && !p.receive()
+        p.signed_in()
+        assert p.apply(.PlaySong("43")) && p.receive()
+        assert Rig.sent(1) == [.SetQueue { queue: songs(["43"]), start: 0 }, .Play]
+        p.shutdown()
+    }
+}
+
+test "after sign-out every command is refused and the engine is told to stop" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        feed(mut p, .Playing, 30.0, 2)
+        p.sign_out()
+        assert Rig.sent(0) == [.SetQueue { queue: songs(["42"]), start: 0 }, .Play, .Shutdown]
+        assert shown(p) == (PlayState.Stopped, Option.None) && p.hold_ends().is_none()
+        for action in [Action.PlaySong("1"), .PlayIn(.Album("1"), 0), .Shuffle(.Album("1")), .Play, .Pause, .Next, .QueueAdd("1"), .TopUp(["1"])] {
+            assert !p.apply(action)
+        }
+        assert Rig.spawned() == 1 && !p.started() && p.banner() == .Some(.SignInNeeded)
+        p.signed_in()
+        assert p.apply(.PlaySong("1")) && Rig.spawned() == 2
+        p.shutdown()
+    }
+}
+
+test "a playback error is shown as it is and a preview-only account asks for sign-in" {
+    provide { std.sys.Host, Sys, Rig.Fake } {
+        let p = Playback.new(false)
+        let _ = p.apply(.PlaySong("42"))
+        Rig.send(0, snap(.Stopped, 0.0, 0, .Some(.Playback(OUTPUT_FAILED))))
+        let _ = p.receive()
+        assert p.banner() == .Some(.Error("the audio output could not be opened"))
+        let preview = snap(.Playing, 0.0, 0, .None)
+        preview.preview_only = true
+        Rig.send(0, preview)
+        let _ = p.receive()
+        assert p.banner() == .Some(.SignInNeeded)
+        p.shutdown()
+    }
+}

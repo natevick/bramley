@@ -1,0 +1,13 @@
+namespace core
+
+pub struct Screens {
+    pub shell: Shell
+    pub search: Search
+    pub library: Library
+    pub detail: Detail
+    pub covers: app.Grid
+}
+
+pub fn Screens.new(art_prefix: Option<str>) -> Screens {
+    Screens { shell: Shell.new(), search: Search.new(art_prefix), library: Library.new(art_prefix), detail: Detail.new(art_prefix), covers: app.Grid.new() }
+}

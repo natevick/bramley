@@ -1,0 +1,52 @@
+namespace app
+
+@derive(Eq)
+pub struct ConfigError { pub why: str }
+
+impl std.Show for ConfigError { fn show(e: Self, mut s: str) { s.push(e.why) } }
+
+pub fn config_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    if std.sys.Env.var("BRAMLEY_CONFIG_DIR") is .Some(dir) { return dir.clone() }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail ConfigError { why: "HOME is not set" } }
+    std.path.join(std.path.join(home, ".config"), "bramley")
+}
+
+pub fn read_token(dir: str, name: str) -> std.Redacted<str> needs { std.sys.Fs } fails { ConfigError } {
+    let path = std.path.join(dir, name)
+    if (try std.sys.Fs.stat(path)).is_err() { fail ConfigError { why: "reading $path" } }
+    let .Some(token) = desk.read_token(path) else { fail ConfigError { why: "$path is empty" } }
+    token
+}
+
+pub fn running(slot: desk.Slot) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(slot.socket_path())
+    match move sock {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+pub layer Tokens(developer: desk.DeveloperToken, user: desk.Credentials, slot: Option<desk.Slot>): api.Hooks needs { desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Net, api.Http } {
+    fn tokens() -> api.Tokens fails { api.NoTokens } {
+        let bearer = try { developer.get()? } catch { desk.DeveloperTokenError { text } => fail api.NoTokens { why: text } }
+        let held = try { user.load()? } catch { e => fail api.NoTokens { why: "$e" } }
+        api.Tokens { developer: bearer.expose().to_owned(), user: opened(held) }
+    }
+    fn renew(rejected: str) -> bool { developer.refetch(rejected) }
+    fn halted() -> bool {
+        match slot {
+            .Some(s) => provide { std.sys.Unix.Live } { running(s) },
+            .None => false,
+        }
+    }
+}
+
+priv fn opened(token: Option<std.Redacted<str>>) -> Option<str> {
+    match token {
+        .Some(t) => .Some(t.expose().to_owned()),
+        .None => .None,
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "mpris"
+    deps: [
+        Dep { name: "desk", source: .Path { path: "../desk" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "player", source: .Path { path: "../player" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

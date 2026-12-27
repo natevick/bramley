@@ -1,0 +1,345 @@
+namespace api
+
+priv const SIZES: Sizes = Sizes { cell: 140, row: 40, home: 96 }
+priv const SHELVES: [str; 4] = ["albums", "artists", "songs", "playlists"]
+
+priv fn rows(kind: str, prefix: str, count: u64) -> str {
+    let all: Vec<str> = []
+    for n in 1..=count {
+        let art = "https://art.test/$prefix$n/{w}x{h}.jpg"
+        all.push("{\"id\":\"$prefix.$n\",\"type\":\"$kind\",\"attributes\":{\"name\":\"n\",\"artwork\":{\"url\":\"$art\"}}}")
+    }
+    "{\"data\":[${std.text.join(all, ",")}],\"meta\":{\"total\":$count}}"
+}
+
+priv fn tracks(shelf: str, id: str) -> str { "/v1/me/library/$shelf/$id/tracks" }
+
+priv fn library(albums: u64, playlists: u64) needs { Fake } {
+    Fake.route("/v1/me/library/albums", [ok(rows("library-albums", "l", albums))])
+    Fake.route("/v1/me/library/artists", [ok(rows("library-artists", "r", 1))])
+    Fake.route("/v1/me/library/songs", [ok(rows("library-songs", "i", 2))])
+    Fake.route("/v1/me/library/playlists", [ok(rows("library-playlists", "p", playlists))])
+    for n in 1..=albums { Fake.route(tracks("albums", "l.$n"), [ok(rows("library-songs", "t", 1))]) }
+    for n in 1..=playlists { Fake.route(tracks("playlists", "p.$n"), [ok(rows("library-songs", "t", 1))]) }
+}
+
+priv fn paths() -> Vec<str> needs { Fake } { [path_of(target) for target in targets()] }
+
+priv fn paths_from(start: u64) -> str needs { Fake } {
+    let all = paths()
+    let tail: Vec<str> = []
+    for i in start..all.len() { tail.push(all[i].replace("/v1/me/library/", "")) }
+    std.text.join(tail, " ")
+}
+
+priv struct Asked { url: str, px: u32 }
+
+priv fn go_with(s: Store, budget: u64, sizes: Option<Sizes>, mut covers: Vec<Asked>) -> Report needs { Http, Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let limiter = Limiter.new(budget, 0)
+    defer Limiter.close(move limiter)
+    let c = Client.new("Bramley/test (linux)", .Some(s), .Some(limiter))
+    defer Client.close(move c)
+    warm(c, limiter, sizes, { url, px => covers.push(Asked { url: url.clone(), px }) })
+}
+
+priv fn go(s: Store, budget: u64) -> Report needs { Http, Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let covers: Vec<Asked> = []
+    go_with(s, budget, .None, mut covers)
+}
+
+priv fn backdate_all(dir: str, hours: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? { backdate(std.path.join(dir, entry.name), hours * HOUR)? }
+}
+
+priv fn everything_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = ""
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        all.push("${entry.name} ${std.sys.Fs.stat(path)?.modified.ns} ${std.sys.Fs.read_text(path)?}\n")
+    }
+    all
+}
+
+test "the four library lists come first, then track lists, and nothing else" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-order")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 1)
+        let report = go(s, 60)
+        assert paths_from(0) == "albums artists songs playlists albums/l.1/tracks albums/l.2/tracks playlists/p.1/tracks"
+        assert report == Report { requests: 7, skipped: 0, stop: .Complete }
+        assert report.line() == "requests=7 skipped=0 stopped=complete"
+    }
+}
+
+test "the request budget is enforced by the client and by the run" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-budget")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(3, 0)
+        let limiter = Limiter.new(3, 0)
+        defer Limiter.close(move limiter)
+        let c = Client.new("Bramley/test (linux)", .None, .Some(limiter))
+        defer Client.close(move c)
+        let api = c.session()?
+        for shelf in [Shelf.Albums, .Artists, .Songs] { let _ = api.library(shelf)? }
+        let over: Result<Page, Error> = try api.library(.Playlists)
+        assert over == .Err(.Refused("warm stopped: budget")) && Fake.hits().len() == 3
+        assert go(s, 7) == Report { requests: 6, skipped: 0, stop: .Budget } && Fake.hits().len() == 9
+    }
+}
+
+test "requests are paced" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test, Fake.Server } {
+        library(1, 0)
+        let limiter = Limiter.new(60, 150_000_000)
+        defer Limiter.close(move limiter)
+        let c = Client.new("Bramley/test (linux)", .None, .Some(limiter))
+        defer Client.close(move c)
+        let report = warm(c, limiter, .None, { _, _ => {} })
+        assert report.requests == 5 && std.sys.Clock.now() == 4 * 150_000_000
+    }
+}
+
+test "a 429 or 5xx stops the run without a retry or another request" {
+    for (code, want) in [(429u16, Stop.RateLimited), (500, Stop.ServerError), (503, Stop.ServerError)] {
+        provide { std.sys.Host, Fake.Server } {
+            let t = std.r#test.TempDir.with_prefix("warm-stop")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = Store.open(t.path(), "api", API_CAP)?
+            defer Store.close(move s)
+            library(2, 1)
+            Fake.route(SONGS, [.Answer { status: code, retry_after: .Some("0"), body: "" }])
+            assert go(s, 60) == Report { requests: 3, skipped: 0, stop: want }
+            assert paths_from(0) == "albums artists songs"
+        }
+    }
+}
+
+test "the limiter keeps the wait that came with the refusal and the first reason to stop" {
+    provide { std.sys.Clock.Test, Fake.Server } {
+        let limiter = Limiter.new(5, 0)
+        defer Limiter.close(move limiter)
+        limiter.observe(200, 7)
+        assert limiter.stopped() == .None && limiter.retry_after() == 0
+        limiter.observe(429, 120)
+        limiter.stop(.Keyring)
+        assert limiter.stopped() == .Some(.RateLimited) && limiter.retry_after() == 120
+        assert limiter.spend(true) == .Some(.RateLimited) && limiter.requests() == 0
+    }
+}
+
+test "a 401 or 403 stops and leaves the cache as it was" {
+    for code in [401u16, 403] {
+        provide { std.sys.Host, Fake.Server } {
+            let t = std.r#test.TempDir.with_prefix("warm-auth")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = Store.open(t.path(), "api", API_CAP)?
+            defer Store.close(move s)
+            library(2, 1)
+            assert go(s, 60).stop == .Complete
+            let dir = t.join("api")?
+            backdate_all(dir, 25)?
+            let before = everything_in(dir)?
+            assert std.sys.Fs.list(dir)?.len() == 7
+            Fake.route("/v1/me/library/albums", [status(code, "")])
+            assert go(s, 60) == Report { requests: 1, skipped: 0, stop: .Refused }
+            assert Fake.hits().len() == 8 && everything_in(dir)? == before
+        }
+    }
+}
+
+test "listening history is never requested" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 1)
+        let covers: Vec<Asked> = []
+        let _ = go_with(s, 60, .Some(SIZES), mut covers)
+        assert Fake.hits().len() > 0
+        for target in targets() {
+            assert target.starts_with("/v1/me/library/")
+            for banned in ["recent", "history", "music-summaries", "recently-added", "heavy-rotation"] { assert !target.contains(banned) }
+        }
+    }
+}
+
+test "a run stops once the app starts" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-app")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(3, 0)
+        let limiter = Limiter.new(60, 0)
+        defer Limiter.close(move limiter)
+        let c = Client.new("Bramley/test (linux)", .Some(s), .Some(limiter))
+        defer Client.close(move c)
+        let report = warm(c, limiter, .Some(SIZES), { _, _ => Fake.halt_after(0) })
+        assert report.stop == .AppRunning
+        assert paths_from(0) == "albums artists songs playlists albums/l.1/tracks"
+    }
+}
+
+test "an app that starts mid-request gets no write from warm" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-late")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(1, 0)
+        let limiter = Limiter.new(60, 0)
+        defer Limiter.close(move limiter)
+        let c = Client.new("Bramley/test (linux)", .Some(s), .Some(limiter))
+        defer Client.close(move c)
+        Fake.halt_after(1)
+        let page = c.session()?.library(.Albums)?
+        assert page.items.len() == 1 && Fake.hits().len() == 1
+        assert std.sys.Fs.list(t.join("api")?)?.len() == 0
+    }
+}
+
+test "fresh entries make no request, and the oldest track lists are refreshed first" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-fresh")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(3, 0)
+        let _ = go(s, 60)
+        let sent = Fake.hits().len()
+        assert go(s, 60) == Report { requests: 0, skipped: 0, stop: .Complete } && Fake.hits().len() == sent
+        for (id, hours) in [("l.2", 25i64), ("l.3", 27)] {
+            let target = "${tracks("albums", id)}?limit=100"
+            backdate(entry_path(s, ["api", digest([USER]), target]), hours * HOUR)?
+        }
+        let _ = go(s, 60)
+        assert paths_from(sent) == "albums/l.3/tracks albums/l.2/tracks"
+    }
+}
+
+test "list pages are refreshed only after a day" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-lists")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 1)
+        let _ = go(s, 60)
+        backdate_all(t.join("api")?, 23)?
+        assert go(s, 60).requests == 0
+        backdate_all(t.join("api")?, 25)?
+        let sent = Fake.hits().len()
+        assert go(s, 60).requests == 7 && paths_from(sent).starts_with("albums artists songs playlists ")
+    }
+}
+
+test "one broken item is skipped and the rest are still warmed" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-broken")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(3, 1)
+        Fake.route(tracks("albums", "l.1"), [status(404, "")])
+        assert go(s, 60) == Report { requests: 8, skipped: 1, stop: .Complete }
+        for path in [tracks("albums", "l.2"), tracks("albums", "l.3"), tracks("playlists", "p.1")] { assert asked(path) == 1 }
+        assert go(s, 60) == Report { requests: 1, skipped: 1, stop: .Complete }
+    }
+}
+
+test "an empty playlist is cached as empty and not asked for on every run" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-empty")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(1, 1)
+        Fake.route(tracks("playlists", "p.1"), [status(404, r#"{"errors":[{"detail":"No related resources found for tracks"}]}"#)])
+        assert go(s, 60).stop == .Complete
+        backdate_all(t.join("api")?, 23)?
+        let _ = go(s, 60)
+        assert asked(tracks("playlists", "p.1")) == 1
+        let app = caching(s)
+        defer Client.close(move app)
+        assert app.stale(.PlaylistTracks("p.1")) == .Some(.Page(Page { total: .Some(0) }))
+    }
+}
+
+test "a transport retry spends the budget too" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, Fake.Server } {
+        Fake.route("/v1/me/library/albums", [Step.Reset])
+        let limiter = Limiter.new(1, 0)
+        defer Limiter.close(move limiter)
+        let c = Client.new("Bramley/test (linux)", .None, .Some(limiter))
+        defer Client.close(move c)
+        let got: Result<Page, Error> = try c.session()?.library(.Albums)
+        assert got == .Err(.Network("reset while sending <redacted> and <redacted>"))
+        assert Fake.hits().len() == 1 && limiter.requests() == 1
+    }
+}
+
+test "what warm writes is what the app reads" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-keys")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 1)
+        let _ = go(s, 60)
+        let app = caching(s)
+        defer Client.close(move app)
+        let calls: Vec<Call> = [.Library(.Albums), .Library(.Playlists), .AlbumTracks("l.2"), .PlaylistTracks("p.1")]
+        for call in calls { assert app.stale(call).is_some() }
+    }
+}
+
+test "covers are asked for at the surface sizes, each once, and not without a scale" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-art")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 1)
+        let covers: Vec<Asked> = []
+        assert go_with(s, 60, .Some(SIZES), mut covers).stop == .Complete
+        let want: Vec<(str, u32)> = [("t1", 40), ("l1", 140), ("l2", 140), ("l1", 96), ("l2", 96), ("p1", 40), ("i1", 40), ("i2", 40)]
+        assert covers.len() == want.len()
+        for i in 0..want.len() {
+            let (id, px) = want[i]
+            assert covers[i].url == "https://art.test/$id/${px}x$px.jpg" && covers[i].px == px
+        }
+        s.wipe()?
+        covers.clear()
+        assert go_with(s, 60, .None, mut covers).stop == .Complete && covers.len() == 0
+    }
+}
+
+test "later album pages are followed, and refreshed with the first page after a day" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("warm-later")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        library(2, 0)
+        let albums = "/v1/me/library/albums"
+        let first = rows("library-albums", "l", 1).replace("\"meta\"", "\"next\":\"$albums?offset=100\",\"meta\"")
+        let second = rows("library-albums", "l", 2)
+        Fake.route(albums, [ok(first), ok(second), ok(first)])
+        assert go(s, 60).stop == .Complete && asked(albums) == 2
+        let app = caching(s)
+        defer Client.close(move app)
+        assert app.stale(.Next("$albums?offset=100")).is_some()
+        let _ = go(s, 60)
+        assert asked(albums) == 2
+        backdate_all(t.join("api")?, 25)?
+        let _ = go(s, 60)
+        assert asked(albums) == 4
+    }
+}

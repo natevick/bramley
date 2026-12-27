@@ -1,0 +1,26 @@
+namespace player.gate
+
+priv const LONGEST_NS: u64 = 25_000 * MS
+priv const SETTLE_NS: u64 = 1_500 * MS
+
+fn jump(songs: Vec<str>, bell: player.Bell) -> u64 needs { player.Host, player.Spawner, std.sys.Clock, std.sys.Stdio } {
+    let p = player.Playback.new(false)
+    let _ = p.apply(.PlayIn(.Songs(songs.clone()), 0))
+    for i in 0..songs.len() {
+        let id = songs[i]
+        if !until(mut p, bell, std.sys.Clock.now() + LONGEST_NS, { s => (s.item_id ?? "") == id && (s.position ?? 0.0) >= 0.5 && (s.position ?? 0.0) < 9.0 }) {
+            std.sys.Stdio.eprintln("STUCK before song $i: ${p.snapshot().position} ${p.snapshot().state} ${p.snapshot().error}")
+            return 1
+        }
+        let s = p.snapshot()
+        std.sys.Stdio.eprintln("COUNT ${s.readiness_dips} ${s.output_underflows} ${s.decrypt_fails}")
+        if i + 1 == songs.len() { break }
+        let _ = until(mut p, bell, std.sys.Clock.now() + SETTLE_NS, { _ => false })
+        let target = (s.duration ?? 0.0) - 10.0
+        std.sys.Stdio.eprintln("JUMP $target")
+        let _ = p.apply(.Seek(target))
+    }
+    p.shutdown()
+    std.sys.Clock.sleep(std.time.millis(300))
+    0
+}

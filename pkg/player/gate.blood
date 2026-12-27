@@ -1,0 +1,91 @@
+namespace player.gate
+
+priv const USAGE: str = "usage: gate --musickit URL --cdm FILE --sink NAME [--songs ID,ID,...]"
+priv const DEVELOPER: str = "x.eyJpc3MiOiJHQVRFVEVBTSJ9.not-a-real-signature"
+priv const USER: str = "gate-user-token-not-real"
+priv const MS: u64 = 1_000_000
+priv const LIMIT_NS: u64 = 90_000 * MS
+
+priv layer Loopback(config: player.Config, bell: player.Bell): player.Spawner needs { player.Host } {
+    fn spawn() -> player.Link {
+        let tokens = player.Tokens { developer: std.Redacted.new<str>(DEVELOPER.clone()), user: std.Redacted.new<str>(USER.clone()) }
+        player.start(player.Source.given(move tokens), config, bell)
+    }
+}
+
+@derive(Copy)
+struct Tally { failed: u64 = 0 }
+
+priv fn Tally.check(mut t: Tally, ok: bool, what: str) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    std.sys.Stdio.eprintln("${if ok { "PASS" } else { "FAIL" }} $what")
+}
+
+priv fn until(mut p: player.Playback, bell: player.Bell, end: u64, done: player.Snapshot -> bool) -> bool needs { player.Host, std.sys.Clock } {
+    while std.sys.Clock.now() < end {
+        if bell.answer() > 0 { let _ = p.receive() }
+        let s = p.snapshot()
+        if done(s) { return true }
+        if s.error.is_some() || !p.started() { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn at(s: player.Snapshot) -> f64 { s.position ?? -1.0 }
+
+priv fn run(bell: player.Bell) -> u64 needs { player.Host, player.Spawner, std.sys.Clock, std.sys.Stdio } {
+    let t = Tally {}
+    let p = player.Playback.new(false)
+    let end = std.sys.Clock.now() + LIMIT_NS
+    let _ = p.apply(.PlaySong("tears"))
+    t.check(until(mut p, bell, end, { s => at(s) >= 12.0 }), "Play reached 12 s: ${at(p.snapshot())}, error ${p.snapshot().error}")
+    let _ = p.apply(.Pause)
+    let paused = p.seq()
+    t.check(p.shown().state == .Paused, "the window shows Paused before the player has applied it")
+    t.check(until(mut p, bell, end, { s => s.applied >= paused && s.state == .Paused }), "Pause was applied: ${p.snapshot().applied} of $paused")
+    let held = at(p.snapshot())
+    let resume = std.sys.Clock.now() + 2_000 * MS
+    let _ = until(mut p, bell, resume, { _ => false })
+    t.check(at(p.snapshot()) == held && held >= 12.0, "2 s paused left the position at $held: ${at(p.snapshot())}")
+    let _ = p.apply(.Play)
+    t.check(until(mut p, bell, end, { s => at(s) >= 32.0 }), "Play went on to 32 s: ${at(p.snapshot())}")
+    let last = p.snapshot()
+    t.check(last.state == .Playing && last.item_id == .Some("tears") && last.queue_length == 1, "the snapshot names the item and says ${last.state}")
+    t.check(last.decrypted_us > 20_000_000 && last.decrypt_fails == 0, "decrypted ${last.decrypted_us} us, ${last.decrypt_fails} failures")
+    t.check(last.error.is_none() && last.applied == p.seq(), "no error, and ${last.applied} of ${p.seq()} commands applied")
+    p.shutdown()
+    std.sys.Clock.sleep(std.time.millis(500))
+    t.failed
+}
+
+struct Plan { config: player.Config, songs: Vec<str> }
+
+priv fn parse(args: Vec<str>) -> Option<Plan> {
+    let c = player.Config { https_only: false, musickit_url: "" }
+    let songs: Vec<str> = []
+    if args.len() % 2 != 0 { return .None }
+    for i in 0..args.len() / 2 {
+        let value = args[2 * i + 1].clone()
+        match args[2 * i] {
+            "--musickit" => c.musickit_url = value
+            "--cdm" => c.cdm_path = value
+            "--sink" => c.output_device = .Some(value)
+            "--songs" => songs = value.split(",")
+            _ => return .None
+        }
+    }
+    if c.output_device.is_none() || !c.musickit_url.starts_with("http://127.0.0.1:") { .None } else { .Some(Plan { config: move c, songs: move songs }) }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let .Some(plan) = parse(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { player.Host } {
+        let bell = player.Bell.new()
+        let failed = provide { Loopback(plan.config, bell) } { if plan.songs.is_empty() { run(bell) } else { jump(plan.songs, bell) } }
+        if failed == 0 { 0 } else { 1 }
+    }
+}

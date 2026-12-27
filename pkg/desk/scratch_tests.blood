@@ -1,0 +1,19 @@
+namespace desk
+
+pub linear struct Scratch { priv root: str }
+
+pub fn Scratch.new() -> Scratch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("desk")
+    let root = "/tmp/desk-$pid-${seed % 1_000_000_000}"
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    Scratch { root }
+}
+
+pub fn Scratch.join(s: Scratch, name: str) -> str { std.path.join(s.root, name) }
+
+pub fn Scratch.path(s: Scratch) -> str { s.root.clone() }
+
+pub fn Scratch.close(move s: Scratch) needs { std.sys.Fs } {
+    let Scratch { root } = move s
+    let _ = try std.sys.Fs.remove_tree(root)
+}

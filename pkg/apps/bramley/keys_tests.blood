@@ -1,0 +1,236 @@
+namespace bramley
+
+priv const ELSEWHERE: Place = Place {}
+priv const FIELD: Place = Place { field: true }
+
+pub fn pressed(code: i32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 0 }
+}
+
+pub fn typed(ch: u8, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods, a: 0, b: ch.to_i32(), t_ns: 0 }
+}
+
+priv struct Hands { k: Keys = Keys {}, f: Focus = Focus {}, now: u64 = 0 }
+
+priv fn Hands.take(mut h: Hands, at: Place, ev: ui.engine.HostEvent) -> bool { h.k.take(mut h.f, at, ev, h.now) }
+
+priv fn Hands.steps(mut h: Hands) -> Vec<Step> {
+    h.f.drain([.Up, .Down, .Left, .Right, .First, .Last, .PageUp, .PageDown, .Next, .Prev, .Escape, .Back, .Search, .Bottom, .Help, .Activate])
+}
+
+priv fn Hands.actions(mut h: Hands, shown: player.Snapshot, song: Option<str>) -> Vec<player.Action> {
+    let out: Vec<player.Action> = []
+    for d in h.k.asked { if d.action(shown, 50, song) is .Some(a) { out.push(a.clone()) } }
+    h.k.asked.clear()
+    out
+}
+
+priv fn mid_song() -> player.Snapshot { player.Snapshot { position: .Some(100.0), duration: .Some(200.0) } }
+
+test "space toggles play only when no text field has focus" {
+    let h = Hands {}
+    assert h.take(ELSEWHERE, pressed(SPACE, PLAIN)) && h.k.toggle
+    h.k.toggle = false
+    assert !h.take(FIELD, pressed(SPACE, PLAIN)) && !h.k.toggle
+}
+
+test "holding space toggles once and swallows the repeats" {
+    let h = Hands {}
+    assert h.take(ELSEWHERE, pressed(SPACE, PLAIN)) && h.k.toggle
+    h.k.toggle = false
+    for _ in 0..4 { assert h.take(ELSEWHERE, pressed(SPACE, REPEAT)) && !h.k.toggle }
+    assert h.take(ELSEWHERE, pressed(SPACE, PLAIN)) && h.k.toggle
+}
+
+test "control L focuses search even while typing" {
+    let h = Hands {}
+    for at in [ELSEWHERE, FIELD] {
+        h.k.focus_search = false
+        assert h.take(at, pressed(KEY_L, CTRL)) && h.k.focus_search
+    }
+    h.k.focus_search = false
+    let _ = h.take(ELSEWHERE, typed('l', PLAIN))
+    assert !h.k.focus_search
+}
+
+test "every bound chord is taken and a do chord queues its own action" {
+    let shown = mid_song()
+    for b in bindings(false) {
+        for chord in b.keys {
+            let h = Hands {}
+            assert h.take(ELSEWHERE, pressed(chord.code, chord.mods))
+            let want: Vec<player.Action> = []
+            if b.intent is .Do(d) { if d.action(shown, 50, .Some("s")) is .Some(a) { want.push(a.clone()) } }
+            assert h.actions(shown, .Some("s")) == want
+        }
+    }
+}
+
+test "no bound key fires while a text field has focus" {
+    let shown = mid_song()
+    for b in bindings(false) {
+        let events: Vec<ui.engine.HostEvent> = [pressed(c.code, c.mods) for c in b.keys]
+        for i in 0..b.text.len() { events.push(typed(b.text.byte(i), PLAIN)) }
+        for ev in events {
+            let h = Hands {}
+            let taken = h.take(FIELD, ev)
+            let always = b.intent is .Region || b.intent is .FocusSearch
+            assert h.actions(shown, .Some("s")) == [] && !h.k.toggle
+            if !always { assert h.steps() == [] && !h.k.focus_search }
+            if ev.kind == ui.engine.EV_TEXT { assert !taken && !h.k.leave_field }
+        }
+    }
+}
+
+test "tab, escape and enter leave a text field and other keys stay in it" {
+    for (code, mods, leaves) in [(TAB, PLAIN, true), (ESCAPE, PLAIN, true), (ENTER, PLAIN, true), (ENTER, SHIFT, true), (ENTER, CTRL, false), (LEFT, PLAIN, false), (BACKSPACE, PLAIN, false), (LEFT, ALT, false)] {
+        let h = Hands {}
+        let _ = h.take(FIELD, pressed(code, mods))
+        assert h.k.leave_field == leaves
+    }
+}
+
+test "outside a text field every key is swallowed so the toolkit never acts on one" {
+    for code in [TAB, ENTER, ESCAPE, SPACE, UP, DOWN, LEFT, RIGHT, HOME, END, 63272, 63240] {
+        for mods in [PLAIN, SHIFT, CTRL, ALT] {
+            let h = Hands {}
+            assert h.take(ELSEWHERE, pressed(code, mods))
+        }
+    }
+    let plain: Vec<u8> = ['a', 'z', ';', '~', ' ', '9']
+    for ch in plain {
+        let h = Hands {}
+        assert h.take(ELSEWHERE, typed(ch, PLAIN))
+    }
+}
+
+test "a focused slider or an open popup keeps arrows and escape" {
+    let h = Hands {}
+    for ev in [pressed(LEFT, PLAIN), pressed(ESCAPE, PLAIN), pressed(TAB, PLAIN)] { assert h.take(ELSEWHERE, ev) }
+    assert h.steps() == [.Left, .Escape, .Next] && h.k.nudges == []
+    for at in [Place { slider: true }, Place { popup: true }] {
+        let h = Hands {}
+        for ev in [pressed(LEFT, PLAIN), pressed(ESCAPE, PLAIN), pressed(TAB, PLAIN)] { assert h.take(at, ev) }
+        assert h.steps() == [.Next] && h.k.nudges == [-1] && h.k.close_popup == at.popup
+    }
+}
+
+test "a focused slider keeps its arrows but lets letters and help through" {
+    let h = Hands {}
+    let at = Place { slider: true }
+    assert h.take(at, pressed(RIGHT, PLAIN)) && h.steps() == [] && h.k.nudges == [1]
+    assert h.take(at, typed('l', PLAIN)) && h.take(at, typed('?', SHIFT))
+    assert h.steps() == [.Right, .Help]
+}
+
+test "angle brackets skip tracks and a repeat does nothing" {
+    let shown = player.Snapshot {}
+    let table: Vec<(u8, player.Action)> = [('>', .Next), ('<', .Previous)]
+    for (ch, want) in table {
+        let h = Hands {}
+        assert h.take(ELSEWHERE, typed(ch, SHIFT))
+        assert h.actions(shown, .None) == [want.clone()]
+        for _ in 0..4 { assert h.take(ELSEWHERE, typed(ch, SHIFT | REPEAT)) }
+        assert h.actions(shown, .None) == []
+    }
+}
+
+test "holding control right skips once" {
+    let h = Hands {}
+    let _ = h.take(ELSEWHERE, pressed(RIGHT, CTRL))
+    for _ in 0..4 { let _ = h.take(ELSEWHERE, pressed(RIGHT, CTRL | REPEAT)) }
+    assert h.actions(player.Snapshot {}, .None) == [.Next]
+}
+
+test "equals and minus are taken as text so every layout gets them" {
+    let table: Vec<(u8, f32)> = [('=', 0.55), ('-', 0.45)]
+    for (ch, want) in table {
+        let h = Hands {}
+        assert h.take(ELSEWHERE, typed(ch, PLAIN))
+        assert h.actions(player.Snapshot {}, .None) == [.Volume(want)]
+    }
+}
+
+test "every vim letter pushes its steps and is swallowed" {
+    let h = Hands {}
+    let table: Vec<(u8, Vec<Step>)> = [('h', [.Left]), ('j', [.Down]), ('k', [.Up]), ('l', [.Right]), ('G', [.Last, .Bottom]), ('/', [.Search])]
+    for (ch, steps) in table {
+        assert h.take(ELSEWHERE, typed(ch, PLAIN))
+        assert h.steps() == steps
+    }
+    assert h.take(ELSEWHERE, typed('g', PLAIN)) && h.steps() == []
+    assert h.take(ELSEWHERE, typed('g', PLAIN)) && h.steps() == [.First]
+    assert h.take(ELSEWHERE, typed('g', PLAIN))
+    h.now = 1_500_000_000
+    assert h.take(ELSEWHERE, typed('g', PLAIN)) && h.steps() == []
+}
+
+test "letters wait while a list is being typed into and other keys do not" {
+    let h = Hands {}
+    h.k.typing_until = .Some(100)
+    assert h.take(ELSEWHERE, typed('j', PLAIN)) && h.steps() == []
+    assert h.take(ELSEWHERE, pressed(DOWN, PLAIN)) && h.steps() == [.Down]
+    h.now = 101
+    assert h.take(ELSEWHERE, typed('j', PLAIN)) && h.steps() == [.Down]
+}
+
+test "an open help swallows enter, space and control L and only escape or a question mark closes it" {
+    let at = Place { help: true }
+    for ev in [pressed(ENTER, PLAIN), pressed(SPACE, PLAIN), pressed(KEY_L, CTRL), pressed(RIGHT, CTRL), typed('>', SHIFT), pressed(BACKSPACE, PLAIN)] {
+        let h = Hands {}
+        assert h.take(at, ev)
+        assert h.steps() == [] && !h.k.toggle && !h.k.focus_search && h.actions(mid_song(), .Some("s")) == []
+    }
+    for ev in [pressed(ESCAPE, PLAIN), typed('?', SHIFT)] {
+        let h = Hands {}
+        assert h.take(at, ev) && h.steps() == [.Help]
+    }
+}
+
+test "page down, arrows and letters scroll an open help" {
+    for (ev, by) in [(pressed(PAGE_DOWN, PLAIN), 200.0f32), (pressed(PAGE_UP, PLAIN), -200.0f32), (pressed(DOWN, PLAIN), 40.0f32), (typed('k', PLAIN), -40.0f32)] {
+        let h = Hands {}
+        assert h.take(Place { help: true }, ev) && h.k.help_by == by && h.steps() == []
+    }
+}
+
+test "shift enter plays the focused song next, control enter queues it and holding does it once" {
+    for (mods, want) in [(SHIFT, player.Action.PlayNext("s")), (CTRL, player.Action.QueueAdd("s"))] {
+        let h = Hands {}
+        assert h.take(ELSEWHERE, pressed(ENTER, mods)) && h.take(ELSEWHERE, pressed(ENTER, mods | REPEAT))
+        assert h.steps() == []
+        assert h.actions(player.Snapshot {}, .Some("s")) == [want.clone()]
+        assert h.take(ELSEWHERE, pressed(ENTER, mods))
+        assert h.actions(player.Snapshot {}, .None) == []
+    }
+}
+
+test "seeking stays inside the song and volume inside its range" {
+    let shown = player.Snapshot { position: .Some(195.0), duration: .Some(200.0) }
+    assert Do.Seek(10.0).action(shown, 50, .None) == .Some(.Seek(200.0))
+    assert Do.Seek(-10.0).action(player.Snapshot { position: .Some(4.0), duration: .Some(200.0) }, 50, .None) == .Some(.Seek(0.0))
+    assert Do.Seek(10.0).action(player.Snapshot {}, 50, .None).is_none()
+    assert Do.Volume(5).action(shown, 98, .None) == .Some(.Volume(1.0))
+    assert Do.Volume(-5).action(shown, 3, .None) == .Some(.Volume(0.0))
+}
+
+test "every binding has a help line with its keys" {
+    for b in bindings(false) { assert !shown(b).is_empty() && !chords(b, false).is_empty() }
+    let all: Vec<str> = [chords(b, false) for b in bindings(false)]
+    for want in ["Tab, Shift+Tab", "Ctrl+L", "Space", "Ctrl+Right, >", "h, j, k, l, g, G, /", "?"] { assert all.contains(want) }
+}
+
+test "the Mac's shortcuts say Cmd, go back with a bracket and leave volume to the keyboard" {
+    let all: Vec<str> = [chords(b, true) for b in bindings(true)]
+    for want in ["Cmd+L", "Cmd+Right, >", "Cmd+[", "Cmd+Enter", "Shift+Enter"] { assert all.contains(want) }
+    for text in all { assert !text.contains("Ctrl") && !text.contains("Alt") }
+    for b in bindings(true) { assert !(b.intent is .Do(.Volume(_))) }
+    assert bindings(true).len() == bindings(false).len() - 2
+    let h = Hands {}
+    h.k.mac = true
+    for chord in [(UP, CTRL), (DOWN, CTRL)] { let _ = h.take(ELSEWHERE, pressed(chord.0, chord.1)) }
+    let _ = h.take(ELSEWHERE, typed('=', PLAIN))
+    assert h.k.asked.is_empty()
+    assert h.take(ELSEWHERE, pressed(BRACKET, CTRL)) && h.take(ELSEWHERE, pressed(RIGHT, CTRL)) && h.k.asked == [.Next]
+}

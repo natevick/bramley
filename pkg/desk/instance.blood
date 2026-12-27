@@ -1,0 +1,283 @@
+// Ported from fastframe-instance 0.14.1, Copyright (c) 2026 Carmine Paolino, MIT: see LICENSE-fastframe.
+namespace desk
+
+pub const LOCK_FILE: str = "instance.lock"
+pub const SOCKET_FILE: str = "instance.sock"
+
+priv const REQUEST_LIMIT: u64 = 16_384
+priv const REQUEST_TIME: u64 = 1_000_000_000
+priv const REPLY_TIME: u64 = 5_000_000_000
+priv const ANSWER_WAIT: u64 = 3_000_000_000
+priv const RETRY_WAIT: i64 = 100_000_000
+priv const BACKLOG: i32 = 128
+priv const PRIVATE_FILE: u32 = 0o600
+priv const PRIVATE_DIR: u32 = 0o700
+
+@derive(Eq, Show)
+pub struct Slot {
+    priv dir: str
+    priv prefix: str
+    priv startup_wait: u64
+}
+
+pub linear struct Held { priv lock: std.os.Fd, priv listener: std.os.Fd }
+
+pub fn Held.lock_and_listener(move h: Held) -> (std.os.Fd, std.os.Fd) {
+    let Held { lock, listener } = move h
+    (move lock, move listener)
+}
+
+@derive(Eq)
+pub enum NotFirst {
+    Unguarded(std.sys.IoError),
+    Running(str),
+    Declined,
+    Unanswered,
+}
+
+@derive(Eq)
+pub enum SendError {
+    NotRunning,
+    Declined,
+    NotOneLine,
+    NotOurs,
+    Io(std.sys.IoError),
+}
+
+impl std.Show for SendError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotRunning => s.push("no copy is running"),
+            .Declined => s.push("the running copy declined the request"),
+            .NotOneLine => s.push("a request is one line"),
+            .NotOurs => s.push("the channel is not the app's"),
+            .Io(e) => s.push("$e"),
+        }
+    }
+}
+
+pub fn Slot.at(dir: str, name: str) -> Slot {
+    Slot { dir: dir.clone(), prefix: "$name:", startup_wait: ANSWER_WAIT }
+}
+
+pub fn Slot.new(app_id: str) -> Slot needs { std.sys.Env } { Slot.at(default_dir(app_id), app_id) }
+
+pub fn Slot.scoped(s: Slot, scope_name: str) -> Slot {
+    Slot { dir: std.path.join(s.dir, "scope-${file_name_safe(scope_name)}"), prefix: s.prefix.clone(), startup_wait: s.startup_wait }
+}
+
+pub fn Slot.dir(s: Slot) -> str { s.dir.clone() }
+
+pub fn Slot.socket_path(s: Slot) -> str { std.path.join(s.dir, SOCKET_FILE) }
+
+pub fn Slot.claim(s: Slot, request: str) -> Held needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotFirst } {
+    let held: Result<Option<std.os.Fd>, std.sys.IoError> = try lock_slot(s.dir)
+    match move held {
+        .Ok(.Some(lock)) => {
+            let bound: Result<std.os.Fd, std.sys.IoError> = try listen(s)
+            match move bound {
+                .Ok(listener) => Held { lock: move lock, listener: move listener },
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move lock)
+                    fail .Unguarded(e.clone())
+                }
+            }
+        }
+        .Ok(.None) => fail hand_over(s, request),
+        .Err(e) => fail .Unguarded(e.clone()),
+    }
+}
+
+pub fn Slot.send(s: Slot, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { SendError } {
+    if request.contains("\n") { fail .NotOneLine }
+    let fd = try { std.sys.Unix.connect(s.socket_path())? } catch {
+        e => fail if not_running(e.kind) { SendError.NotRunning } else { SendError.Io(e.clone()) }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let reply = try { exchange(fd, "${s.prefix}$request\n")? } catch { e => fail .Io(e.clone()) }
+    let line = first_line(reply)
+    if line == declined(s.prefix) { fail .Declined }
+    if !line.starts_with(s.prefix) { fail .NotOurs }
+    line[s.prefix.len()..].clone()
+}
+
+priv fn not_running(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound => true,
+        .Other { code } => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn hand_over(s: Slot, request: str) -> NotFirst needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sync.wait_clock_ns() + s.startup_wait
+    loop {
+        let sent: Result<str, SendError> = try s.send(request)
+        match sent {
+            .Ok(reply) => return .Running(reply.clone()),
+            .Err(.Declined) => return .Declined,
+            .Err(.NotOneLine) => return .Unanswered,
+            .Err(_) => {}
+        }
+        if std.sync.wait_clock_ns() >= deadline { return .Unanswered }
+        std.time.sleep(std.time.Duration { ns: RETRY_WAIT })
+    }
+}
+
+pub fn Slot.serve(s: Slot, listener: std.os.Fd, handle: str -> Option<str>) needs { std.sys.Net, std.sys.Poll } {
+    while ready(listener, .Readable, .None) {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = accepted else { continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(request) = receive(fd, s.prefix) else { continue }
+        let line = match handle(request) {
+            .Some(reply) => "${s.prefix}${reply.replace("\n", " ")}",
+            .None => declined(s.prefix),
+        }
+        let answered: Result<(), std.sys.IoError> = try send_all(fd, "$line\n", std.sync.wait_clock_ns() + REQUEST_TIME)
+        if answered is .Err(_) { continue }
+    }
+}
+
+priv fn declined(prefix: str) -> str { "${prefix[..prefix.len() - 1]}!declined" }
+
+priv fn first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    let cut: u64 = if end > 0 && text.byte(end - 1) == '\r' { 1 } else { 0 }
+    text[..end - cut].clone()
+}
+
+priv fn listen(s: Slot) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let path = s.socket_path()
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    if removed is .Err(e) && !(e.kind is .NotFound) { fail e }
+    let listener = std.sys.Unix.listen_with_mode(path, BACKLOG, PRIVATE_FILE)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+priv fn lock_slot(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dirs(dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, LOCK_FILE)), .ReadWriteCreateNoFollow, PRIVATE_FILE)?
+    let taken: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if taken is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock { return .None }
+        fail e
+    }
+    .Some(move fd)
+}
+
+priv fn private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)
+    if made is .Err(e) {
+        if e.kind is .NotFound && (try std.path.parent(dir)) is .Ok(above) {
+            private_dirs(above)?
+            std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+        } else if !(e.kind is .Exists) {
+            fail e
+        }
+    }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_DIR)?
+}
+
+pub fn ready(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: Option<u64>) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let woke = try {
+        let source = slot.io(fd.borrow(), std.sys.Interest.of(flag))?
+        std.sync.wait_any(mut slot, [source], deadline)?.is_some()
+    } catch {
+        std.tasks.Cancelled {} => false,
+        std.sys.IoError { .. } => false,
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    woke && closed is .Ok(_)
+}
+
+priv fn timed_out() -> std.sys.IoError { std.sys.IoError { kind: .TimedOut, path: "" } }
+
+pub fn send_all(fd: std.os.Fd, text: str, deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !ready(fd, .Writable, .Some(deadline)) { fail timed_out() }
+        at += std.sys.Net.send_from(fd, bytes, at)?
+    }
+}
+
+priv fn exchange(fd: std.os.Fd, request: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sync.wait_clock_ns() + REPLY_TIME
+    send_all(fd, request, deadline)?
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < REQUEST_LIMIT {
+        if !ready(fd, .Readable, .Some(deadline)) { fail timed_out() }
+        if std.sys.Net.recv_upto(fd, mut reply, REQUEST_LIMIT - reply.len())? == 0 { break }
+    }
+    std.text.from_utf8_lossy(reply)
+}
+
+priv fn receive(fd: std.os.Fd, prefix: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let deadline = std.sync.wait_clock_ns() + REQUEST_TIME
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if bytes.len() == REQUEST_LIMIT || !ready(fd, .Readable, .Some(deadline)) { return .None }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut bytes, REQUEST_LIMIT - bytes.len())
+        let .Ok(n) = got else { return .None }
+        if n == 0 || std.bytes.find_byte(bytes, 0, bytes.len(), '\n') < bytes.len() { break }
+    }
+    let .Ok(text) = (try bytes.to_str()) else { return .None }
+    let line = first_line(text)
+    if line.starts_with(prefix) { .Some(line[prefix.len()..].clone()) } else { .None }
+}
+
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(path) if path.starts_with("/") => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+priv fn default_dir(app_id: str) -> str needs { std.sys.Env } {
+    let project = std.text.ascii_lower_str(app_id).replace(" ", "")
+    if absolute("XDG_RUNTIME_DIR") is .Some(runtime) {
+        return match std.sys.Env.var("FLATPAK_ID") {
+            .Some(id) => std.path.join(std.path.join(runtime, "app"), id),
+            .None => std.path.join(runtime, project),
+        }
+    }
+    let data: Option<str> = match absolute("XDG_DATA_HOME") {
+        .Some(dir) => .Some(dir.clone()),
+        .None => match absolute("HOME") {
+            .Some(home) => .Some(std.path.join(home, ".local/share")),
+            .None => .None,
+        },
+    }
+    match data {
+        .Some(dir) => std.path.join(std.path.join(dir, project), "instance"),
+        .None => std.path.join(temp_dir(), "${file_name_safe(app_id)}-instance"),
+    }
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(dir) if !dir.is_empty() => dir.clone(),
+        _ => "/tmp",
+    }
+}
+
+priv fn file_name_safe(text: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    for c in text.chars() {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        safe.push_byte(if kept { c.to_u8() } else { '_' })
+    }
+    let name = std.text.from_utf8_lossy(safe)
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '.' { from += 1 }
+    name[from..].clone()
+}

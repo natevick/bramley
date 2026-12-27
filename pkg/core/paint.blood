@@ -1,0 +1,52 @@
+namespace core
+
+pub struct Asked { pub wants: Vec<Want>, pub seen: u64 }
+
+priv struct Finished { key: str, set: u64, at: u64 }
+
+struct Painting { waiting: Vec<Want> = [], finished: Vec<Finished> = [], sent: u64 = 0 }
+
+fn Painting.take(mut p: Painting, move asked: Asked) {
+    let Asked { wants, seen } = move asked
+    p.finished.retain({ f => f.at >= seen })
+    p.waiting = [w.clone() for w in wants if !p.has(w)]
+    p.waiting.reverse()
+}
+
+priv fn Painting.has(p: Painting, want: Want) -> bool {
+    for f in p.finished { if f.key == want.key && f.set == want.set { return true } }
+    false
+}
+
+fn Painting.next(mut p: Painting) -> Option<Want> { if (try p.waiting.pop()) is .Ok(want) { .Some(want) } else { .None } }
+
+fn Painting.took(mut p: Painting, key: str, set: u64) {
+    p.finished.push(Finished { key: key.clone(), set, at: p.sent })
+    p.sent += 1
+}
+
+pub fn Art.ask(mut a: Art, asked: std.sync.Channel<Asked>) {
+    let wants = a.flush()
+    if wants.is_empty() && !a.asking { return }
+    a.asking = !wants.is_empty()
+    let _ = asked.send(Asked { wants, seen: a.decoded })
+}
+
+pub fn paint(tally: app.Tally, asked: std.sync.Channel<Asked>, done: std.sync.Channel<Painted>, bell: player.Bell) needs { api.Http, api.Hooks, player.Sys, std.sys.Fs, std.sys.Clock } {
+    let p = Painting {}
+    loop {
+        if p.waiting.is_empty() {
+            let .Ok(first) = (try asked.recv()) else { return }
+            p.take(move first)
+        }
+        while asked.try_recv() is .Ok(newer) { p.take(move newer) }
+        let .Some(want) = p.next() else { continue }
+        let picture: Option<image.Image> = match try app.cover(tally, want.url, want.px) {
+            .Ok(found) => .Some(found),
+            .Err(_) => .None,
+        }
+        p.took(want.key, want.set)
+        if done.send(Painted { lane: want.lane, set: want.set, key: want.key.clone(), picture }).is_err() { return }
+        bell.ring()
+    }
+}

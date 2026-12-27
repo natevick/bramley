@@ -1,0 +1,295 @@
+namespace engine.play
+
+pub extern service App {
+    priv fn size() -> std.ffi.CSize = "beng_app_size"
+    priv fn copy(mut out: [u8]) = "beng_app_copy"
+}
+
+priv const STATUS_NS: u64 = 1_000_000_000
+priv const LONGEST_REST_MS: f64 = 100.0
+
+struct Args {
+    cdm: str = "/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so"
+    sink_name: str = "bramley-play"
+    device: Option<str> = .None
+    manifest: str = "https://storage.googleapis.com/shaka-demo-assets/angel-one-widevine-hls/playlist_a-eng-0128k-aac-2c.mp4.m3u8"
+    manifest_text: Option<str> = .None
+    license: str = "https://cwip-shaka-proxy.appspot.com/no_auth"
+    hls: str = "https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js"
+    status: str = "status.json"
+    max_seconds: f64 = 1_000_000_000.0
+    looping: bool = true
+    hls_debug: bool = false
+    codecs: str = "mp4a.40.2"
+    back_buffer: Option<f64> = .None
+    max_buffer: Option<f64> = .None
+    scenario: bool = false
+    skip_pause: bool = false
+    tracks: u64 = 0
+    track_seconds: f64 = 12.0
+}
+
+@derive(Eq, Show)
+struct BadUsage { text: str }
+
+priv fn parse_number(flag: str, text: str) -> f64 fails { BadUsage } {
+    std.num.parse_f64(text) catch { _ => fail BadUsage { text: "$flag wants a number, not $text" } }
+}
+
+priv fn parse_args(args: Vec<str>) -> Args needs { std.sys.Fs } fails { BadUsage } {
+    let a = Args {}
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at].clone()
+        at += 1
+        match flag {
+            "--scenario-skip-pause" => {
+                a.skip_pause = true
+                continue
+            }
+            "--no-loop" => {
+                a.looping = false
+                continue
+            }
+            "--hls-debug" => {
+                a.hls_debug = true
+                continue
+            }
+            _ => {}
+        }
+        if at == args.len() { fail BadUsage { text: "$flag is unknown or needs a value" } }
+        let v = args[at].clone()
+        at += 1
+        match flag {
+            "--manifest" => a.manifest = move v
+            "--manifest-file" => {
+                a.manifest_text = .Some(std.sys.Fs.read_text(v) catch { _ => fail BadUsage { text: "cannot read $v" } })
+            }
+            "--lic" => a.license = move v
+            "--hls" => a.hls = move v
+            "--cdm" => a.cdm = move v
+            "--output-device" => a.device = .Some(move v)
+            "--sink-name" => a.sink_name = move v
+            "--status" => a.status = move v
+            "--max-seconds" => a.max_seconds = parse_number(flag, v)?
+            "--audio-master-codecs" => a.codecs = move v
+            "--back-buffer" => a.back_buffer = .Some(parse_number(flag, v)?)
+            "--max-buffer" => a.max_buffer = .Some(parse_number(flag, v)?)
+            "--scenario" => {
+                if v != "pause-seek" { fail BadUsage { text: "unknown scenario $v" } }
+                a.scenario = true
+            }
+            "--tracks" => a.tracks = parse_number(flag, v)?.to_u64()
+            "--track-seconds" => a.track_seconds = parse_number(flag, v)?
+            _ => fail BadUsage { text: "unknown arg $flag" }
+        }
+    }
+    a
+}
+
+@derive(std.Json)
+struct Config {
+    manifest: str
+    manifestText: Option<str>
+    licenseUrl: str
+    hlsUrl: str
+    r#loop: bool
+    hlsDebug: bool
+    backBufferLength: Option<f64>
+    maxBufferLength: Option<f64>
+    audioMasterCodecs: Option<str>
+    tracks: u64
+    trackSeconds: f64
+}
+
+priv fn page_config(a: Args) -> str {
+    std.json.encode(Config {
+        manifest: a.manifest.clone(), manifestText: a.manifest_text.clone(), licenseUrl: a.license.clone(), hlsUrl: a.hls.clone()
+        r#loop: a.looping && !a.scenario, hlsDebug: a.hls_debug, backBufferLength: a.back_buffer, maxBufferLength: a.max_buffer
+        audioMasterCodecs: if a.codecs.is_empty() { .None } else { .Some(a.codecs.clone()) }
+        tracks: a.tracks, trackSeconds: a.track_seconds
+    })
+}
+
+@derive(Copy, Eq)
+enum Stage { WaitForPausePoint, Paused, Seeking, Resumed, WaitForEnd, Done }
+
+@derive(Copy, std.Json)
+struct Position { currentTime: f64, outputPosition: Option<f64>, decodedDecryptedSeconds: f64, decodedClearSeconds: f64, paused: bool }
+
+@derive(std.Json)
+struct ScenarioStep { step: str, wallSec: f64, js: std.json.Value, native: Option<Position> }
+
+@derive(std.Json)
+struct ScenarioReport { name: str, skipPause: bool, steps: Vec<ScenarioStep>, done: bool }
+
+@derive(std.Json)
+struct TrackReport {
+    js: std.json.Value
+    pssMiB: f64
+    decodedDecryptedSeconds: f64
+    live: engine.Live
+    opCounts: Map<str, u64>
+}
+
+@derive(std.Json)
+struct Extras {
+    pssMiB: Vec<f64>
+    tracks: Vec<TrackReport>
+    app: std.json.Value
+    phase: str
+    scenario: Option<ScenarioReport>
+}
+
+struct Player { args: Args, started: u64, stage: Stage, since: u64, steps: Vec<ScenarioStep>, tracks: Vec<TrackReport>, pss: Vec<f64> }
+
+priv fn pss_mib() -> f64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") ?? ""
+    for line in text.lines() {
+        if line.starts_with("Pss:") { return (std.num.parse_u64(line.replace("Pss:", "").replace("kB", "").trim()) ?? 0).to_f64() / 1024.0 }
+    }
+    0.0
+}
+
+priv fn position_of(s: engine.Status) -> Option<Position> {
+    for id in s.medias.keys() {
+        if s.medias.get_view(id) is .Some(m) {
+            return .Some(Position {
+                currentTime: m.currentTime, outputPosition: m.outputPosition, decodedDecryptedSeconds: m.decodedDecryptedSeconds
+                decodedClearSeconds: m.decodedClearSeconds, paused: m.paused
+            })
+        }
+    }
+    .None
+}
+
+priv fn flag(v: std.json.Value, key: str) -> Option<bool> { if v.get_view(key) is .Some(x) { x.as_bool() } else { .None } }
+
+priv fn Player.snap(mut p: Player, mut e: engine.Engine, step: str, js: std.json.Value) needs { js.Quick, drm.Cdm, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    p.steps.push(ScenarioStep { step: step.clone(), wallSec: (now - p.started).to_f64() / 1_000_000_000.0, js: js.clone(), native: position_of(e.status()) })
+    p.since = now
+}
+
+priv fn Player.follow_scenario(mut p: Player, mut e: engine.Engine) needs { js.Quick, drm.Cdm, std.sys.Clock } fails { js.Error } {
+    let js = e.eval_json("({currentTime: __app.audio.currentTime, paused: __app.audio.paused, seeking: __app.audio.seeking, ended: __app.audio.ended})")?
+    let t = if js.get_view("currentTime") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let held = (std.sys.Clock.now() - p.since) / 1_000_000_000
+    if p.stage == .WaitForPausePoint && t >= 15.0 {
+        p.snap(mut e, "pause-at-15", js)
+        if !p.args.skip_pause { e.run_script("scenario", "__app.audio.pause()")? }
+        p.stage = .Paused
+    } else if p.stage == .Paused && held >= 20 {
+        p.snap(mut e, "after-20s-pause", js)
+        e.run_script("scenario", "__app.audio.currentTime = 40")?
+        p.stage = .Seeking
+    } else if p.stage == .Seeking && flag(js, "seeking") == .Some(false) {
+        p.snap(mut e, "seeked-to-40", js)
+        e.run_script("scenario", "__app.audio.play()")?
+        p.stage = .Resumed
+    } else if p.stage == .Resumed && held >= 5 {
+        p.snap(mut e, "5s-after-resume", js)
+        p.stage = .WaitForEnd
+    } else if p.stage == .WaitForEnd && flag(js, "ended") == .Some(true) {
+        p.snap(mut e, "ended", js)
+        p.stage = .Done
+    }
+}
+
+priv fn Player.record_tracks(mut p: Player, mut e: engine.Engine) needs { js.Quick, drm.Cdm, std.sys.Clock, std.sys.Fs } fails { js.Error } {
+    let done = e.eval_json("JSON.parse(__app.statusJson()).tracks")?
+    for i in p.tracks.len()..done.len() {
+        let .Some(t) = done.at_view(i) else { return }
+        e.run_gc()
+        let s = e.status()
+        let decrypted = if position_of(s) is .Some(x) { x.decodedDecryptedSeconds } else { 0.0 }
+        p.tracks.push(TrackReport {
+            js: t.to_owned(), pssMiB: pss_mib(), decodedDecryptedSeconds: decrypted, live: s.live, opCounts: s.opCounts.clone()
+        })
+    }
+}
+
+priv fn Player.write_status(mut p: Player, mut e: engine.Engine) needs { js.Quick, drm.Cdm, std.sys.Clock, std.sys.Fs } fails { js.Error, std.sys.IoError } {
+    let app = e.eval_json("JSON.parse(__app.statusJson())")?
+    let phase = if app.get_view("phase") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+    p.pss.push(pss_mib())
+    let scenario: Option<ScenarioReport> = .None
+    if p.args.scenario {
+        scenario = .Some(ScenarioReport { name: "pause-seek", skipPause: p.args.skip_pause, steps: p.steps.clone(), done: p.stage == .Done })
+    }
+    let extras = std.json.encode(Extras {
+        pssMiB: p.pss.clone(), tracks: p.tracks.clone(), app: move app, phase: move phase, scenario: move scenario
+    })
+    let main = std.json.encode(e.status())
+    let text = "${extras[0..extras.len() - 1]},${main[1..main.len()]}"
+    std.sys.Fs.write_atomic(p.args.status, std.bytes.of_str(text))?
+}
+
+priv fn app_source() -> str needs { App } {
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(App.size().to_u64(), 0)
+        App.copy(mut out)
+        std.text.from_utf8_lossy(out)
+    }
+}
+
+priv fn Player.play(mut p: Player, mut e: engine.Engine)
+    needs { App, js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Fs } fails { js.Error, std.sys.IoError } {
+    e.run_script("config.js", "globalThis.__play_config = ${page_config(p.args)};")?
+    e.run_script("app.js", app_source())?
+    let next_status = p.started
+    loop {
+        let now = std.sys.Clock.now()
+        if (now - p.started).to_f64() / 1_000_000_000.0 > p.args.max_seconds { break }
+        let wait = e.tick()
+        if p.args.scenario { p.follow_scenario(mut e)? }
+        if now >= next_status {
+            next_status = now + STATUS_NS
+            if p.args.tracks > 0 { p.record_tracks(mut e)? }
+            p.write_status(mut e)?
+            if p.args.tracks > 0 && p.tracks.len() >= p.args.tracks { break }
+        }
+        e.rest(std.num.min(wait, LONGEST_REST_MS))
+    }
+    p.write_status(mut e)?
+}
+
+priv fn run(move a: Args)
+    needs {
+        App, js.Quick, js.OpSymbols, engine.Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Fs
+    } fails { js.Error, std.sys.IoError } {
+    let e = engine.Engine.new(engine.Options {
+        sink: .Pulse { app_name: a.sink_name.clone(), device: a.device.clone(), server: .None }
+        cdm: .Widevine(a.cdm.clone())
+    })?
+    defer engine.Engine.free(move e)
+    let now = std.sys.Clock.now()
+    let p = Player { args: move a, started: now, stage: .WaitForPausePoint, since: now, steps: [], tracks: [], pss: [] }
+    p.play(mut e)?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed = try parse_args(std.os.args())
+    let a = match move parsed {
+        .Ok(a) => move a
+        .Err(e) => {
+            std.sys.Stdio.eprintln("play: ${e.text}")
+            return 2
+        }
+    }
+    provide { App, js.Quick, js.OpSymbols, engine.Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        try {
+            run(move a)?
+            0
+        } catch {
+            js.Error { text, .. } => {
+                std.sys.Stdio.eprintln("play: $text")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("play: cannot write the status file")
+                1
+            }
+        }
+    }
+}

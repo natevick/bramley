@@ -1,0 +1,95 @@
+namespace bramley_dev
+
+priv fn app_now(signed_in: bool) -> bramley.App {
+    let a = bramley.App.new(bramley.Theme.new(.Fixed(.Dark), .None).palette, 800.0, 600.0)
+    a.model = bramley.Model { signed_in }
+    a.dirty = false
+    a
+}
+
+priv fn at(now: u64) -> bramley.Moment { bramley.Moment { now, frames: 3 } }
+
+layer NoKeyring: desk.Keyring {
+    fn open() -> Option<bool> { .None }
+    fn read(_service_name: str) -> Option<std.Redacted<str>> fails { desk.KeyringError } { fail .NoAnswer }
+    fn write(_service_name: str, _secret: std.Redacted<str>) fails { desk.KeyringError } { fail .NoAnswer }
+    fn delete(_service_name: str) fails { desk.KeyringError } { fail .NoAnswer }
+    fn locked() -> bool { false }
+}
+
+test "the first pass opens the asked view, and the search waits for the sign-in" {
+    let d = Drive.new(Errand { route: .Some(.Search), term: .Some("lines") }, 100)
+    let a = app_now(false)
+    assert !d.step(mut a, at(100)) && a.dirty
+    assert a.screens.shell.route == .Search && a.screens.shell.query == "lines" && a.screens.search.due().is_none()
+    assert !a.screens.shell.can_go_back()
+    a.model.signed_in = true
+    let _ = d.step(mut a, at(200))
+    assert a.screens.search.due() == .Some(200)
+    a.screens.search = core.Search.new(.None)
+    let _ = d.step(mut a, at(300))
+    assert a.screens.search.due().is_none()
+}
+
+test "the list goes to its end once, when the time has come" {
+    let d = Drive.new(Errand { route: .Some(.Playlist("p.1")), scroll_end: .Some(50) }, 100)
+    let a = app_now(true)
+    let _ = d.step(mut a, at(149))
+    assert a.screens.shell.scroll.is_none() && d.due(149) == .Some(150)
+    let _ = d.step(mut a, at(150))
+    assert a.screens.shell.scroll == .Some(.End) && d.due(150).is_none()
+    a.screens.shell.scroll = .None
+    let _ = d.step(mut a, at(151))
+    assert a.screens.shell.scroll.is_none()
+}
+
+test "a picture waits for its time and for a first frame, then asks for a fresh one" {
+    let d = Drive.new(Errand { shot: .Some("/o/p.png"), after: 50 }, 100)
+    let a = app_now(true)
+    let _ = d.step(mut a, at(100))
+    a.dirty = false
+    assert !d.step(mut a, at(149)) && !a.dirty && d.due(149) == .Some(150)
+    assert !d.step(mut a, bramley.Moment { now: 200, frames: 0 })
+    assert d.step(mut a, at(150)) && a.dirty
+}
+
+test "without flags nothing is touched" {
+    let d = Drive.new(Errand {}, 0)
+    let a = app_now(true)
+    assert !d.step(mut a, at(1_000_000)) && !a.dirty && d.due(5).is_none()
+}
+
+test "an answer from this machine is read, and a redirect is only a status" {
+    let r = answer_of(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi"))?
+    assert r.status == 200 && std.text.from_utf8_lossy(r.body) == "hi"
+    assert answer_of(std.bytes.of_str("HTTP/1.0 302 Found\r\nLocation: http://example.com/\r\n\r\n"))?.status == 302
+    for bad in ["", "HTTP/1.0 200 OK\r\n", "SSH-2.0-x\r\n\r\n", "HTTP/1.0 abc\r\n\r\n"] { assert (try answer_of(std.bytes.of_str(bad))).is_err() }
+}
+
+layer Published: api.Http {
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } { api.Response { status: 200, headers: [], body: std.bytes.of_str("{\"token\":\"from-${request.url}\",\"exp\":99999999999}") } }
+}
+
+layer Nobody(bell: player.Bell, file: str): player.Spawner needs { player.Sys, std.sys.Fs, std.sys.Stdio } {
+    fn spawn() -> player.Link {
+        std.sys.Stdio.eprintln((try std.sys.Fs.read_text(file)).ok() ?? "no token yet")
+        let (link, stage) = player.connect(bell)
+        player.Stage.free(move stage)
+        link
+    }
+}
+
+test "the player starts only once the asked developer token is in the cache it reads" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, player.Host, Published } {
+        let dir = std.r#test.TempDir.with_prefix("token")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = dir.join("cache")?
+        let bell = player.Bell.new()
+        defer bell.close()
+        let keys = player.Keys.new(desk.Credentials.system(dir.path()), desk.DeveloperToken.new(.Some("http://127.0.0.1:9/t"), cache, dir.path()))
+        defer player.Keys.free(move keys)
+        let link = provide { Nobody(bell, std.path.join(cache, "developer-token.json")) } { provide { NoKeyring } { provide { TokenFirst(keys) } { player.Spawner.spawn() } } }
+        link.hang_up()
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("from-http://127.0.0.1:9/t")
+    } }
+}

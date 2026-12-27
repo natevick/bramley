@@ -1,0 +1,330 @@
+namespace desk
+
+priv const JWT: str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJGQUtFIiwiZXhwIjoxfQ.ZmFrZS1zaWduYXR1cmUtZm9yLXRlc3Rz"
+priv const LATE_CODE: u8 = 1
+
+priv fn words(line: str) -> Vec<str> { [w.clone() for w in line.split(" ") if !w.is_empty()] }
+
+priv fn parsed(line: str) -> str {
+    try { "${parse(words(line))?}" } catch { Usage { .. } => "usage" }
+}
+
+priv fn named(requests: [Request]) -> Vec<str> { ["$r" for r in requests] }
+
+priv struct Ran { code: u8, out: str, err: str }
+
+priv fn run(slot: Slot, args: [str]) -> Ran needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        let code = client(slot, args) ?? 99
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+    }
+}
+
+test "arguments parse into requests" {
+    let cases: Vec<(str, Request)> = [
+        ("", .Show),
+        ("now", .Now),
+        ("play", .Do(.Play)),
+        ("play 6781024437", .Do(.PlaySong("6781024437"))),
+        ("pause", .Do(.Pause)),
+        ("toggle", .Toggle),
+        ("next", .Do(.Next)),
+        ("prev", .Do(.Previous)),
+        ("seek 120", .Do(.Seek(120.0))),
+        ("seek 1.5", .Do(.Seek(1.5))),
+        ("seek +3", .Do(.Seek(3.0))),
+        ("seek .5", .Do(.Seek(0.5))),
+        ("seek 5.", .Do(.Seek(5.0))),
+        ("seek 1e2", .Do(.Seek(100.0))),
+        ("volume 40", .Do(.Volume(0.4))),
+        ("volume +40", .Do(.Volume(0.4))),
+        ("volume 100", .Do(.Volume(1.0))),
+        ("queue add 7", .Do(.QueueAdd("7"))),
+        ("shuffle on", .Do(.SetShuffle(true))),
+        ("shuffle off", .Do(.SetShuffle(false))),
+        ("repeat off", .Do(.SetRepeat(.Off))),
+        ("repeat all", .Do(.SetRepeat(.All))),
+        ("repeat one", .Do(.SetRepeat(.One))),
+        ("search bohemian rhapsody", .Search("bohemian rhapsody")),
+        ("library playlists", .Library(.Playlists)),
+        ("sign-in", .SignIn),
+        ("sign-out", .SignOut),
+        ("open home", .Go(.Home)),
+        ("open HOME", .Go(.Home)),
+        ("open search", .Go(.Search)),
+        ("open songs", .Go(.Songs)),
+        ("open playlist:p.1", .Go(.Playlist("p.1"))),
+        ("open album:1440", .Go(.Album("1440"))),
+        ("open artist:r.1", .Go(.Artist("r.1"))),
+        ("scroll end", .Scroll(.End)),
+        ("scroll top", .Scroll(.Top)),
+    ]
+    for (line, request) in cases {
+        assert parse(words(line))? == request
+    }
+    let longest = "open playlist:p.${"x".repeat(62)}"
+    assert parsed(longest) != "usage" && parsed("${longest}x") == "usage"
+}
+
+test "bad arguments are usage errors" {
+    for line in [
+        "seek -1", "seek NaN", "seek inf", "seek", "seek x", "volume 101", "volume -1", "volume 4.0", "volume",
+        "play 1;rm", "queue add", "queue 7", "shuffle", "shuffle maybe", "repeat", "repeat twice", "search",
+        "pause now", "sign-in now", "library", "library albums", "stop", "open", "open queue", "open album",
+        "open playlist:", "open album:1;rm", "open artist:..", "open home now", "scroll", "scroll down",
+    ] {
+        assert parsed(line) == "usage"
+    }
+    assert (try parse(["seek", "\"x"])) is .Err(e) && e.why == "seek needs a number of seconds, not \"\\\"x\""
+}
+
+test "only words that are not flags make a command" {
+    assert is_command(["now"]) && !is_command([]) && !is_command(["--status", "x"])
+}
+
+test "exit codes without a running app" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("none"), APP_ID)
+        let now = run(slot, ["now"])
+        assert now.code == NOT_RUNNING && now.out == ""
+        assert now.err == "bramley: Bramley is not running (nothing at ${slot.dir()}); start it first\n"
+        assert run(slot, ["volume", "500"]).code == USAGE
+        assert run(slot, ["search", "bohemian", "rhapsody"]).code == NOT_RUNNING
+        let library = run(slot, ["library", "playlists"])
+        assert library.code == USAGE && library.err.contains("bramley mcp")
+    }
+}
+
+test "a token given as an argument is never repeated in an error" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("none"), APP_ID)
+        let opaque = "Fake/User+Token${"0Az9".repeat(40)}=="
+        for token in [JWT, opaque] {
+            for line in ["seek T", "volume T", "play T;", "repeat T", "open T", "queue add T;", "T"] {
+                let ran = run(slot, words(line.replace("T", token)))
+                assert ran.code == USAGE
+                assert !ran.err.contains(token[..12]) && !ran.out.contains(token[..12])
+            }
+        }
+    }
+}
+
+test "the request line carries the arguments, a deadline and who sent it" {
+    provide { std.sys.Clock.Fixed } {
+        assert wire(["search", "a \"b\""]) == r#"{"args":["search","a \"b\""],"deadline_ms":3000}"#
+        assert agent_wire(["now"]) == r#"{"args":["now"],"deadline_ms":3000,"via":"mcp"}"#
+    }
+}
+
+test "the server deadline is the earlier of its own bound and the client's" {
+    assert deadline(std.u64.MAX, 0, 7) == 7 + 3_000_000_000
+    assert deadline(2_500, 2_000, 7) == 7 + 500_000_000
+    assert deadline(1_000, 2_000, 7) == 7
+}
+
+test "replies without a seq are failures" {
+    for bad in ["not json at all", "{}", r#"{"seq":"2"}"#, r#"{"seq":-2}"#, r#"{"seq":2,"error":"x"}"#, "[1]", r#"{"results":[1]}"#] {
+        assert outcome(bad) is .Err(f) && f.code == 1
+    }
+    assert outcome(r#"{"seq":2,"refused":"x"}"#) is .Err(refused) && refused.code == REFUSED && refused.why == "x"
+    assert outcome(r#"{"seq":2}"#) is .Ok(_)
+    assert outcome(r#"{"results":{}}"#) is .Ok(_)
+}
+
+test "API replies are relayed as results, refusals or errors" {
+    let body = r#"{"results":{"songs":{"data":[{"id":"6781024437","type":"songs"}]}}}"#
+    let reply = api_reply(.Ok(.Search(api.SearchResults.parse(body)?)))
+    let results = std.json.decode<std.json.Value>(reply)?
+    assert results.get("results")?.get("songs")?.get("items")?.at(0)?.get("id")?.as_str() == .Some("6781024437")
+    assert outcome(reply) is .Ok(_)
+    assert outcome(api_reply(.Ok(.Page(api.Page {})))) is .Ok(_)
+    assert api_reply(.Err(.SignInNeeded)) == r#"{"refused":"sign in needed"}"#
+    assert outcome(api_reply(.Err(.DeveloperToken))) is .Err(f) && f.code == 1 && f.why == "Bramley's developer token was rejected"
+    assert api_reply(.Ok(.Storefront("us"))) == r#"{"error":"the API worker answered a different call"}"#
+    assert api_call(.Search("queen")) == .Some(.Search("queen"))
+    assert api_call(.Library(.Playlists)) == .Some(.Library(.Playlists))
+    assert api_call(.Now).is_none()
+}
+
+test "only the shared temp fallback slot is refused" {
+    assert !shared_fallback("/run/user/1000/bramley", "/run/user/1000")
+    assert !shared_fallback("/home/u/.local/share/bramley/instance", "/home/u")
+    assert shared_fallback("/tmp/bramley-instance", "/tmp")
+    provide { std.sys.Env.Test } {
+        assert (try own_slot()) is .Err(_)
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        assert own_slot()?.dir() == "/run/user/1000/bramley"
+    }
+}
+
+test "a request whose client deadline passed is answered late and never queued" {
+    provide { std.sys.Clock.Live } {
+        let inbox: std.sync.Channel<Envelope> = std.sync.Channel.new(0)
+        defer drain(move inbox)
+        let reply = answer(inbox, r#"{"args":["next"],"deadline_ms":1}"#) { => }
+        assert reply is .Some(text) && outcome(text) is .Err(f) && f.code == LATE_CODE && f.why == LATE
+        for bad in ["", "[]", "{}", r#"{"args":["next"]}"#, r#"{"args":"next","deadline_ms":1}"#, r#"{"args":["nope"],"deadline_ms":1}"#, r#"{"args":[1],"deadline_ms":1}"#] {
+            assert answer(inbox, bad, { => }).is_none()
+        }
+        assert inbox.len() == 0
+    }
+}
+
+priv struct App { inbox: std.sync.Channel<Envelope>, seen: Mutex<Vec<str>>, woken: std.sync.Atomic<u64> }
+
+priv fn App.new() -> App { App { inbox: std.sync.Channel.new(0), seen: Mutex.new([]), woken: std.sync.Atomic.new(0) } }
+
+priv fn App.close(move a: App) {
+    let App { inbox, seen, woken: _ } = move a
+    drain(move inbox)
+    let _ = Mutex.into_inner(move seen)
+}
+
+priv fn App.all(a: App) -> Vec<str> { a.seen.with { seen => seen.clone() } }
+
+priv fn App.serve(a: App, s: Slot, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.serve(listener) { line => answer(a.inbox, line) { => { let _ = a.woken.fetch_add(1, .SeqCst) } } }
+}
+
+priv fn App.pump(a: App, signed_out: bool) {
+    let seq: u64 = 0
+    let playing = false
+    while (try a.inbox.recv()) is .Ok(e) {
+        let late = e.expired()
+        let request = "${e.request}"
+        let refused = match e.request {
+            _ if late => r#","error":"$LATE""#,
+            .Do(.PlaySong(_)) if signed_out => r#","refused":"sign in needed: nothing was played""#,
+            .Do(.PlaySong(_)) => {
+                playing = true
+                seq += 2
+                ""
+            }
+            .Do(_) | .Toggle if !playing => r#","refused":"nothing is playing yet; play a song first""#,
+            .Do(_) | .Toggle => {
+                seq += 1
+                ""
+            }
+            .SignIn => r#","signInUrl":"http://127.0.0.1:9/x""#,
+            _ => "",
+        }
+        a.seen.with { seen => seen.push(if late { "late $request" } else { request.clone() }) }
+        Envelope.reply(move e, "{\"seq\":$seq$refused}")
+    }
+}
+
+test "each command is acknowledged with the seq it was assigned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("live"), APP_ID)
+        let (lock, listener) = first(slot, wire([]))?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let app = App.new()
+        defer App.close(move app)
+        scope {
+            let server = fork { app.serve(slot, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let pump = fork { app.pump(false) }
+            defer std.tasks.Task.cancel(move pump)
+            let early = run(slot, ["pause"])
+            assert early.code == REFUSED && early.err == "bramley: nothing is playing yet; play a song first\n"
+            for (line, seq) in [("play 6781024437", 2u64), ("pause", 3), ("toggle", 4), ("seek 120", 5), ("volume 40", 6), ("queue add 7", 7)] {
+                let ran = run(slot, words(line))
+                assert ran.code == 0 && ran.err == "" && ran.out == "{\"seq\":$seq}\n"
+            }
+            assert run(slot, []).code == 0
+            let signing = run(slot, ["sign-in"])
+            assert signing.code == 0 && signing.out.ends_with("}\nhttp://127.0.0.1:9/x\n")
+            assert run(slot, ["library", "playlists"]).code == USAGE
+        }
+        assert app.all() == named([
+            .Do(.Pause), .Do(.PlaySong("6781024437")), .Do(.Pause), .Toggle, .Do(.Seek(120.0)), .Do(.Volume(0.4)), .Do(.QueueAdd("7")), .Show, .SignIn,
+        ])
+        assert app.woken.load(.SeqCst) == 9
+    }
+}
+
+test "play while signed out is refused, and an agent's request is marked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("out"), APP_ID)
+        let (lock, listener) = first(slot, wire([]))?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let app = App.new()
+        defer App.close(move app)
+        scope {
+            let server = fork { app.serve(slot, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let pump = fork { app.pump(true) }
+            defer std.tasks.Task.cancel(move pump)
+            let ran = run(slot, ["play", "6781024437"])
+            assert ran.code == REFUSED && ran.out.starts_with("{\"seq\":0,") && ran.err.contains("sign in needed")
+            assert sent(slot, agent_wire(["now"])) == "{\"seq\":0}"
+        }
+        assert app.all() == named([.Do(.PlaySong("6781024437")), .Agent, .Now])
+    }
+}
+
+test "an unreadable reply fails the command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("g"), APP_ID)
+        let (lock, listener) = first(slot, "[]")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { race_serve(slot, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ran = run(slot, ["pause"])
+            assert ran.code == 1 && ran.out == "ok\n" && ran.err == "bramley: the running Bramley sent an unreadable reply\n"
+        }
+    }
+}
+
+priv fn code_of(slot: Slot, word: str, delay_ms: i64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.time.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+    provide { std.sys.Unix.Live } { run(slot, [word.clone()]).code }
+}
+
+priv fn stalled(ms: i64) -> (u8, u8, Vec<str>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, NotFound } {
+    let dir = Scratch.new()?
+    defer Scratch.close(move dir)
+    let slot = Slot.at(dir.join("q"), APP_ID)
+    let (lock, listener) = first(slot, "[]")?
+    defer std.sys.Fs.close_quiet(move lock)
+    defer std.sys.Net.close_quiet(move listener)
+    let app = App.new()
+    defer App.close(move app)
+    let codes = scope {
+        let server = fork { app.serve(slot, listener) }
+        defer std.tasks.Task.cancel(move server)
+        let a = fork { code_of(slot, "now", 0) }
+        let b = fork { code_of(slot, "sign-out", 300) }
+        std.tasks.sleep(std.time.millis(ms)) ?? ()
+        let pump = fork { app.pump(false) }
+        defer std.tasks.Task.cancel(move pump)
+        (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+    }
+    (codes.0, codes.1, app.all())
+}
+
+test "a request queued behind a stalled one is never applied after its client gave up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert stalled(6_000)? == (1, 1, ["late ${Request.Now}"])
+    }
+}
+
+test "requests drained in time are both applied" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert stalled(1_000)? == (0, 0, named([.Now, .SignOut]))
+    }
+}

@@ -107,3 +107,12 @@ Header of `https://js-cdn.music.apple.com/musickit/v3/musickit.js` (ETag `"a62a1
   - **Amends** the 2026-10-18 cache entry's "never stores ... listening history (recent plays, heavy rotation, replay summaries, recently added)". The final Home grid, album ids in listening order with their art templates and nothing else, is now stored in the API cache: scoped to a hash of the user token, 0600 in a 0700 directory, wiped at sign-out.
   - **Unchanged:** the raw listening-history responses are never cached. Rule 6 and the playback path are untouched. The Home grid still waits for the storefront check before it shows, cached or live.
   - `bramley warm` still never requests or stores listening history, so it does not refresh the grid.
+- **2026-12-24: Bramley may tell other programs on the desktop what is playing, through MPRIS (Nate: "yes other programs should see what is playing").**
+  - **What it is:** MPRIS is the Linux session-bus interface behind media keys and desktop players. No released Bramley has it yet. This entry sets the terms for when one does.
+  - **Extends** the 2026-10-11 trust-boundary entry. That entry covers a same-user program that asks the instance socket. MPRIS also announces each change to every program on the user's session bus.
+  - **Published:** title, artist, album, length, position, playback status, volume, shuffle and repeat, plus a track id that is only a counter.
+  - **Never published:** Apple ids, artwork or an artwork URL, the queue, or anything else from the library. Nothing is published while signed out or while only previews play.
+  - It is on by default and the user can turn it off.
+  - **Rule 8 (Norm's reading, Nate may override):** a media key or desktop player that presses play counts as user-initiated. Bramley still never starts playback on its own.
+  - **Unchanged:** nothing about what is playing is written to disk or logged, and the `--status` file still never carries names.
+- **2026-12-27, version 0.8.0 is a rewrite in Blood.** The rules above apply to it unchanged. Where they say Rust, read Bramley's own code. The host objects, the JavaScript layer and the separate player script keep the shape approved on 2026-10-09 and 2026-10-10. On macOS the player is still Apple's native MusicKit, and the program calls itself `Bramley/<version> (macos)`.

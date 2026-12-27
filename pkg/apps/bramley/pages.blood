@@ -1,0 +1,592 @@
+namespace bramley
+
+pub const NEST_ROW_PT: f32 = 22.0
+priv const LIST_ROW_PT: f32 = core.ROW_PT + 4.0
+priv const LIST_STEP_PT: f32 = LIST_ROW_PT + 3.0
+priv const TRACK_ROW_PT: f32 = 26.0
+priv const CELL_GAP_PT: f32 = 8.0
+priv const CELL_ROW_PT: f32 = core.CELL_PT + 28.0
+priv const GROUP_PT: f32 = 28.0
+priv const FIELD_PT: f32 = 42.0
+priv const STACK_BELOW_PT: f32 = core.HEADER_PT + 300.0
+priv const STACKED_ART_PT: f32 = 96.0
+priv const SPOT_MAX_PT: f32 = 20.0
+
+@derive(Copy, Eq, Show)
+pub enum Source { Found, Recent, Album, List(core.List) }
+
+@derive(Copy, Eq, Show)
+pub enum Face { Row, Name, Track, Cell, Cover }
+
+@derive(Copy)
+pub struct Line { pub top: f32, pub h: f32, pub from: u64, pub to: u64, pub group: Option<core.Group> = .None }
+
+pub struct Strip { pub rect: ui.Rect, pub h: f32, pub spans: Vec<core.Span> }
+
+pub fn Strip.of(rect: ui.Rect) -> Strip {
+    let spans = core.strip(rect.h)
+    Strip { rect, h: std.f32.min(rect.h / spans.len().to_f32(), SPOT_MAX_PT), spans }
+}
+
+pub fn Strip.spot(s: Strip, n: u64) -> ui.Rect { ui.Rect.new(s.rect.x, s.rect.y + n.to_f32() * s.h, s.rect.w, s.h) }
+
+pub struct Pane {
+    pub source: Source
+    pub name: str
+    pub slot: str
+    pub rect: ui.Rect
+    pub face: Face
+    pub count: u64
+    pub columns: u64
+    pub step: f32
+    pub cell: ui.Size
+    pub lines: Vec<Line> = []
+    pub closed: Vec<bool> = []
+    pub strip: Option<Strip> = .None
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub raws: Vec<u32> = []
+}
+
+pub fn Pane.of(source: Source, name: str, rect: ui.Rect, face: Face, count: u64) -> Pane {
+    let (step, tall, wide): (f32, f32, f32) = match face {
+        .Row | .Name => (LIST_STEP_PT, LIST_ROW_PT, rect.w),
+        .Track => (QUEUE_STEP_PT, TRACK_ROW_PT, rect.w),
+        .Cell => (CELL_ROW_PT, core.CELL_PT + 20.0, core.CELL_PT),
+        .Cover => (core.RECENT_PT + CELL_GAP_PT, core.RECENT_PT, core.RECENT_PT),
+    }
+    let grid = face is .Cell || face is .Cover
+    let columns: u64 = if grid { std.num.max(std.f32.to_u32_sat((rect.w + CELL_GAP_PT) / (wide + CELL_GAP_PT)).to_u64(), 1) } else { 1 }
+    let margin = ui.Rect.new(rect.x - RING_MARGIN_PT, rect.y, rect.w + 2.0 * RING_MARGIN_PT, std.f32.max(rect.h, 0.0))
+    Pane { source, name: name.clone(), slot: name.clone(), rect: margin, face, count, columns, step, cell: ui.Size { w: wide, h: tall } }
+}
+
+pub fn Pane.rows(p: Pane) -> u64 { if p.lines.is_empty() { (p.count + p.columns - 1) / p.columns } else { p.lines.len() } }
+
+pub fn Pane.line(p: Pane, n: u64) -> Line {
+    if !p.lines.is_empty() { return p.lines[n] }
+    Line { top: RING_MARGIN_PT + n.to_f32() * p.step, h: p.step, from: n * p.columns, to: std.num.min((n + 1) * p.columns, p.count) }
+}
+
+fn Pane.line_of(p: Pane, item: u64) -> Line {
+    for l in p.lines { if item >= l.from && item < l.to { return l } }
+    p.line(if p.lines.is_empty() { item / p.columns } else { 0 })
+}
+
+pub fn Pane.height(p: Pane) -> f32 {
+    let rows = p.rows()
+    if rows == 0 { return 0.0 }
+    let last = p.line(rows - 1)
+    last.top + last.h + RING_MARGIN_PT
+}
+
+fn Pane.visible(p: Pane, s: Scroller) -> (u64, u64) {
+    if p.lines.is_empty() { return s.rows(RING_MARGIN_PT, p.step, p.rows()) }
+    let first: Option<u64> = .None
+    let end: u64 = 0
+    for n in 0..p.lines.len() {
+        let l = p.lines[n]
+        if l.top + l.h > s.offset && l.top < s.offset + s.view {
+            if first.is_none() { first = .Some(n) }
+            end = n + 1
+        }
+    }
+    (first ?? 0, end)
+}
+
+pub fn Pane.items(p: Pane) -> (u64, u64) { if p.first < p.end { (p.line(p.first).from, p.line(p.end - 1).to) } else { (0, 0) } }
+
+pub fn Pane.place(p: Pane, item: u64, offset: f32) -> ui.Rect {
+    let l = p.line_of(item)
+    ui.Rect.new(p.rect.x + RING_MARGIN_PT + (item - l.from).to_f32() * (p.cell.w + CELL_GAP_PT), p.rect.y + l.top - offset, p.cell.w, p.cell.h)
+}
+
+pub fn Pane.art(p: Pane) -> f32 {
+    match p.face {
+        .Row => core.ROW_PT,
+        .Cell => core.CELL_PT,
+        .Cover => core.RECENT_PT,
+        .Name | .Track => 0.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Strong, Plain, Weak, Alert }
+
+pub struct Caption { pub key: str, pub rect: ui.Rect, pub text: str, pub tone: Tone, pub size: f32 }
+
+@derive(Copy)
+pub struct Header { pub art: ui.Rect, pub play: ui.Rect, pub shuffle: ui.Rect, pub raw: u32 = 0 }
+
+pub struct Page {
+    pub captions: Vec<Caption> = []
+    pub panes: Vec<Pane> = []
+    pub header: Option<Header> = .None
+    pub rule: Option<ui.Rect> = .None
+}
+
+fn Page.say(mut p: Page, key: str, rect: ui.Rect, text: str, tone: Tone, size: f32) {
+    p.captions.push(Caption { key: key.clone(), rect, text: one_line(text), tone, size })
+}
+
+fn Page.note(mut p: Page, at: ui.Rect, text: str, tone: Tone) { p.say("page-note", ui.Rect.new(at.x, at.y, at.w, NOTE_PT), text, tone, 13.0) }
+
+priv fn below(r: ui.Rect, by: f32) -> ui.Rect { ui.Rect.new(r.x, r.y + by, r.w, std.f32.max(r.h - by, 0.0)) }
+
+priv struct Reel { slot: str, at: Scroller }
+
+pub struct Pages { priv reels: Vec<Reel> = [], priv seq: u64 = 0, priv route: desk.Route = .Home }
+
+fn Pages.reel(mut p: Pages, slot: str) -> u64 {
+    for n in 0..p.reels.len() { if p.reels[n].slot == slot { return n } }
+    p.reels.push(Reel { slot: slot.clone(), at: Scroller {} })
+    p.reels.len() - 1
+}
+
+fn Pages.at(p: Pages, slot: str) -> Scroller {
+    for r in p.reels { if r.slot == slot { return r.at } }
+    Scroller {}
+}
+
+pub fn App.offset(a: App, slot: str) -> f32 { a.on_pixels(a.pages.at(slot).offset) }
+
+priv fn list_name(list: core.List) -> str {
+    match list {
+        .Playlists => "list-playlists",
+        .Albums => "list-albums",
+        .Songs => "list-songs",
+        .Tracks => "list-tracks",
+        .Artists => "list-artists",
+        .ArtistAlbums => "list-artist-albums",
+        .ArtistSongs => "list-artist-songs",
+        .ArtistName => "list-artist-name",
+    }
+}
+
+priv fn list_status(l: core.Library, list: core.List) -> core.ListStatus {
+    let s = l.status()
+    match list {
+        .Playlists => s.playlists,
+        .Albums => s.albums,
+        .Songs => s.songs,
+        .Tracks => s.tracks,
+        .Artists => s.artists,
+        .ArtistAlbums | .ArtistName => s.artist_albums,
+        .ArtistSongs => core.ListStatus { loaded: s.artist_songs.loaded, total: s.artist_songs.total, pages: s.artist_songs.pages, more: s.artist_songs.more, failed: s.artist_songs.failed },
+    }
+}
+
+priv fn list_note(l: core.Library, list: core.List) -> Option<str> {
+    let s = list_status(l, list)
+    if s.loaded > 0 || s.failed || l.denied { return .None }
+    if s.pages == 0 || s.more { return .Some("Loading…") }
+    .Some(match list {
+        .Playlists => "Your library has no playlists yet.",
+        .Albums => "Your library has no albums yet.",
+        .Songs => "Your library has no songs yet.",
+        .Artists => "Your library has no artists yet.",
+        .Tracks | .ArtistSongs => "There are no songs here.",
+        .ArtistAlbums | .ArtistName => "There are no albums here.",
+    })
+}
+
+priv fn list_pane(l: core.Library, list: core.List, rect: ui.Rect) -> Pane {
+    let count = l.items(list).len()
+    let face = match list {
+        .Artists | .ArtistName => Face.Name,
+        .Albums | .ArtistAlbums => Face.Cell,
+        .Playlists | .Songs | .Tracks | .ArtistSongs => Face.Row,
+    }
+    let indexed = (list == .Artists || list == .Albums) && count > 0
+    let room = if indexed { core.STRIP_PT + CELL_GAP_PT } else { 0.0 }
+    let p = Pane.of(.List(list), list_name(list), ui.Rect.new(rect.x, rect.y, rect.w - room, rect.h), face, count)
+    if indexed { p.strip = .Some(Strip.of(ui.Rect.new(rect.right() - core.STRIP_PT, rect.y, core.STRIP_PT, rect.h))) }
+    p
+}
+
+priv fn add_list(mut p: Page, l: core.Library, list: core.List, rect: ui.Rect) {
+    if list_note(l, list) is .Some(text) { p.note(rect, text, .Weak) }
+    p.panes.push(list_pane(l, list, rect))
+}
+
+priv fn library_page(l: core.Library, route: desk.Route, body: ui.Rect) -> Page {
+    let p = Page {}
+    let lists = core.lists_of(route)
+    let rest = body
+    if route is .Artist(_) {
+        if l.heading() is .Some(name) {
+            p.say("page-name", ui.Rect.new(rest.x, rest.y, rest.w, 24.0), name, .Strong, 18.0)
+            rest = below(rest, 26.0)
+        }
+        if l.skipped_notice() is .Some(text) {
+            p.say("page-skipped", ui.Rect.new(rest.x, rest.y, rest.w, NOTE_PT), text, .Alert, 13.0)
+            rest = below(rest, NOTE_PT + 2.0)
+        }
+    }
+    let failed = false
+    for list in lists { if l.failed(list) { failed = true } }
+    if failed {
+        p.say("page-failed", ui.Rect.new(rest.x, rest.y, rest.w, NOTE_PT), if l.denied { "Your library could not load." } else { "Your library could not load; retrying." }, .Alert, 13.0)
+        rest = below(rest, NOTE_PT + 2.0)
+    }
+    if lists.len() == 1 { add_list(mut p, l, lists[0], rest) }
+    if lists.len() == 2 {
+        let whole = list_pane(l, .ArtistAlbums, rest)
+        let row = CELL_ROW_PT + 2.0 * RING_MARGIN_PT
+        let h = if whole.count == 0 { NOTE_PT } else { std.f32.min(whole.height(), std.f32.min(std.f32.max(row, rest.h / 2.0), 2.0 * CELL_ROW_PT + 2.0 * RING_MARGIN_PT)) }
+        h = std.f32.min(h, rest.h)
+        add_list(mut p, l, .ArtistAlbums, ui.Rect.new(rest.x, rest.y, rest.w, h))
+        p.rule = .Some(ui.Rect.new(rest.x, rest.y + h + 2.0, rest.w, 1.0))
+        p.panes.push(list_pane(l, .ArtistSongs, below(rest, h + 5.0)))
+    }
+    p
+}
+
+priv fn result_lines(r: api.SearchResults) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let (top, from): (f32, u64) = (RING_MARGIN_PT, 0)
+    for group in core.groups(r) {
+        lines.push(Line { top, h: GROUP_PT, from, to: from, group: .Some(group) })
+        top += GROUP_PT
+        let to = from + core.in_group(r, group).len()
+        for n in from..to {
+            let h = LIST_STEP_PT + (if n + 1 == to { 8.0 } else { 0.0 })
+            lines.push(Line { top, h, from: n, to: n + 1 })
+            top += h
+        }
+        from = to
+    }
+    lines
+}
+
+priv fn search_page(s: core.Search, query: str, body: ui.Rect) -> Page {
+    let p = Page {}
+    let rest = below(body, FIELD_PT)
+    match s.state {
+        .Idle => {
+            let albums = s.recents(query).len()
+            if albums > 0 {
+                p.say("page-name", ui.Rect.new(rest.x, rest.y, rest.w, NOTE_PT), "Recently played", .Strong, 15.0)
+                p.panes.push(Pane.of(.Recent, "recent", below(rest, NOTE_PT), .Cover, albums))
+            }
+        }
+        .Loading(_) => p.note(rest, "Searching…", .Weak),
+        .Empty => p.note(rest, "No results.", .Weak),
+        .Failed { why, .. } => p.note(rest, "Search failed: $why", .Alert),
+        .Results(r) => {
+            let lines = result_lines(r)
+            let pane = Pane.of(.Found, "results", rest, .Row, if lines.is_empty() { 0 } else { lines[lines.len() - 1].to })
+            pane.lines = move lines
+            p.panes.push(pane)
+        }
+    }
+    p
+}
+
+priv fn detail_page(d: core.Detail, slot: str, body: ui.Rect) -> Page {
+    let p = Page {}
+    match d.state {
+        .Idle => {}
+        .Loading(_) => p.note(body, "Loading…", .Weak),
+        .Failed(why) => p.note(body, "Could not load: $why", .Alert),
+        .Loaded(m) => {
+            let stacked = body.w < STACK_BELOW_PT
+            let art = if stacked { STACKED_ART_PT } else { core.HEADER_PT }
+            let x = if stacked { body.x } else { body.x + art + CELL_GAP_PT }
+            let y = if stacked { body.y + art + RING_MARGIN_PT } else { body.y }
+            let w = std.f32.max(body.right() - x, 0.0)
+            p.say("page-name", ui.Rect.new(x, y, w, 24.0), m.item.name ?? "Untitled", .Strong, 18.0)
+            p.say("page-artist", ui.Rect.new(x, y + 24.0, w, 18.0), m.item.artist ?? "", .Plain, 13.0)
+            p.say("page-total", ui.Rect.new(x, y + 42.0, w, 18.0), m.summary(), .Weak, 13.0)
+            let play = ui.Rect.new(x, y + 68.0, 72.0, 28.0)
+            p.header = .Some(Header { art: ui.Rect.new(body.x, body.y, art, art), play, shuffle: ui.Rect.new(play.right() + CELL_GAP_PT, play.y, 72.0, 28.0) })
+            let used = std.f32.max(play.bottom(), body.y + art) - body.y + CELL_GAP_PT
+            let pane = Pane.of(.Album, "tracks", below(body, used), .Track, m.tracks.len())
+            pane.slot = slot.clone()
+            pane.closed = [at.is_none() for at in m.at]
+            p.panes.push(pane)
+        }
+    }
+    p
+}
+
+fn App.page_of(a: App, f: Frame) -> Page {
+    if !a.model.signed_in { return Page {} }
+    let body = a.content(f).body
+    match a.screens.shell.route {
+        .Home => Page {},
+        .Search => search_page(a.screens.search, a.screens.shell.query, body),
+        .Artist(_) | .Artists | .Albums | .Songs | .Playlists => library_page(a.screens.library, a.screens.shell.route, body),
+        .Album(id) | .Playlist(id) => if core.lists(a.screens.shell.route) { library_page(a.screens.library, a.screens.shell.route, body) } else { detail_page(a.screens.detail, "tracks-$id", body) },
+    }
+}
+
+fn App.lay_out(mut a: App, f: Frame) {
+    if a.model.signed_in { a.screens.library.open(a.screens.shell.route.clone()) }
+    let seq = a.screens.search.status().seq
+    if seq != a.pages.seq {
+        a.pages.seq = seq
+        let n = a.pages.reel("results")
+        a.pages.reels[n].at = Scroller {}
+        a.focus.forget("results")
+    }
+    a.page = a.page_of(f)
+    for p in a.page.panes {
+        let n = a.pages.reel(p.slot)
+        a.pages.reels[n].at.fit(p.rect.h, p.height())
+    }
+}
+
+pub fn App.nest_view(a: App, f: Frame) -> Option<ui.Rect> {
+    let .Some(panel) = (if f.drawer.is_some() { f.drawer } else { f.sidebar }) else { return .None }
+    let nest = Sidebar.of(panel, a.model.signed_in, a.keys.mac).nest
+    if !a.model.signed_in || a.folded || nest.h < NEST_ROW_PT || a.screens.library.items(.Playlists).len() == 0 { return .None }
+    .Some(nest)
+}
+
+fn App.show_nest(mut a: App, f: Frame) {
+    if !a.model.signed_in || a.folded || (f.sidebar.is_none() && f.drawer.is_none()) { return }
+    let rows = a.screens.library.items(.Playlists).len()
+    let end: u64 = 0
+    if a.nest_view(f) is .Some(r) {
+        a.nest.fit(r.h, rows.to_f32() * NEST_ROW_PT)
+        let (_, to) = a.nest.rows(0.0, NEST_ROW_PT, rows)
+        end = to
+    }
+    a.screens.library.near(.Playlists, end)
+}
+
+fn App.show_page(mut a: App) {
+    let panes = std.mem.replace(mut a.page.panes, [])
+    let last = std.u64.saturating_sub(panes.len(), 1)
+    for i in 0..panes.len() {
+        let n = a.pages.reel(panes[i].slot)
+        let at = a.pages.reels[n].at
+        if panes[i].source is .List(list) {
+            if i == last && a.screens.shell.scroll is .Some(edge) {
+                at.by(if edge is .Top { -at.offset } else { at.content })
+                if edge is .Top || a.screens.library.at_end(list) { a.screens.shell.scroll = .None }
+            }
+            match a.screens.library.jump_to(list) {
+                .Row(row) => at.by(panes[i].line_of(row).top - RING_MARGIN_PT - at.offset),
+                .End => at.by(at.content),
+                .Stay => {}
+            }
+        }
+        a.pages.reels[n].at = at
+        let (first, end) = panes[i].visible(at)
+        panes[i].first = first
+        panes[i].end = end
+        if panes[i].source is .List(list) {
+            let (from, to) = panes[i].items()
+            a.screens.library.drew(list, from, to)
+            if i == last && a.screens.shell.scroll.is_some() && a.screens.library.at_end(list) { a.dirty = true }
+        }
+    }
+    a.page.panes = move panes
+}
+
+fn App.drive_page(mut a: App) {
+    let panes = std.mem.replace(mut a.page.panes, [])
+    if panes.len() > 0 && a.screens.shell.scroll is .Some(.End) && panes[panes.len() - 1].source is .List(list) && a.screens.library.at_end(list) { a.focus.push(.Last) }
+    for p in panes {
+        a.focus.seen(p.slot, std.f32.to_u32_sat(p.rect.h / p.step).to_u64())
+        let _ = a.focus.spans(p.slot, if p.strip is .Some(s) { s.spans.len() } else { 0 })
+        let c = a.focus.drive(p.slot, .Content, p.count, p.columns, { n => p.closed.is_empty() || !p.closed[n] })
+        if !c.moved { continue }
+        let .Some(item) = c.at else { continue }
+        let line = p.line_of(item)
+        let n = a.pages.reel(p.slot)
+        if item < p.columns { a.pages.reels[n].at.by(-a.pages.reels[n].at.offset) } else { a.pages.reels[n].at.reveal(line.top, line.top + p.cell.h) }
+    }
+    a.page.panes = move panes
+}
+
+pub fn App.pane_at(a: App) -> Option<u64> {
+    let stop: u64 = 0
+    for n in 0..a.page.panes.len() {
+        if a.page.panes[n].count == 0 { continue }
+        if stop == a.focus.stop { return .Some(n) }
+        stop += 1
+    }
+    .None
+}
+
+fn App.activate_page(mut a: App) {
+    let .Some(n) = a.pane_at() else { return }
+    let source = a.page.panes[n].source
+    let c = a.focus.peek(a.page.panes[n].slot)
+    if c.strip is .Some(spot) { a.letter(n, spot) } else if c.at is .Some(item) { a.choose(source, item) }
+}
+
+fn App.letter(mut a: App, pane: u64, spot: u64) {
+    if pane >= a.page.panes.len() || !a.model.signed_in { return }
+    if a.page.panes[pane].source is .List(list) && a.page.panes[pane].strip is .Some(strip) && spot < strip.spans.len() {
+        a.screens.library.jump_span(list, strip.spans[spot])
+        a.keys.typing_until = .None
+        a.dirty = true
+    }
+}
+
+fn App.page_ring(a: App, body: ui.Rect) -> Option<ui.Rect> {
+    let .Some(n) = a.pane_at() else { return .None }
+    let p = a.page.panes[n]
+    let c = a.focus.peek(p.slot)
+    if c.strip is .Some(spot) {
+        let .Some(strip) = p.strip else { return .None }
+        return if spot < strip.spans.len() && body.h > 0.0 { .Some(strip.spot(spot)) } else { .None }
+    }
+    let .Some(item) = c.at else { return .None }
+    if item >= p.count { return .None }
+    let at = p.place(item, a.offset(p.slot))
+    inside(ui.Rect.new(at.x, at.y, at.w, if p.face is .Cell { p.art() } else { at.h }), p.rect)
+}
+
+pub fn App.item(a: App, source: Source, n: u64) -> Option<api.Item> {
+    match source {
+        .Found => {
+            let .Results(r) = a.screens.search.state else { return .None }
+            let left = n
+            for group in core.groups(r) {
+                let items = core.in_group(r, group)
+                if left < items.len() { return .Some(items[left].clone()) }
+                left -= items.len()
+            }
+            .None
+        }
+        .Recent => {
+            let items = a.screens.search.recents(a.screens.shell.query)
+            if n < items.len() { .Some(items[n].clone()) } else { .None }
+        }
+        .Album => if a.screens.detail.state is .Loaded(m) && n < m.tracks.len() { .Some(m.tracks[n].clone()) } else { .None },
+        .List(list) => {
+            let items = a.screens.library.items(list)
+            if n < items.len() { .Some(items[n].clone()) } else { .None }
+        }
+    }
+}
+
+fn App.take_click(mut a: App, click: Option<core.Click>) {
+    match click {
+        .Some(.Play(action)) => a.act(action),
+        .Some(.Open(route)) => a.navs.push(.Go(route.clone())),
+        .None => {}
+    }
+}
+
+pub fn App.choose(mut a: App, source: Source, n: u64) {
+    if !a.model.signed_in { return }
+    let .Some(item) = a.item(source, n) else { return }
+    match source {
+        .Found => a.take_click(core.clicked(item)),
+        .Recent => a.navs.push(.Go(.Album(item.id.clone()))),
+        .Album => { if a.screens.detail.click(n) is .Some(action) { a.act(action) } }
+        .List(list) => {
+            let click = a.screens.library.click(list, n)
+            a.take_click(click)
+        }
+    }
+}
+
+fn App.play_page(mut a: App, shuffled: bool) {
+    if !a.model.signed_in { return }
+    let asked = if shuffled { a.screens.detail.shuffle() } else { a.screens.detail.play_all() }
+    if asked is .Some(action) { a.act(action) }
+}
+
+fn App.ringed_song(a: App) -> Option<str> {
+    if !a.model.signed_in || !a.focus.lit || !(a.focus.area is .Content) { return .None }
+    let .Some(n) = a.pane_at() else { return .None }
+    let p = a.page.panes[n]
+    let c = a.focus.peek(p.slot)
+    if c.strip.is_some() { return .None }
+    let .Some(at) = c.at else { return .None }
+    let .Some(item) = a.item(p.source, at) else { return .None }
+    if is_song(p.source, item) { .Some(item.id.clone()) } else { .None }
+}
+
+fn App.take_typing(mut a: App, now: u64) {
+    let typed = std.mem.replace(mut a.keys.typed, "")
+    let edited = std.mem.replace(mut a.edited, false)
+    let entered = std.mem.replace(mut a.keys.entered, false)
+    if !a.model.signed_in { return }
+    if edited { a.screens.search.edited(a.screens.shell.query, now) }
+    if entered && a.screens.shell.route is .Search { a.screens.search.enter(a.screens.shell.query, now) }
+    if typed.is_empty() { return }
+    for p in a.page.panes {
+        if p.strip.is_some() && p.source is .List(list) {
+            a.screens.library.typed(list, typed, now)
+            a.keys.typing_until = .Some(a.screens.library.typing_until())
+        }
+    }
+}
+
+fn App.wheel_page(mut a: App, dy: f32) {
+    for p in a.page.panes {
+        if !p.rect.contains(a.x, a.y) { continue }
+        let n = a.pages.reel(p.slot)
+        a.pages.reels[n].at.by(dy)
+    }
+    a.screens.shell.scroll = .None
+}
+
+pub fn App.covers_held(a: App) -> u64 { a.screens.search.art.held() + a.screens.search.recent_art.held() + a.screens.detail.art.held() + a.screens.library.art.held() }
+
+pub fn App.painted(mut a: App, move p: core.Painted, now: u64) {
+    let kept = match p.lane {
+        .Search => a.screens.search.art.receive(move p, now),
+        .Recent => a.screens.search.recent_art.receive(move p, now),
+        .Detail => a.screens.detail.art.receive(move p, now),
+        .Library => a.screens.library.art.receive(move p, now),
+    }
+    if kept { a.dirty = true }
+}
+
+priv fn fits(shot: image.Image) -> bool { shot.w > 0 && shot.h > 0 && shot.pixels.len() == shot.w.to_u64() * shot.h.to_u64() * 4 }
+
+priv fn settle_art(mut art: core.Art, mut tally: Art, clear: bool, gpu: |u32, Option<image.Image>| -> u32) {
+    if clear { art.clear() }
+    for raw in art.take_dropped() { if raw != 0 && !tally.keep_all { let _ = gpu(raw, .None) } }
+    let fresh = art.take_fresh()
+    for shot in move fresh {
+        let core.Picture { key, image: picture } = move shot
+        let raw = if fits(picture) { gpu(0, .Some(move picture)) } else { 0u32 }
+        if raw == 0 { tally.failed += 1 } else {
+            art.placed(key, raw)
+            tally.uploads += 1
+        }
+    }
+}
+
+pub fn App.sync_covers(mut a: App, now: u64, scale: f32, ask: |core.Lane, mut core.Art| -> (), gpu: |u32, Option<image.Image>| -> u32) {
+    let clear = !a.model.signed_in || a.pages.route != a.screens.shell.route
+    a.pages.route = a.screens.shell.route.clone()
+    settle_art(mut a.screens.search.art, mut a.art, clear, gpu)
+    settle_art(mut a.screens.search.recent_art, mut a.art, clear, gpu)
+    settle_art(mut a.screens.detail.art, mut a.art, clear, gpu)
+    settle_art(mut a.screens.library.art, mut a.art, clear, gpu)
+    let panes = std.mem.replace(mut a.page.panes, [])
+    for p in mut panes {
+        p.raws = []
+        if p.art() == 0.0 || !a.model.signed_in { continue }
+        let (from, to) = p.items()
+        for n in from..to {
+            let .Some(item) = a.item(p.source, n) else { continue }
+            p.raws.push(match p.source {
+                .Found => a.screens.search.art.want(item, p.art(), scale, now),
+                .Recent => a.screens.search.recent_art.want(item, p.art(), scale, now),
+                _ => a.screens.library.art.want(item, p.art(), scale, now),
+            })
+        }
+    }
+    a.page.panes = move panes
+    if a.model.signed_in && a.page.header.is_some() && a.screens.detail.state is .Loaded(m) {
+        let item = m.item.clone()
+        let raw = a.screens.detail.art.want(item, core.HEADER_PT, scale, now)
+        if a.page.header is .Some(h) { a.page.header = .Some(Header { raw, ..h }) }
+    }
+    ask(.Search, mut a.screens.search.art)
+    ask(.Recent, mut a.screens.search.recent_art)
+    ask(.Detail, mut a.screens.detail.art)
+    ask(.Library, mut a.screens.library.art)
+}

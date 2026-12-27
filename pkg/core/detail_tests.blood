@@ -1,0 +1,113 @@
+namespace core
+
+priv struct Page { d: Detail, ids: Ids = Ids {} }
+
+priv fn opened() -> Page { Page { d: Detail.new(.Some(LOCAL)) } }
+
+priv fn track(id: str, kind: api.Kind) -> api.Item {
+    api.Item { duration_ms: .Some(61_000), playable: !id.starts_with("u"), ..thing(id, kind) }
+}
+
+priv fn tracks(rows: [(str, api.Kind)], next: Option<str>) -> api.Page { api.Page { items: [track(id, kind) for (id, kind) in rows], next: next.clone() } }
+
+priv fn whole(move page: api.Page) -> api.Detail { api.Detail { item: thing("1", .Albums), tracks: page } }
+
+priv fn ids_of(d: Detail) -> Vec<str> { d.status().track_ids }
+
+test "queue places count only what MusicKit keeps, and totals wait for every page" {
+    let m = Model.new(whole(tracks([("a", .Songs), ("u", .Songs), ("v", .MusicVideos), ("b", .Songs)], .Some("/next"))))
+    assert m.at == [.Some(0), .None, .Some(2)] && m.summary() == "3+ songs" && m.first_page == 3
+    m.add(tracks([("c", .Songs)], .None))
+    assert m.at == [.Some(0), .None, .Some(2), .Some(3)] && m.summary() == "4 songs, 4 min"
+    let many: Vec<(str, api.Kind)> = [("s$n", .Songs) for n in 0..MAX_TRACKS + 1]
+    assert Model.new(whole(tracks(many, .None))).summary() == "1000+ songs"
+    let endless = Model.new(whole(tracks([("a", .Songs), ("b", .Songs)], .None)))
+    for t in mut endless.tracks { t.duration_ms = .Some(std.u64.MAX) }
+    assert endless.summary().starts_with("2 songs, ")
+}
+
+test "a click plays its queue place, and past MusicKit's first page a window of songs" {
+    let m = Model.new(whole(tracks([("v", .MusicVideos), ("u", .Songs), ("a", .Songs)], .Some("/next"))))
+    m.add(tracks([("b", .Songs), ("u2", .Songs), ("c", .Songs)], .None))
+    assert play_from(.Album("1"), m, 1) == .Some(.PlayIn(.Album("1"), 1))
+    assert play_from(.Album("1"), m, 0).is_none() && play_from(.Album("1"), m, 99).is_none()
+    assert play_from(.Album("1"), m, 2) == .Some(.PlayIn(.Songs(["b", "c"]), 0))
+    assert container(.Album("1")) == .Some(.Album("1")) && container(.Album("l.mine")).is_none()
+    assert container(.Playlist("pl.x")) == .Some(.Playlist("pl.x")) && container(.Playlist("p.mine")).is_none()
+}
+
+test "clicking a row, play or shuffle gives that action" {
+    let p = opened()
+    assert p.d.click(0).is_none() && p.d.play_all().is_none() && p.d.shuffle().is_none()
+    let job = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(reply_to(job.id, .Ok(.Detail(whole(tracks([("u", .Songs), ("v", .MusicVideos), ("a", .Songs), ("b", .Songs)], .None))))), 1)
+    assert p.d.click(2) == .Some(.PlayIn(.Album("1"), 2)) && p.d.click(0).is_none()
+    assert p.d.play_all() == .Some(.PlayIn(.Album("1"), 1)) && p.d.shuffle() == .Some(.Shuffle(.Album("1")))
+}
+
+test "opening fetches once, pages the rest and drops replies for another album" {
+    let p = opened()
+    let stale = p.d.tick(0, true, .Album("2"), mut p.ids).get()?
+    let job = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert job.call == .Album("1") && job.revalidate && p.d.next_due() == .Some(DETAIL_DEADLINE_NS + 1)
+    assert !p.d.receive(reply_to(stale.id, .Ok(.Detail(whole(tracks([("z", .Songs)], .None))))), 1)
+    assert p.d.state is .Loading(_)
+    assert p.d.receive(reply_to(job.id, .Ok(.Detail(whole(tracks([("a", .Songs)], .Some("/v1/next")))))), 1)
+    let more = p.d.tick(1, true, .Album("1"), mut p.ids).get()?
+    assert more.call == .Next("/v1/next") && !more.revalidate
+    assert p.d.tick(1, true, .Album("1"), mut p.ids).is_none()
+    assert p.d.receive(reply_to(more.id, .Ok(.Page(tracks([("b", .Songs)], .None)))), 2)
+    assert p.d.tick(2, true, .Album("1"), mut p.ids).is_none()
+    assert ids_of(p.d) == ["a", "b"] && p.d.status().complete
+}
+
+test "a silent or failed fetch ends in an error, not a spinner" {
+    let p = opened()
+    let first = p.d.tick(0, true, .Playlist("pl.x"), mut p.ids).get()?
+    assert first.call == .Playlist("pl.x")
+    assert p.d.tick(DETAIL_DEADLINE_NS + 1, true, .Playlist("pl.x"), mut p.ids).is_none()
+    assert p.d.status().state == "error"
+    let job = p.d.tick(0, true, .Album("2"), mut p.ids).get()?
+    assert p.d.receive(reply_to(job.id, .Err(.SignInNeeded)), 1) && p.d.status().state == "error"
+}
+
+test "a page of tracks that never comes leaves the album marked incomplete" {
+    let p = opened()
+    let job = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(reply_to(job.id, .Ok(.Detail(whole(tracks([("a", .Songs)], .Some("/v1/next")))))), 1)
+    assert p.d.tick(1, true, .Album("1"), mut p.ids).is_some()
+    assert p.d.tick(DETAIL_DEADLINE_NS + 2, true, .Album("1"), mut p.ids).is_none()
+    assert !p.d.status().complete && p.d.next_due().is_none() && ids_of(p.d) == ["a"]
+}
+
+test "signed out nothing is fetched, and an open album drops its tracks and art" {
+    let p = opened()
+    assert p.d.tick(0, false, .Album("1"), mut p.ids).is_none() && p.d.status().state == "idle"
+    let job = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(reply_to(job.id, .Ok(.Detail(whole(tracks([("a", .Songs)], .None))))), 1)
+    p.d.art.want(thing("1", .Albums), 160.0, 1.0, 1)
+    let asked = p.d.art.flush()
+    assert asked.len() == 1 && p.d.art.receive(painted(asked[0], .Some(dot())), 1) && p.d.status().art
+    assert p.d.tick(2, false, .Album("1"), mut p.ids).is_none()
+    assert p.d.status().tracks == 0 && p.d.art.held() == 0
+}
+
+test "a fresh album replaces the stale one, and only the first fetch revalidates" {
+    let p = opened()
+    let first = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(reply_to(first.id, .Ok(.Detail(whole(tracks([("a", .Songs)], .Some("/v1/next")))))), 1)
+    let next = p.d.tick(1, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(fresh_for(first.id, .Ok(.Detail(whole(tracks([("a", .Songs), ("b", .Songs)], .None))))), 2)
+    assert ids_of(p.d) == ["a", "b"] && p.d.status().complete
+    assert !p.d.receive(reply_to(next.id, .Ok(.Page(tracks([("z", .Songs)], .None)))), 3)
+    assert ids_of(p.d) == ["a", "b"]
+}
+
+test "a 403 on revalidating an album reopens it live" {
+    let p = opened()
+    let first = p.d.tick(0, true, .Album("1"), mut p.ids).get()?
+    assert p.d.receive(reply_to(first.id, .Ok(.Detail(whole(tracks([("a", .Songs)], .None))))), 1)
+    assert p.d.receive(fresh_for(first.id, .Err(.SignInNeeded)), 2)
+    assert p.d.tick(3, true, .Album("1"), mut p.ids).get()?.call == .Album("1")
+    assert p.d.state is .Loading(_)
+}

@@ -1,0 +1,177 @@
+namespace js
+
+pub struct Host {
+    pub start: u64
+    pub line: net.Line
+    pub flights: Vec<Flight>
+    pub http: HttpCounts
+    pub redact: Vec<str>
+    pub unbuilt: Vec<str>
+    pub extra: u64
+}
+
+fn Host.landed(mut h: Host, ticket: u64) -> Option<Flight> {
+    let .Some(at) = h.flights.find_index({ f => f.ticket == ticket }) else { return .None }
+    h.flights.try_remove(at)
+}
+
+pub const ENGINE_OPS: [str; 33] = [
+    "can_play_type", "cdm_close", "cdm_create", "cdm_generate", "cdm_remove", "cdm_set_cert", "cdm_update",
+    "destroy", "eme_check",
+    "media_attach", "media_create", "media_detach", "media_pause", "media_play", "media_seek", "media_set_gain",
+    "media_set_keys", "media_set_loop", "media_state",
+    "ms_create", "ms_end", "ms_set_duration",
+    "sb_abort", "sb_add", "sb_append", "sb_buffered", "sb_change_type", "sb_init_data", "sb_prepare_append",
+    "sb_remove", "sb_remove_buffer", "sb_set_append_window", "type_supported",
+]
+
+pub extern service OpSymbols {
+    @c_symbol("bjs_op_now") fn now() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_print") fn print() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_user_agent") fn user_agent() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_random") fn random() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_load_script") fn load_script() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_http") fn http() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_http_abort") fn http_abort() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_op_unbuilt") fn unbuilt() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+}
+
+pub fn bind_ops(e: Engine) needs { Quick, OpSymbols } fails { Error } {
+    e.bind("__op_now", OpSymbols.now())?
+    e.bind("__op_print", OpSymbols.print())?
+    e.bind("__op_user_agent", OpSymbols.user_agent())?
+    e.bind("__op_random", OpSymbols.random())?
+    e.bind("__op_load_script", OpSymbols.load_script())?
+    e.bind("__op_http", OpSymbols.http())?
+    e.bind("__op_http_abort", OpSymbols.http_abort())?
+    for op in ENGINE_OPS { e.bind("__op_$op", OpSymbols.unbuilt())? }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_now")
+pub fn op_now(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, std.sys.Clock.Live } {
+        let start = std.hot.with_box<Host, u64>(frame_state(f)) { h => h.start }
+        answer(f, .Number((std.sys.Clock.now() - start).to_f64() / 1_000_000.0))
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_print")
+pub fn op_print(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, std.sys.SystemStdio } {
+        let args = frame_args(f)
+        if args.len() == 2 && args[0] is .Text(level) && args[1] is .Text(message) {
+            let secrets = std.hot.try_with_box<Host, Vec<str>>(frame_state(f)) { h => h.redact.clone() }
+            std.sys.Stdio.eprintln(redact("JS[$level] $message", secrets ?? []))
+            return answer(f, .Undefined)
+        }
+        throw(f, "print wants a level and a message")
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_user_agent")
+pub fn op_user_agent(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick } { answer(f, .Text(net.user_agent())) }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_random")
+pub fn op_random(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, std.sys.Random.Live } {
+        let args = frame_args(f)
+        let n: f64 = if args.len() == 1 && args[0] is .Number(x) { x } else { -1.0 }
+        if !(n >= 0.0 && n <= 65536.0) { return throw(f, "random wants a length from 0 to 65536") }
+        try {
+            answer(f, .Buffer(std.sys.Random.bytes(n.to_u64())?))
+        } catch {
+            std.os.Errno { .. } => throw(f, "crypto.getRandomValues: no system randomness")
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_load_script")
+pub fn op_load_script(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, net.Curl } {
+        let args = frame_args(f)
+        if args.len() == 2 && args[0] is .Number(id) && args[1] is .Text(url) {
+            std.hot.with_box_mut<Host, ()>(frame_state(f)) { mut h =>
+                let ticket = h.line.send(net.Request { url: url.clone(), timeout_ms: SCRIPT_TIMEOUT_MS })
+                h.flights.push(Flight { ticket, id, script: .Some(url.clone()) })
+            }
+            return answer(f, .Undefined)
+        }
+        throw(f, "load_script wants an id and a URL")
+    }
+}
+
+pub fn frame_extra(f: std.ffi.MutPtr<u8>) -> u64 needs { Quick } {
+    std.hot.with_box<Host, u64>(frame_state(f)) { h => h.extra }
+}
+
+priv const SCRIPT_TIMEOUT_MS: u64 = 30_000
+priv const DEFAULT_TIMEOUT_MS: u64 = 60_000
+priv const MAX_TIMEOUT_MS: f64 = 86_400_000.0
+
+priv fn header_pairs(json: str) -> Vec<net.Header> {
+    let out: Vec<net.Header> = []
+    let pairs = std.json.decode<Vec<Vec<str>>>(json) ?? []
+    for pair in pairs {
+        if pair.len() == 2 { out.push(net.Header { name: pair[0].clone(), value: pair[1].clone() }) }
+    }
+    out
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_http")
+pub fn op_http(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, net.Curl, std.sys.Clock.Live } {
+        let args = frame_args(f)
+        if args.len() == 7 && args[0] is .Number(id) && args[1] is .Text(method) && args[2] is .Text(url)
+            && args[3] is .Text(headers) && args[5] is .Number(timeout) && args[6] is .Text(cache) {
+            let body: Option<Vec<u8>> = if args[4] is .Buffer(bytes) { .Some(bytes.clone()) } else { .None }
+            let timeout_ms = if timeout > 0.0 { std.num.min(timeout, MAX_TIMEOUT_MS).to_u64() } else { DEFAULT_TIMEOUT_MS }
+            let request = net.Request {
+                method: method.clone(), url: url.clone(), headers: header_pairs(headers), body: move body,
+                timeout_ms, use_cache: cache == "default",
+            }
+            let ranged = net.field(request.headers, "range").is_some()
+            let segment_since: Option<u64> = if ranged { .Some(std.sys.Clock.now()) } else { .None }
+            std.hot.with_box_mut<Host, ()>(frame_state(f)) { mut h =>
+                h.http.count += 1
+                let ticket = h.line.send(request.clone())
+                h.flights.push(Flight { ticket, id, segment_since })
+            }
+            return answer(f, .Undefined)
+        }
+        throw(f, "http wants an id, method, URL, headers, body, timeout and cache mode")
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_http_abort")
+pub fn op_http_abort(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick, net.Curl } {
+        let args = frame_args(f)
+        if args.len() == 1 && args[0] is .Number(id) {
+            std.hot.with_box_mut<Host, ()>(frame_state(f)) { mut h =>
+                for x in h.flights { if x.id == id && x.script.is_none() { h.line.abort(x.ticket) } }
+                h.flights.retain { x => x.id != id || x.script.is_some() }
+            }
+            return answer(f, .Undefined)
+        }
+        throw(f, "http_abort wants an id")
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_op_unbuilt")
+pub fn op_unbuilt(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick } {
+        let op = frame_name(f).replace("__op_", "")
+        let _ = std.hot.try_with_box_mut<Host, ()>(frame_state(f)) { mut h => h.unbuilt.push(op.clone()) }
+        throw(f, "host op \"$op\" is not built yet")
+    }
+}

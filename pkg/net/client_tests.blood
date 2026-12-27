@@ -1,0 +1,607 @@
+namespace net
+
+enum Act { Reply(str), Late { ms: i64, text: str }, Silent, Drop, Raw(Vec<u8>), Last(str) }
+
+struct Ask { conn: u64, served: u64, head: str, body: str }
+
+struct Hub { accepted: u64 = 0, stopping: bool = false, log: Vec<str> = [] }
+
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn stop(port: u16, hub: std.sync.Mutex<Hub>) needs { std.sys.Net } {
+    hub.with { mut h => h.stopping = true }
+    for _ in 0..WORKERS { knock(port) }
+}
+
+priv fn knock(port: u16) needs { std.sys.Net } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    match move sock {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+        .Err(_) => {}
+    }
+}
+
+priv fn length_of(head: str) -> u64 {
+    for line in head.lines() {
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("content-length:") { return std.num.parse_u64(low.replace("content-length:", "").trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn read_ask(sock: std.os.Fd, mut rx: std.bytes.Bytes, conn: u64, served: u64) -> Option<Ask> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text = std.text.from_utf8_lossy(rx)
+        if text.contains("\r\n\r\n") {
+            let parts = try { std.text.split_once(text, "\r\n\r\n")? } catch { NotFound { .. } => return .None }
+            if parts.after.len() >= length_of(parts.before) {
+                rx.clear()
+                return .Some(Ask { conn, served, head: parts.before.clone(), body: parts.after.clone() })
+            }
+        }
+        if std.sys.Net.recv_upto(sock, mut rx, 65536)? == 0 { return .None }
+    }
+}
+
+priv fn talk(sock: std.os.Fd, conn: u64, port: u16, hub: std.sync.Mutex<Hub>, plan: Plan) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let served: u64 = 0
+    while read_ask(sock, mut rx, conn, served)? is .Some(ask) {
+        hub.with { mut h => h.log.push("conn$conn ${ask.head}\r\n\r\n${ask.body}") }
+        served += 1
+        match answer_for(plan, ask, port) {
+            .Reply(text) => std.sys.Net.send(sock, text)?
+            .Late { ms, text } => {
+                std.sys.Clock.sleep(std.time.millis(ms))
+                std.sys.Net.send(sock, text)?
+            }
+            .Silent => {}
+            .Last(text) => {
+                std.sys.Net.send(sock, text)?
+                break
+            }
+            .Raw(bytes) => std.sys.Net.send(sock, bytes)?
+            .Drop => break
+        }
+    }
+}
+
+priv const WORKERS: u64 = 6
+
+priv fn work(listener: std.os.Fd, port: u16, hub: std.sync.Mutex<Hub>, plan: Plan) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let sock = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let (conn, stopping) = hub.with { mut h =>
+            h.accepted += 1
+            (h.accepted - 1, h.stopping)
+        }
+        if stopping {
+            std.sys.Net.close_quiet(move sock)
+            break
+        }
+        let spoke: Result<(), std.sys.IoError> = try talk(sock, conn, port, hub, plan)
+        std.sys.Net.close_quiet(move sock)
+        if spoke.is_err() { continue }
+    }
+}
+
+priv fn serve(listener: std.os.Fd, port: u16, hub: std.sync.Mutex<Hub>, plan: Plan) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let a = fork { work(listener, port, hub, plan) }
+        let b = fork { work(listener, port, hub, plan) }
+        let c = fork { work(listener, port, hub, plan) }
+        let d = fork { work(listener, port, hub, plan) }
+        let e = fork { work(listener, port, hub, plan) }
+        let f = fork { work(listener, port, hub, plan) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move f)
+    }
+}
+
+priv fn at(port: u16, path: str) -> str { "http://127.0.0.1:$port$path" }
+
+priv fn seen(log: [str], text: str) -> u64 {
+    let n: u64 = 0
+    for l in log { if l.contains(text) { n += 1 } }
+    n
+}
+
+@derive(Copy)
+enum Plan { Ok, SlowFresh, SlowFirst, DropTwice, DeadSecond, DeadSecondTwice, Hops, Shapes }
+
+priv const FRESH: str = "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=600\r\nContent-Length: 7\r\n\r\n#EXTM3U"
+
+priv fn answer_for(plan: Plan, a: Ask, port: u16) -> Act {
+    match plan {
+        .Ok => .Reply(OK)
+        .SlowFresh => .Late { ms: 150, text: FRESH }
+        .SlowFirst => if a.conn == 0 { .Late { ms: 1200, text: FRESH } } else { .Reply(OK) }
+        .DropTwice => if a.conn < 2 { .Drop } else { .Reply(FRESH) }
+        .DeadSecond => if a.conn == 0 && a.served == 1 { .Silent } else { .Reply(OK) }
+        .DeadSecondTwice => if a.conn < 2 && a.served == 1 { .Silent } else { .Reply(OK) }
+        .Hops => hop_answer(a, port)
+        .Shapes => shape_answer(a)
+    }
+}
+
+priv fn go_to(status: str, location: str) -> Act {
+    .Reply("HTTP/1.1 $status\r\nLocation: $location\r\nContent-Length: 4\r\n\r\ngone")
+}
+
+priv fn hop_answer(a: Ask, port: u16) -> Act {
+    let path = a.head.split(" ")[1].clone()
+    if path == "/302" { return go_to("302 Found", "/landed#there") }
+    if path == "/303/deep" { return go_to("303 See Other", "../landed?a=b") }
+    if path == "/307" { return go_to("307 Temporary Redirect", at(port, "/landed")) }
+    if path == "/away" { return go_to("307 Temporary Redirect", "http://localhost:$port/landed?away") }
+    if path == "/stay" { return go_to("307 Temporary Redirect", "/landed?stay") }
+    if path == "/loop" { return go_to("302 Found", "/loop") }
+    if path == "/nowhere" { return .Reply("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n") }
+    if path == "/ftp" { return go_to("302 Found", "ftp://127.0.0.1/x") }
+    if path == "/304" { return .Reply("HTTP/1.1 304 Not Modified\r\n\r\n") }
+    .Reply(OK)
+}
+
+priv fn shape_answer(a: Ask) -> Act {
+    let path = a.head.split(" ")[1].clone()
+    if path == "/range" { return .Reply("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\n\r\ncde") }
+    if path == "/headers" { return .Reply("HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 404 Whatever\r\nX-Two: a\r\nX-TWO:  b \r\nX-Odd: caf\u{e9}\r\nContent-Length: 0\r\n\r\n") }
+    if path == "/short" { return .Last("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nshort") }
+    if path == "/head" { return .Reply("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n") }
+    if path == "/gzip" {
+        let bytes: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 22\r\n\r\n")
+        bytes.push_bytes([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 207, 6, 0, 71, 221, 220, 121, 2, 0, 0, 0])
+        return .Raw(move bytes)
+    }
+    if path == "/closed" && a.served == 1 { return .Drop }
+    .Reply(OK)
+}
+
+priv fn close_server(move listener: std.os.Fd, move hub: std.sync.Mutex<Hub>) -> Vec<str> needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move listener)
+    let Hub { log, .. } = std.sync.Mutex.into_inner(move hub)
+    log
+}
+
+priv fn cached(url: str) -> Request { Request { url: url.clone(), use_cache: true } }
+
+priv fn since_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+priv fn wait_for(mut c: Client, ids: Vec<u64>, max_ms: u64) -> Vec<Response> needs { Curl, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let got: Vec<Response> = []
+    while got.len() < ids.len() && since_ms(start) < max_ms {
+        for r in move c.pump() { got.push(move r) }
+        c.wait(5)
+    }
+    got
+}
+
+test "sequential requests to one host reuse one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Ok) }
+            let c = Client.new(Options {})
+            for i in 0..3 {
+                let r = c.perform(Request { url: at(port, "/$i") })
+                assert r.error.is_none()
+                assert r.status == 200 && r.status_text == "OK" && r.url == at(port, "/$i")
+                assert r.body == std.bytes.of_str("ok")
+            }
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 3
+        assert seen(log, "conn0 ") == 3
+        assert seen(log, "\r\nUser-Agent: ${user_agent()}\r\n") == 3
+    }
+}
+
+test "concurrent identical cacheable fetches share one network request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .SlowFresh) }
+            let c = Client.new(Options {})
+            let url = at(port, "/list.m3u8")
+            let ids: Vec<u64> = [c.send(cached(url)), c.send(cached(url))]
+            assert c.in_flight() == 2
+            let got = wait_for(mut c, ids, 5000)
+            assert got.len() == 2 && got[0].id != got[1].id
+            for r in got { assert r.body == std.bytes.of_str("#EXTM3U") }
+            assert c.perform(cached(url)).body == std.bytes.of_str("#EXTM3U")
+            assert c.perform(Request { url: url.clone() }).status == 200
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 2
+    }
+}
+
+test "a coalesced waiter gives up at its own deadline and a failed leader releases it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener1 = listen()?
+        let port1 = std.sys.Net.local_port(listener1) ?? 0
+        let hub1 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener1, port1, hub1, .SlowFirst) }
+            let port = port1
+            let c = Client.new(Options {})
+            let _ = c.send(cached(at(port, "/lead")))
+            let start = std.sys.Clock.now()
+            let r = c.perform(Request { timeout_ms: 300, ..cached(at(port, "/lead")) })
+            assert r.body == std.bytes.of_str("ok")
+            assert since_ms(start) >= 300 && since_ms(start) < 1000
+            Client.free(move c)
+            stop(port, hub1)
+            std.tasks.Task.join_ok(move server)
+        }
+        let slow = close_server(move listener1, move hub1)
+        assert slow.len() == 2
+        let listener2 = listen()?
+        let port2 = std.sys.Net.local_port(listener2) ?? 0
+        let hub2 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener2, port2, hub2, .DropTwice) }
+            let port = port2
+            let c = Client.new(Options {})
+            let start = std.sys.Clock.now()
+            let ids: Vec<u64> = [c.send(cached(at(port, "/lead"))), c.send(cached(at(port, "/lead")))]
+            let got = wait_for(mut c, ids, 5000)
+            assert got.len() == 2
+            assert got[0].id == ids[0] && got[0].error.is_some()
+            assert got[1].id == ids[1] && got[1].status == 200
+            assert since_ms(start) < 1000
+            Client.free(move c)
+            stop(port, hub2)
+            std.tasks.Task.join_ok(move server)
+        }
+        let failed = close_server(move listener2, move hub2)
+        assert failed.len() == 3
+    }
+}
+
+test "a silently dead pooled connection is retried once for GET" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .DeadSecond) }
+            let c = Client.new(Options {})
+            let r = Request { url: at(port, "/x"), timeout_ms: 1500 }
+            assert c.perform(r.clone()).status == 200
+            let start = std.sys.Clock.now()
+            let second = c.perform(r.clone())
+            assert second.status == 200 && second.error.is_none()
+            assert since_ms(start) >= 1400 && since_ms(start) < 5000
+            assert c.perform(r.clone()).status == 200
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 4
+    }
+}
+
+test "a silently dead pooled connection is never retried for POST" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .DeadSecond) }
+            let c = Client.new(Options {})
+            let r = Request { url: at(port, "/x"), timeout_ms: 1500 }
+            assert c.perform(r.clone()).status == 200
+            let start = std.sys.Clock.now()
+            assert c.perform(Request { method: "POST", body: .Some([]), ..r.clone() }).error.is_some()
+            assert since_ms(start) >= 1400 && since_ms(start) < 5000
+            assert c.perform(r.clone()).status == 200
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert seen(log, "POST ") == 1
+    }
+}
+
+test "a POST is not sent again when the server closes a pooled connection on it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Shapes) }
+            let c = Client.new(Options {})
+            assert c.perform(Request { url: at(port, "/first") }).status == 200
+            assert c.perform(Request { url: at(port, "/closed"), method: "POST", body: .Some([1]) }).error.is_some()
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert seen(log, "conn0 POST ") == 1
+        assert log.len() == 2
+    }
+}
+
+test "a transport error drops the pool so sibling stale connections are not reused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .DeadSecondTwice) }
+            let c = Client.new(Options {})
+            let r = Request { url: at(port, "/y"), timeout_ms: 1500 }
+            let ids: Vec<u64> = [c.send(r.clone()), c.send(r.clone())]
+            assert wait_for(mut c, ids, 5000).len() == 2
+            assert c.perform(r.clone()).status == 200
+            let start = std.sys.Clock.now()
+            assert c.perform(r.clone()).status == 200
+            assert since_ms(start) < 1000
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert seen(log, "conn0 ") >= 1 && seen(log, "conn1 ") >= 1 && seen(log, "conn3 ") == 1
+    }
+}
+
+test "forbidden headers never leave the process and the user agent is ours" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Ok) }
+            let c = Client.new(Options {})
+            let headers: Vec<Header> = [
+                Header { name: "Origin", value: "https://music.apple.com" }, Header { name: "User-Agent", value: "Mozilla/5.0 Chrome/141" },
+                Header { name: "Referer", value: "https://music.apple.com/" }, Header { name: "Cookie", value: "itre=1" },
+                Header { name: "Sec-Fetch-Site", value: "same-site" }, Header { name: "X-Kept", value: "1" }, Header { name: "X-Empty", value: "" },
+            ]
+            assert c.perform(Request { url: at(port, "/"), headers: move headers }).status == 200
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 1
+        let low = std.text.ascii_lower_str(log[0])
+        assert low.contains("\r\nx-kept: 1\r\n") && low.contains("\r\nx-empty:")
+        assert low.contains("\r\naccept: */*\r\n") && low.contains("\r\naccept-encoding: gzip")
+        for leaked in ["origin:", "referer:", "cookie:", "sec-fetch-site", "music.apple.com", "mozilla", "chrome", "curl"] {
+            assert !low.contains(leaked)
+        }
+    }
+}
+
+test "redirects drop the authorization header and turn a POST into a GET" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Hops) }
+            let c = Client.new(Options {})
+            let auth = Header { name: "Authorization", value: "Bearer fake" }
+            let kept = Header { name: "X-Kept", value: "1" }
+            let post = Request { url: at(port, "/302"), method: "POST", headers: [move auth, move kept], body: .Some([97, 98]) }
+            let r = c.perform(post.clone())
+            assert r.status == 200 && r.url == at(port, "/landed") && r.body == std.bytes.of_str("ok")
+            assert c.perform(Request { url: at(port, "/303/deep"), method: "HEAD" }).url == at(port, "/landed?a=b")
+            assert c.perform(Request { url: at(port, "/307") }).url == at(port, "/landed")
+            assert c.perform(Request { url: at(port, "/304") }).status == 304
+            assert c.perform(Request { url: at(port, "/307"), ..post.clone() }).error.is_some()
+            assert c.perform(Request { url: at(port, "/loop") }).error == .Some("too many redirects")
+            assert c.perform(Request { url: at(port, "/nowhere") }).error == .Some("a redirect has no Location")
+            assert c.perform(Request { url: at(port, "/ftp") }).error.is_some()
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert seen(log, "POST /302 ") == 1 && seen(log, "Bearer fake") == 2
+        assert seen(log, "GET /landed HTTP/1.1") == 2 && seen(log, "HEAD /landed?a=b HTTP/1.1") == 1
+        assert seen(log, "POST /landed") == 0
+        assert seen(log, "GET /loop ") == 11
+        assert log[1].contains("X-Kept: 1") && log[1].ends_with("\r\n\r\n") && !log[1].contains("Content-Length")
+    }
+}
+
+test "a redirect to another origin drops the user token and one within the origin keeps it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Hops) }
+            let c = Client.new(Options {})
+            for path in ["/away", "/stay"] {
+                let headers: Vec<Header> = [Header { name: "Media-User-Token", value: "fake-one" }, Header { name: "music-user-token", value: "fake-two" }, Header { name: "X-Kept", value: "1" }]
+                assert c.perform(Request { url: at(port, path), headers }).status == 200
+            }
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        let checked: u64 = 0
+        for asked in log {
+            if asked.contains("GET /landed?away ") {
+                assert asked.contains("X-Kept: 1") && !asked.contains("fake-one") && !asked.contains("fake-two")
+                checked += 1
+            }
+            if asked.contains("GET /landed?stay ") {
+                assert asked.contains("fake-one") && asked.contains("fake-two")
+                checked += 1
+            }
+        }
+        assert checked == 2
+    }
+}
+
+test "methods, bodies, ranges and response headers cross unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .Shapes) }
+            let c = Client.new(Options {})
+            let part = c.perform(Request { url: at(port, "/range"), headers: [Header { name: "Range", value: "bytes=2-4" }] })
+            assert part.status == 206 && part.status_text == "Partial Content" && part.body == std.bytes.of_str("cde")
+            assert field(part.headers, "content-range") == .Some("bytes 2-4/9")
+            let odd = c.perform(Request { url: at(port, "/headers") })
+            assert odd.status == 404 && odd.status_text == "Not Found" && odd.error.is_none()
+            assert odd.headers[0] == Header { name: "x-two", value: "a" } && odd.headers[1] == Header { name: "x-two", value: "b" }
+            assert odd.headers[2] == Header { name: "x-odd", value: "" } && odd.headers.len() == 4
+            let zipped = c.perform(Request { url: at(port, "/gzip") })
+            assert zipped.body == std.bytes.of_str("ok") && zipped.headers.is_empty()
+            let head = c.perform(Request { url: at(port, "/head"), method: "HEAD" })
+            assert head.status == 200 && head.body.is_empty() && field(head.headers, "content-length") == .Some("500")
+            assert c.perform(Request { url: at(port, "/put"), method: "PUT", body: .Some([97, 98, 99]) }).status == 200
+            assert c.perform(Request { url: at(port, "/post"), method: "POST" }).status == 200
+            assert c.perform(Request { url: at(port, "/delete"), method: "DELETE" }).status == 200
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert seen(log, "Range: bytes=2-4\r\n") == 1
+        assert seen(log, "PUT /put ") == 1 && seen(log, "Content-Length: 3") == 1 && seen(log, "\r\n\r\nabc") == 1
+        assert seen(log, "Content-Length: 0") == 1
+        assert seen(log, "Content-Type") == 0 && seen(log, "Expect") == 0
+    }
+}
+
+test "plain http, bodies over the limit, short bodies and slow servers fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener1 = listen()?
+        let port1 = std.sys.Net.local_port(listener1) ?? 0
+        let hub1 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener1, port1, hub1, .Ok) }
+            let port = port1
+            let c = Client.new(Options { https_only: true })
+            assert c.perform(Request { url: at(port, "/"), method: "POST" }).error.is_some()
+            Client.free(move c)
+            stop(port, hub1)
+            std.tasks.Task.join_ok(move server)
+        }
+        let none = close_server(move listener1, move hub1)
+        assert none.is_empty()
+        let listener2 = listen()?
+        let port2 = std.sys.Net.local_port(listener2) ?? 0
+        let hub2 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener2, port2, hub2, .Shapes) }
+            let port = port2
+            let c = Client.new(Options { max_body_bytes: 1 })
+            assert c.perform(Request { url: at(port, "/") }).error == .Some("the body is over 1 bytes")
+            assert c.perform(Request { url: at(port, "/gzip") }).error == .Some("the body is over 1 bytes")
+            Client.free(move c)
+            stop(port, hub2)
+            std.tasks.Task.join_ok(move server)
+        }
+        let small = close_server(move listener2, move hub2)
+        assert small.len() == 2
+        let listener3 = listen()?
+        let port3 = std.sys.Net.local_port(listener3) ?? 0
+        let hub3 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener3, port3, hub3, .Shapes) }
+            let port = port3
+            let c = Client.new(Options {})
+            assert c.perform(Request { url: at(port, "/short") }).error.is_some()
+            Client.free(move c)
+            stop(port, hub3)
+            std.tasks.Task.join_ok(move server)
+        }
+        let _ = close_server(move listener3, move hub3)
+        let listener4 = listen()?
+        let port4 = std.sys.Net.local_port(listener4) ?? 0
+        let hub4 = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener4, port4, hub4, .SlowFirst) }
+            let port = port4
+            let c = Client.new(Options {})
+            let start = std.sys.Clock.now()
+            assert c.perform(Request { url: at(port, "/"), method: "POST", timeout_ms: 1 }).error.is_some()
+            assert since_ms(start) >= 900 && since_ms(start) < 1190
+            Client.free(move c)
+            stop(port, hub4)
+            std.tasks.Task.join_ok(move server)
+        }
+        let slow = close_server(move listener4, move hub4)
+        assert slow.len() == 1
+    }
+}
+
+test "an aborted request is dropped at once and never answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .SlowFresh) }
+            let c = Client.new(Options {})
+            let id = c.send(Request { url: at(port, "/a") })
+            let _ = wait_for(mut c, [id], 50)
+            assert c.in_flight() == 1
+            c.abort(id)
+            assert c.in_flight() == 0
+            assert wait_for(mut c, [id], 300).is_empty()
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 1
+    }
+}
+
+test "aborting the leader does not take its answer from a waiter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let hub = std.sync.Mutex.new(Hub {})
+        scope {
+            let server = fork { serve(listener, port, hub, .SlowFresh) }
+            let c = Client.new(Options {})
+            let lead = c.send(cached(at(port, "/a")))
+            let waiter = c.send(cached(at(port, "/a")))
+            c.abort(lead)
+            assert c.in_flight() == 1
+            let got = wait_for(mut c, [waiter], 5000)
+            assert got.len() == 1 && got[0].id == waiter && got[0].body == std.bytes.of_str("#EXTM3U")
+            Client.free(move c)
+            stop(port, hub)
+            std.tasks.Task.join_ok(move server)
+        }
+        let log = close_server(move listener, move hub)
+        assert log.len() == 1
+    }
+}

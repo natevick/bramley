@@ -1,0 +1,28 @@
+namespace bramley_sabotage
+
+
+test "a leak lands on each new song and on nothing else" {
+    let load = Load.new(.None, 3)
+    let grown = [load.leaks(item) for item in [Option<str>.None, .Some("1"), .Some("1"), .None, .Some("1"), .Some("2"), .Some("1")]]
+    assert grown == [false, true, false, false, false, true, true]
+    let none = Load.new(.None, 0)
+    assert !none.leaks(.Some("1"))
+}
+
+test "the ballast is read once, when its file holds a whole number" {
+    provide { std.sys.MemFs } {
+        let load = Load.new(.Some("/b"), 0)
+        assert load.asked().is_none() && load.waiting()
+        std.sys.write_text("/b", "soon")?
+        assert load.asked().is_none() && load.waiting()
+        std.sys.write_text("/b", " 40\n")?
+        assert load.asked() == .Some(40) && !load.waiting() && load.asked().is_none()
+        let plain = Load.new(.None, 3)
+        assert plain.asked().is_none() && !plain.waiting()
+    }
+}
+
+test "a leak size that is not a whole number is refused" {
+    assert leak_size(.None)? == 0 && leak_size(.Some("3"))? == 3
+    for bad in ["", "three", "-3", "1.5"] { assert (try leak_size(.Some(bad.clone()))).is_err() }
+}

@@ -1,0 +1,289 @@
+namespace bramley
+
+priv const THEMES: str = "apps/bramley/testdata/themes"
+
+priv struct Unparsed { name: str }
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$THEMES/$name.toml")?
+}
+
+priv fn stock(name: str) -> Palette needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unparsed } {
+    let .Some(p) = Palette.omarchy(fixture(name)?) else { fail Unparsed { name: name.clone() } }
+    p
+}
+
+priv fn without(text: str, key: str) -> str {
+    let kept: Vec<str> = [l.clone() for l in text.lines() if !l.starts_with(key)]
+    std.text.join(kept, "\n")
+}
+
+priv fn palettes() -> Vec<(str, Palette)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unparsed } {
+    let all: Vec<(str, Palette)> = [("plain dark", Palette.plain(.Dark)), ("plain light", Palette.plain(.Light))]
+    for entry in std.sys.Fs.list(THEMES)? {
+        let name = entry.name.replace(".toml", "")
+        let p = stock(name)?
+        all.push((name, p))
+    }
+    all
+}
+
+priv struct Check { what: str, fg: u32, bg: u32, floor: f32 }
+
+priv fn checks(p: Palette) -> Vec<Check> {
+    let k = p.inks()
+    let all: Vec<Check> = [
+        Check { what: "inactive", fg: k.inactive, bg: p.inactive, floor: 4.5 },
+        Check { what: "hovered", fg: k.hovered, bg: p.hover, floor: 4.5 },
+        Check { what: "active", fg: p.strong, bg: k.active, floor: 4.5 },
+        Check { what: "selected", fg: k.selected, bg: p.accent, floor: 4.5 },
+        Check { what: "banner", fg: ON_BANNER, bg: p.banner(), floor: 4.5 },
+        Check { what: "notice", fg: p.notice(), bg: p.panel, floor: 4.5 },
+        Check { what: "placeholder", fg: p.placeholder(), bg: p.panel, floor: 1.2 },
+    ]
+    for surface in p.surfaces() {
+        all.push(Check { what: "text", fg: p.text, bg: surface, floor: 4.5 })
+        all.push(Check { what: "strong", fg: p.strong, bg: surface, floor: 4.5 })
+        all.push(Check { what: "weak", fg: p.weak, bg: surface, floor: 3.0 })
+        all.push(Check { what: "focus", fg: p.focus(), bg: surface, floor: 3.0 })
+    }
+    all
+}
+
+test "a dark theme maps each colors.toml role to its surface" {
+    provide { std.sys.Host } {
+        let p = stock("tokyo-night")?
+        assert p.dark
+        assert [p.panel, p.sidebar, p.extreme, p.inactive, p.hover] == [0x1a1b26u32, 0x13141cu32, 0x0e0e14u32, 0x24283bu32, 0x292e42u32]
+        assert [p.accent, p.border, p.text, p.strong] == [0x7aa2f7u32, 0x414868u32, 0xa9b1d6u32, 0xc0caf5u32]
+    }
+}
+
+test "a light theme reads as light and keeps its own surfaces" {
+    provide { std.sys.Host } {
+        let p = stock("catppuccin-latte")?
+        assert !p.dark && p.panel == 0xeff1f5u32 && p.accent == 0x1e66f5u32
+    }
+}
+
+test "colors.toml that is not strictly key equals quoted value is refused" {
+    provide { std.sys.Host } {
+        let good = fixture("tokyo-night")?
+        assert Palette.omarchy(good).is_some()
+        let cases: Vec<str> = [
+            "", without(good, "mode"), without(good, "accent"), without(good, "selection"),
+            good.replace("mode = \"dark\"", "mode = \"dusk\""),
+            good.replace("#7aa2f7", "#7aa2f"), good.replace("#7aa2f7", "#7aa2f7ff"), good.replace("#7aa2f7", "#+7aa2f7"),
+            good.replace("#7aa2f7", "7aa2f7"), good.replace("#7aa2f7", "#gggggg"), good.replace("\"#1a1b26\"", "#1a1b26"),
+            "[colors]\n$good", "$good\nnot a pair", "\u{0}\u{1}binary",
+        ]
+        for case in cases { assert Palette.omarchy(case).is_none() }
+    }
+}
+
+test "colors.toml with comments, blank lines, crlf and other keys still parses" {
+    provide { std.sys.Host } {
+        let body = fixture("tokyo-night")?.replace("#7aa2f7", "#7AA2F7")
+        let noisy = "# a comment\r\n\r\n$body\r\nhyprland_active_border = \"rgba(26a269ee) rgba(2ec27eee) 45deg\"\r\n"
+        assert Palette.omarchy(noisy) is .Some(p) && p.panel == 0x1a1b26u32 && p.accent == 0x7aa2f7u32
+    }
+}
+
+test "every stock omarchy theme meets the contrast floors" {
+    provide { std.sys.Host } {
+        let all = palettes()?
+        assert all.len() >= 24
+        let misses: Vec<str> = []
+        for (name, p) in all {
+            for c in checks(p) {
+                if contrast(c.fg, c.bg) < c.floor { misses.push("$name ${c.what}") }
+            }
+        }
+        assert misses == []
+    }
+}
+
+test "stock weak text alone misses three to one, which is why it is set explicitly" {
+    for mode in [Mode.Dark, Mode.Light] {
+        let p = Palette.plain(mode)
+        let text = if mode is .Dark { 0x8c8c8cu32 } else { 0x505050u32 }
+        assert contrast(lerp(text, p.panel, 0.4), p.panel) < 3.0
+        assert contrast(p.weak, p.panel) >= 3.0
+    }
+}
+
+test "the state directory comes from XDG_STATE_HOME else HOME" {
+    let tail = "omarchy/current/theme/colors.toml"
+    assert colors_file(.Some("/s"), .Some("/h")) == .Some("/s/$tail")
+    for unusable in [Option<str>.None, .Some(""), .Some("relative/state")] {
+        assert colors_file(unusable, .Some("/h")) == .Some("/h/.local/state/$tail")
+    }
+    assert colors_file(.None, .None).is_none()
+}
+
+priv const S: u64 = 1_000_000_000
+priv const DIR: str = "/state/omarchy/current/theme"
+priv const FILE: str = "/state/omarchy/current/theme/colors.toml"
+priv const TOKYO: u32 = 0x1a1b26
+priv const LATTE: u32 = 0xeff1f5
+
+priv struct Swaps { tokyo: str, latte: str }
+
+priv fn swaps() -> Swaps needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Swaps { tokyo: fixture("tokyo-night")?, latte: fixture("catppuccin-latte")? }
+}
+
+priv fn swap(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DIR)?
+    std.sys.write_text(FILE, text)?
+}
+
+priv fn themed(choice: Choice) -> Theme { Theme.new(choice, .Some(FILE)) }
+
+test "the default theme follows omarchy and a missing or broken file means plain" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        let t = themed(.Omarchy)
+        let _ = t.tick(0)
+        assert t.palette == Palette.plain(.Dark) && !t.warned
+        swap("mode = \"light\"\nnot toml at all")?
+        let _ = t.tick(S)
+        assert t.palette == Palette.plain(.Dark) && t.warned
+        swap(s.tokyo)?
+        assert t.tick(2 * S) && t.palette.panel == TOKYO && t.palette.dark
+    }
+}
+
+test "a changed colors.toml is picked up on the next poll and not before" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        swap(s.tokyo)?
+        let t = themed(.Omarchy)
+        assert t.tick(0) && t.palette.panel == TOKYO
+        swap(s.latte)?
+        assert !t.tick(400_000_000) && t.palette.panel == TOKYO
+        assert t.tick(1_100_000_000) && t.palette.panel == LATTE && !t.palette.dark
+        assert t.palette.accent == 0x1e66f5u32
+    }
+}
+
+test "an unchanged colors.toml never asks for a new frame" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        swap(s.tokyo)?
+        let t = themed(.Omarchy)
+        assert t.tick(0)
+        for n in 1..6 { assert !t.tick(n * S) }
+        swap(s.latte)?
+        assert t.tick(6 * S)
+    }
+}
+
+test "only a shown omarchy look waits out the grace for a missing file" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        let t = themed(.Omarchy)
+        let _ = t.tick(0)
+        assert t.palette == Palette.plain(.Dark)
+        swap(s.latte)?
+        let _ = t.tick(S)
+        std.sys.Fs.remove_tree(DIR)?
+        let _ = t.tick(2 * S)
+        assert t.palette.panel == LATTE
+        assert !t.tick(2 * S + GRACE_NS - S) && t.palette.panel == LATTE
+        assert t.tick(2 * S + GRACE_NS) && t.palette == Palette.plain(.Dark)
+    }
+}
+
+test "the directory missing during the swap keeps the theme and only a long absence drops it" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        swap(s.latte)?
+        let t = themed(.Omarchy)
+        let _ = t.tick(0)
+        std.sys.Fs.remove_tree(DIR)?
+        for n in 1..4 {
+            let _ = t.tick(n * S)
+            assert t.palette.panel == LATTE
+        }
+        swap(s.tokyo)?
+        assert t.tick(4 * S) && t.palette.panel == TOKYO
+        std.sys.Fs.remove_tree(DIR)?
+        let _ = t.tick(5 * S)
+        assert t.palette.panel == TOKYO
+        assert t.tick(9 * S) && t.palette == Palette.plain(.Dark)
+    }
+}
+
+test "a file that turns malformed falls back and comes back when fixed" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        swap(s.tokyo)?
+        let t = themed(.Omarchy)
+        let _ = t.tick(0)
+        swap(s.tokyo.replace("#7aa2f7", "#zzzzzz"))?
+        assert t.tick(S) && t.palette == Palette.plain(.Dark)
+        swap(s.latte)?
+        assert t.tick(2 * S) && t.palette.panel == LATTE
+    }
+}
+
+test "an explicit choice beats the omarchy file" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        swap(s.latte)?
+        for mode in [Mode.Dark, Mode.Light] {
+            let t = themed(.Fixed(mode))
+            let _ = t.tick(0)
+            assert t.palette == Palette.plain(mode)
+        }
+        let t = themed(.System)
+        let _ = t.tick(0)
+        assert t.palette == Palette.plain(.Dark)
+        let t = themed(.Omarchy)
+        let _ = t.tick(0)
+        assert t.palette.panel == LATTE
+    }
+}
+
+test "the desktop's light or dark setting picks the plain palette and never beats an omarchy file" {
+    let s = provide { std.sys.Host } { swaps()? }
+    provide { std.sys.MemFs } {
+        let t = themed(.Omarchy)
+        t.desktop = .Light
+        let _ = t.tick(0)
+        assert t.palette == Palette.plain(.Light)
+        t.desktop = .Dark
+        assert t.tick(S) && t.palette == Palette.plain(.Dark)
+        swap(s.latte)?
+        assert t.tick(2 * S) && t.palette.panel == LATTE
+    }
+}
+
+test "the dev theme flag takes omarchy, system, dark and light only" {
+    assert Choice.parse("omarchy") == .Some(.Omarchy) && Choice.parse("system") == .Some(.System)
+    assert Choice.parse("dark") == .Some(.Fixed(.Dark)) && Choice.parse("light") == .Some(.Fixed(.Light))
+    assert Choice.parse("solarized").is_none()
+}
+
+priv fn names_a_colour(line: str) -> bool {
+    for word in ["Color.srgb(", "Color.from_rgb(", "Color { r", "0x"] { if line.contains(word) { return true } }
+    false
+}
+
+test "drawing code takes colours from the palette and never names one" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        let hits: Vec<str> = []
+        for entry in std.sys.Fs.list("apps/bramley")? {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+            if entry.name == "theme.blood" || entry.name == "package.blood" { continue }
+            seen += 1
+            for line in std.sys.Fs.read_text("apps/bramley/${entry.name}")?.lines() {
+                if names_a_colour(line) { hits.push("${entry.name}: $line") }
+            }
+        }
+        assert seen >= 8
+        assert hits == []
+    }
+}

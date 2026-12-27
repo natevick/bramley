@@ -1,0 +1,19 @@
+Package {
+    name: "engine"
+    entry: "engine.play.main"
+    deps: [
+        Dep { name: "js", caps: [.Clock, .Env, .Fs, .Random, .Stdio], allow_ffi: true },
+        Dep { name: "net", caps: [.Clock], allow_ffi: true },
+        Dep { name: "drm", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "media" },
+    ]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    test_caps: [.Net, .Process]
+    ffi: Ffi {
+        symbols: ["beng_*"]
+        linux: Link {
+            c_sources: ["c/app.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall"]
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace mpris
+
+priv const OPEN_MS: i32 = 2_000
+priv const LEAVE_MS: i32 = 500
+
+pub enum Note { Show(Shown), Enable(bool), Stop }
+
+pub linear struct Feed { priv notes: std.sync.Sink<Note> }
+
+pub fn feed(notes: std.sync.Channel<Note>) -> Feed { Feed { notes: notes.sink() } }
+
+pub fn Feed.show(f: Feed, shown: Shown) { let _ = f.notes.try_send(.Show(shown.clone())) }
+
+pub fn Feed.enable(f: Feed, on: bool) { let _ = f.notes.try_send(.Enable(on)) }
+
+pub fn Feed.stop(f: Feed) { let _ = f.notes.try_send(.Stop) }
+
+pub fn Feed.close(move f: Feed) {
+    let Feed { notes } = move f
+    std.sync.Sink.release(move notes)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ended { Stopped, NoBus, NameTaken, BusLost }
+
+priv fn Ended.why(e: Ended) -> Option<str> {
+    match e {
+        .Stopped => .None,
+        .NoBus => .Some("there is no session bus"),
+        .NameTaken => .Some("another program already has the name $NAME"),
+        .BusLost => .Some("the session bus went away"),
+    }
+}
+
+priv struct Post { model: Model, latest: Shown, enabled: bool, fresh: bool = false, stopping: bool = false }
+
+priv fn take_notes(mut slot: std.sync.IoSlot, inbox: std.sync.ChanSource<Note>, mut post: Post) {
+    loop {
+        match slot.chan_recv(inbox) {
+            .Ok(.Show(shown)) => {
+                post.latest = shown
+                post.fresh = true
+            }
+            .Ok(.Enable(on)) => { post.enabled = on }
+            .Ok(.Stop) | .Err(.Closed) => {
+                post.stopping = true
+                break
+            }
+            .Err(.Empty) => break,
+        }
+    }
+}
+
+priv fn wanted(post: Post) -> bool { !post.stopping && publishes(post.latest, post.enabled) }
+
+priv fn changes(link: desk.BusLink, rows: Vec<(str, desk.BusValue)>) needs { desk.BusPort } {
+    let _ = link.announce(c"/org/mpris/MediaPlayer2", c"org.freedesktop.DBus.Properties", c"PropertiesChanged", [.Text(PLAYER.clone()), .Dict(rows.clone()), .Texts([])])
+}
+
+priv fn announce(link: desk.BusLink, news: News) needs { desk.BusPort } {
+    if !news.changed.is_empty() { changes(link, news.changed) }
+    if news.seeked is .Some(at) { let _ = link.announce(c"/org/mpris/MediaPlayer2", c"org.mpris.MediaPlayer2.Player", c"Seeked", [.Whole(at)]) }
+}
+
+priv fn answer_all(link: desk.BusLink, m: Model, act: (Wish) -> ()) -> bool needs { desk.BusPort } {
+    let any = false
+    loop {
+        let .Some(request) = link.next() else { break }
+        any = true
+        let wishes: Vec<Wish> = []
+        let given = m.answer(request.call, std.sync.wait_clock_ns(), mut wishes)
+        link.answer(move request, given)
+        for wish in wishes { act(wish) }
+    }
+    any
+}
+
+priv fn wait_on_bus(mut slot: std.sync.IoSlot, inbox: std.sync.ChanSource<Note>, fd: std.os.Fd, unsent: bool) needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let readable = std.sys.Interest.of(.Readable)
+    let source = slot.io(fd.borrow(), if unsent { readable.with(.Writable) } else { readable })?
+    let _ = std.sync.wait_any(mut slot, [source, inbox.source()], .None)?
+    let _ = slot.remove(source)?
+}
+
+priv fn publish(mut slot: std.sync.IoSlot, inbox: std.sync.ChanSource<Note>, mut post: Post, link: desk.BusLink, act: (Wish) -> ()) -> Option<Ended> needs { desk.BusPort, std.sys.Poll } {
+    let _ = post.model.show(post.latest, std.sync.wait_clock_ns())
+    post.fresh = false
+    if !link.claim(c"org.mpris.MediaPlayer2.bramley", OPEN_MS) { return .Some(.NameTaken) }
+    let fd = std.os.from_raw(link.fd())
+    defer { let _ = std.os.into_raw(move fd) }
+    loop {
+        let turn = link.turn()
+        if turn == .Gone { return .Some(.BusLost) }
+        let busy = answer_all(link, post.model, act)
+        take_notes(mut slot, inbox, mut post)
+        if !wanted(post) {
+            changes(link, [("PlaybackStatus", .Text("Stopped")), ("Metadata", .Dict([]))])
+            let _ = link.finish(LEAVE_MS)
+            return if post.stopping { .Some(.Stopped) } else { .None }
+        }
+        if post.fresh {
+            post.fresh = false
+            announce(link, post.model.show(post.latest, std.sync.wait_clock_ns()))
+            continue
+        }
+        if busy { continue }
+        try { wait_on_bus(mut slot, inbox, fd, turn == .Unsent)? } catch {
+            std.sys.IoError { .. } => return .Some(.BusLost),
+            std.tasks.Cancelled { .. } => return .Some(.Stopped),
+        }
+    }
+}
+
+priv fn attend(mut slot: std.sync.IoSlot, inbox: std.sync.ChanSource<Note>, mut post: Post, address: str, act: (Wish) -> ()) -> Ended needs { desk.BusPort, std.sys.Poll } {
+    loop {
+        take_notes(mut slot, inbox, mut post)
+        if post.stopping { return .Stopped }
+        if wanted(post) {
+            let .Some(link) = desk.BusLink.open(address, OPEN_MS) else { return .NoBus }
+            let out = publish(mut slot, inbox, mut post, link, act)
+            desk.BusLink.close(move link)
+            if out is .Some(ended) { return ended }
+            continue
+        }
+        try { let _ = std.sync.wait_any(mut slot, [inbox.source()], .None)? } catch {
+            std.sys.IoError { .. } => return .BusLost,
+            std.tasks.Cancelled { .. } => return .Stopped,
+        }
+    }
+}
+
+pub fn run(notes: std.sync.Channel<Note>, address: Option<str>, enabled: bool, act: (Wish) -> ()) -> Ended needs { desk.BusPort, std.sys.Poll, std.sys.Stdio } {
+    let ended = if address is .Some(at) { notes.with_receiver { rx => on_bus(rx, at, enabled, act) } } else { .NoBus }
+    std.sync.Channel.close(notes)
+    while notes.try_recv() is .Ok(_) {}
+    if ended.why() is .Some(why) { std.sys.Stdio.eprintln("bramley: media keys and desktop players cannot reach Bramley: $why") }
+    ended
+}
+
+priv fn on_bus(rx: std.sync.Receiver<Note>, address: str, enabled: bool, act: (Wish) -> ()) -> Ended needs { desk.BusPort, std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let inbox = slot.chan(rx)
+    let post = Post { model: Model.new(), latest: Shown {}, enabled: enabled }
+    let ended = attend(mut slot, inbox, mut post, address, act)
+    let _ = slot.remove_chan(move inbox)
+    try {
+        std.sync.IoSlot.close(move slot)?
+        ended
+    } catch { std.sys.IoError { .. } => ended }
+}

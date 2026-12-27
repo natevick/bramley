@@ -1,0 +1,14 @@
+Package {
+    name: "bramley_sabotage"
+    entry: "bramley_sabotage.main"
+    deps: [
+        Dep { name: "bramley", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "api", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "desk", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "player", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["bramley_*"], linux: Link { c_sources: ["c/weight.c"], c_flags: ["-std=gnu11", "-O2", "-Wall"] } }
+}

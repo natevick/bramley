@@ -1,0 +1,40 @@
+namespace mcp
+
+priv const SOON: u64 = 60_000_000_000
+
+priv fn run_command(request: desk.Request, state: player.PlayState, takes: bool, banner: Option<player.Banner>) -> (Outcome, Vec<player.Action>) {
+    let applied: Vec<player.Action> = []
+    let out = command(request, std.sync.wait_clock_ns() + SOON, state, { a =>
+        applied.push(a.clone())
+        takes
+    }, { => banner.clone() })
+    (out, applied)
+}
+
+test "a command past its deadline is never applied and reports an error" {
+    provide { std.tasks.Tasks.Deterministic } {
+        std.tasks.sleep(std.time.millis(1))?
+        let applied: u64 = 0
+        let out = command(.Do(.Pause), 0, .Playing, { _ =>
+            applied += 1
+            true
+        }, { => .None })
+        assert out == .Error(desk.LATE) && applied == 0
+    }
+}
+
+test "a command the player refuses says why" {
+    let (signed_out, tried) = run_command(.Do(.PlaySong("1")), .Stopped, false, .Some(.SignInNeeded))
+    assert signed_out == .Refused("sign in needed: nothing was played") && tried == [.PlaySong("1")]
+    let banners: Vec<Option<player.Banner>> = [.None, .Some(.Error("no sound"))]
+    for banner in banners {
+        assert run_command(.Do(.Next), .Stopped, false, banner).0 == .Refused("nothing is playing yet; play a song first")
+    }
+}
+
+test "toggle follows the shown state and only commands reach the player" {
+    assert run_command(.Toggle, .Playing, true, .None) == (.Taken, [player.Action.Pause])
+    assert run_command(.Toggle, .Paused, true, .None) == (.Taken, [player.Action.Play])
+    for asked in [desk.Request.Show, .Now, .SignIn, .SignOut, .Agent, .Go(.Home), .Scroll(.End)] { assert run_command(asked, .Playing, true, .None) == (.Taken, []) }
+    for asked in [desk.Request.Search("q"), .Library(.Playlists)] { assert run_command(asked, .Playing, true, .None) == (.Error("API requests run on the API worker"), []) }
+}

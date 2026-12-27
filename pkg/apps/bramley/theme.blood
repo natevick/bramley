@@ -1,0 +1,257 @@
+namespace bramley
+
+pub const POLL_NS: u64 = 1_000_000_000
+pub const GRACE_NS: u64 = 3_000_000_000
+pub const ON_BANNER: u32 = 0xffffff
+
+priv const WHITE: u32 = 0xffffff
+priv const BLACK: u32 = 0x000000
+priv const TEXT_MIN: f32 = 4.5
+priv const WEAK_MIN: f32 = 3.0
+priv const FOCUS_MIN: f32 = 3.0
+priv const MAX_COLORS_FILE: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Dark, Light }
+
+@derive(Copy, Eq, Show)
+pub enum Choice { Omarchy, System, Fixed(Mode) }
+
+pub fn Choice.parse(name: str) -> Option<Choice> {
+    match name {
+        "omarchy" => .Some(.Omarchy),
+        "system" => .Some(.System),
+        "dark" => .Some(.Fixed(.Dark)),
+        "light" => .Some(.Fixed(.Light)),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub dark: bool
+    pub panel: u32
+    pub sidebar: u32
+    pub extreme: u32
+    pub inactive: u32
+    pub hover: u32
+    pub accent: u32
+    pub border: u32
+    pub text: u32
+    pub strong: u32
+    pub weak: u32
+    pub alert: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Inks { pub inactive: u32, pub hovered: u32, pub active: u32, pub selected: u32 }
+
+priv fn channel(rgb: u32, shift: u32) -> f32 { ((rgb >> shift) & 255).to_f32() }
+
+priv fn linear(v: f32) -> f32 {
+    let s = v / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn luminance(rgb: u32) -> f32 {
+    0.2126 * linear(channel(rgb, 16)) + 0.7152 * linear(channel(rgb, 8)) + 0.0722 * linear(channel(rgb, 0))
+}
+
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+pub fn lerp(from: u32, to: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let mixed = channel(from, shift) * (1.0 - t) + channel(to, shift) * t
+        out = out | (std.f32.to_u32_sat(std.f32.floor(mixed + 0.5)) << shift)
+    }
+    out
+}
+
+priv fn clears(color: u32, against: [u32], floor: f32) -> bool {
+    for bg in against { if contrast(color, bg) < floor { return false } }
+    true
+}
+
+priv fn fit(color: u32, against: [u32], floor: f32) -> u32 {
+    let sum: f32 = 0.0
+    for bg in against { sum += luminance(bg) }
+    let pole = if sum / against.len().to_f32() < 0.179 { WHITE } else { BLACK }
+    for step in 0..20 {
+        let c = lerp(color, pole, step.to_f32() / 20.0)
+        if clears(c, against, floor) { return c }
+    }
+    pole
+}
+
+priv fn on_fill(fill: u32) -> u32 { if contrast(WHITE, fill) >= contrast(BLACK, fill) { WHITE } else { BLACK } }
+
+priv fn hex_color(value: str) -> Option<u32> {
+    if value.len() != 7 || value.byte(0) != '#' { return .None }
+    let rgb: u32 = 0
+    for i in 1..7 {
+        let b = value.byte(i)
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        rgb = rgb * 16 + digit.to_u32()
+    }
+    .Some(rgb)
+}
+
+priv fn entries(text: str) -> Option<Vec<(str, str)>> {
+    let found: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Ok(at) = (try line.find("=")) else { return .None }
+        let value = line[at + 1..].trim()
+        if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return .None }
+        found.push((line[..at].trim().clone(), value[1..value.len() - 1].clone()))
+    }
+    .Some(move found)
+}
+
+priv fn entry(found: [(str, str)], key: str) -> Option<str> {
+    let last: Option<str> = .None
+    for (name, value) in found { if name == key { last = .Some(value.clone()) } }
+    last
+}
+
+priv fn role(found: [(str, str)], key: str) -> Option<u32> {
+    if entry(found, key) is .Some(value) { hex_color(value) } else { .None }
+}
+
+pub fn Palette.plain(mode: Mode) -> Palette {
+    let p = match mode {
+        .Dark => Palette {
+            dark: true, panel: 0x1b1b1b, sidebar: 0x1b1b1b, extreme: 0x0a0a0a, inactive: 0x3c3c3c, hover: 0x464646,
+            accent: 0x005c80, border: 0x3c3c3c, text: 0x8c8c8c, strong: WHITE, weak: 0, alert: 0xfa2d48,
+        },
+        .Light => Palette {
+            dark: false, panel: 0xf8f8f8, sidebar: 0xf8f8f8, extreme: WHITE, inactive: 0xe6e6e6, hover: 0xdcdcdc,
+            accent: 0x90d1ff, border: 0xbebebe, text: 0x505050, strong: BLACK, weak: 0, alert: 0xfa2d48,
+        },
+    }
+    Palette { weak: lerp(p.text, p.panel, 0.4), ..p }.fitted()
+}
+
+pub fn Palette.omarchy(text: str) -> Option<Palette> {
+    let .Some(found) = entries(text) else { return .None }
+    let dark = match entry(found, "mode") ?? "" {
+        "dark" => true,
+        "light" => false,
+        _ => return .None,
+    }
+    let .Some(panel) = role(found, "background") else { return .None }
+    let .Some(sidebar) = role(found, "dark_background") else { return .None }
+    let .Some(extreme) = role(found, "darker_background") else { return .None }
+    let .Some(inactive) = role(found, "lighter_background") else { return .None }
+    let .Some(hover) = role(found, "selection") else { return .None }
+    let .Some(accent) = role(found, "accent") else { return .None }
+    let .Some(border) = role(found, "muted") else { return .None }
+    let .Some(ink) = role(found, "foreground") else { return .None }
+    let .Some(strong) = role(found, "bright_foreground") else { return .None }
+    let .Some(weak) = role(found, "dark_foreground") else { return .None }
+    let .Some(alert) = role(found, "red") else { return .None }
+    .Some(Palette { dark, panel, sidebar, extreme, inactive, hover, accent, border, text: ink, strong, weak, alert }.fitted())
+}
+
+pub fn Palette.surfaces(p: Palette) -> Vec<u32> { [p.panel, p.sidebar, p.extreme] }
+
+priv fn Palette.fitted(p: Palette) -> Palette {
+    let against = p.surfaces()
+    Palette { text: fit(p.text, against, TEXT_MIN), strong: fit(p.strong, against, TEXT_MIN), weak: fit(p.weak, against, WEAK_MIN), ..p }
+}
+
+pub fn Palette.banner(p: Palette) -> u32 { fit(p.alert, [ON_BANNER], TEXT_MIN) }
+
+pub fn Palette.notice(p: Palette) -> u32 { fit(p.alert, [p.panel], TEXT_MIN) }
+
+pub fn Palette.focus(p: Palette) -> u32 { fit(p.accent, p.surfaces(), FOCUS_MIN) }
+
+pub fn Palette.placeholder(p: Palette) -> u32 { lerp(p.panel, p.text, 0.15) }
+
+pub fn Palette.inks(p: Palette) -> Inks {
+    Inks {
+        inactive: fit(p.text, [p.inactive], TEXT_MIN)
+        hovered: fit(p.strong, [p.hover], TEXT_MIN)
+        active: fit(p.accent, [p.strong], TEXT_MIN)
+        selected: on_fill(p.accent)
+    }
+}
+
+pub fn Palette.mode(p: Palette) -> Mode { if p.dark { .Dark } else { .Light } }
+
+pub fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+@derive(Copy)
+priv enum Read { Found(Palette), Missing, Malformed }
+
+pub fn colors_file(state_home: Option<str>, home: Option<str>) -> Option<str> {
+    let tail = "omarchy/current/theme/colors.toml"
+    if state_home is .Some(dir) && dir.starts_with("/") { return .Some(std.path.join(dir, tail)) }
+    let .Some(dir) = home else { return .None }
+    .Some(std.path.join(dir, ".local/state/$tail"))
+}
+
+pub struct Theme {
+    pub palette: Palette
+    pub desktop: Mode = .Dark
+    pub warned: bool = false
+    priv choice: Choice
+    priv file: Option<str>
+    priv started: bool = false
+    priv omarchy: bool = false
+    priv next: u64 = 0
+    priv gone: Option<u64> = .None
+}
+
+pub fn Theme.new(choice: Choice, file: Option<str>) -> Theme {
+    let start = if choice is .Fixed(mode) { mode } else { Mode.Dark }
+    Theme { palette: Palette.plain(start), choice, file: if choice is .Omarchy { file.clone() } else { .None } }
+}
+
+priv fn Theme.read(t: Theme) -> Read needs { std.sys.Fs } {
+    let .Some(file) = t.file else { return .Missing }
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Missing } else { .Malformed },
+        std.Malformed { .. } => return .Malformed,
+    }
+    if text.len() > MAX_COLORS_FILE { return .Malformed }
+    if Palette.omarchy(text) is .Some(p) { .Found(p) } else { .Malformed }
+}
+
+pub fn Theme.due(t: Theme) -> Option<u64> { if t.file.is_some() { .Some(t.next) } else { .None } }
+
+pub fn Theme.tick(mut t: Theme, now: u64) -> bool needs { std.sys.Fs } {
+    if t.started && now < t.next { return false }
+    t.next = now + POLL_NS
+    let plain = Palette.plain(if t.choice is .Fixed(mode) { mode } else { t.desktop })
+    let before = t.palette
+    let first = !t.started
+    t.started = true
+    match t.read() {
+        .Found(p) => {
+            t.gone = .None
+            t.warned = false
+            t.omarchy = true
+            t.palette = p
+        }
+        .Missing => {
+            let since = t.gone ?? now
+            t.gone = .Some(since)
+            if !t.omarchy || now - since >= GRACE_NS {
+                t.omarchy = false
+                t.palette = plain
+            }
+        }
+        .Malformed => {
+            t.warned = true
+            t.omarchy = false
+            t.palette = plain
+        }
+    }
+    first || t.palette != before
+}

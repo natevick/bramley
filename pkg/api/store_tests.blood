@@ -1,0 +1,196 @@
+namespace api
+
+priv const HOUR: i64 = 3600
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn backdate(path: str, seconds: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let then = std.time.Timestamp { ns: std.sys.Clock.wall().ns - seconds * 1_000_000_000 }
+    std.sys.Fs.set_times(path, .Omit, .At(then))?
+}
+
+priv fn bytes_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(dir)? { total += std.sys.Fs.stat(std.path.join(dir, entry.name))?.len }
+    total
+}
+
+priv fn tick() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(15)) }
+
+priv fn hundred() -> Vec<u8> { std.Vec.filled(100, 0u8) }
+
+test "the cache directory is private and its files are 0600" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-modes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.join("above/bramley")?
+        std.sys.Fs.make_dir_all(root)?
+        assert mode_of(root)? != 0o700
+        let s = Store.open(root, "art", 1_048_576)?
+        defer Store.close(move s)
+        s.put(["x"], "bytes", s.epoch())
+        assert mode_of(root)? == 0o700 && mode_of(std.path.join(root, "art"))? == 0o700
+        assert mode_of(entry_path(s, ["x"]))? == 0o600
+        std.sys.write_text(t.join("loose")?, "old")?
+        write_private(t.join("loose")?, "new")?
+        assert mode_of(t.join("loose")?)? == 0o600 && std.sys.Fs.read_text(t.join("loose")?)? == "new"
+    }
+}
+
+test "eviction keeps the total under the cap and drops the least recently used" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-evict")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "art", 300)?
+        defer Store.close(move s)
+        for name in ["a", "b", "c"] {
+            s.put([name], hundred(), s.epoch())
+            tick()
+        }
+        assert s.get(["a"]).is_some()
+        tick()
+        s.put(["d"], hundred(), s.epoch())
+        for gone in ["b", "c"] { assert s.get([gone]) == .None }
+        for kept in ["a", "d"] { assert s.get([kept]).is_some() }
+        assert bytes_in(t.join("art")?)? <= 270
+    }
+}
+
+test "a reopened store trims an oversized directory on its first write" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-reopen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let big = Store.open(t.path(), "art", 1_048_576)?
+        for n in 0u64..10 {
+            let name = "$n"
+            big.put([name], hundred(), big.epoch())
+        }
+        Store.close(move big)
+        assert bytes_in(t.join("art")?)? == 1000
+        let small = Store.open(t.path(), "art", 500)?
+        defer Store.close(move small)
+        small.put(["new"], hundred(), small.epoch())
+        assert bytes_in(t.join("art")?)? <= 450
+    }
+}
+
+test "a wipe empties the store and drops a write begun before it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-wipe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", 1_048_576)?
+        defer Store.close(move s)
+        let before = s.epoch()
+        s.put(["kept"], "library data", before)
+        std.sys.write_text(t.join("api/left.partial")?, "library data")?
+        assert bytes_in(t.join("api")?)? == 24
+        s.wipe()?
+        assert bytes_in(t.join("api")?)? == 0
+        s.put(["in flight"], "library data", before)
+        assert s.get(["in flight"]) == .None
+        s.put(["after"], "library data", s.epoch())
+        assert s.get(["after"]).is_some()
+    }
+}
+
+priv layer StuckFs: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}
+
+test "a wipe that leaves a file behind fails, and one with nothing to delete does not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-stuck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", 1_048_576)?
+        defer Store.close(move s)
+        let before = s.epoch()
+        s.put(["k"], "library data", before)
+        provide { StuckFs } {
+            let stuck: Result<(), std.sys.IoError> = try s.wipe()
+            assert stuck.is_err() && s.epoch() != before
+        }
+        s.wipe()?
+        std.sys.Fs.remove_tree(t.join("api")?)?
+        s.wipe()?
+    }
+}
+
+test "the home grid is account scoped, wiped and never keeps a bad id or a stale write" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-home")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", 1_048_576)?
+        defer Store.close(move s)
+        let grid = [HomeCell { id: id.clone(), art: "$id/{w}x{h}.jpg" } for id in ["l.1", "l.2", "../x"]]
+        s.remember_home("alice", grid, s.epoch())
+        let .Some(kept) = s.home("alice") else { return std.r#test.fail_msg("the grid was not kept") }
+        assert [cell.id.clone() for cell in kept] == ["l.1", "l.2"] && kept[0].art == "l.1/{w}x{h}.jpg"
+        assert s.counts().home_hits == 1
+        assert s.home("bob") == .None
+        s.remember_home("alice", [], s.epoch())
+        assert s.home("alice") == .None
+        let before = s.epoch()
+        let file = entry_path(s, ["home", digest(["alice"])])
+        for corrupt in ["{", "[[\"l.1\"]]", "[1]"] {
+            std.sys.write_text(file, corrupt)?
+            assert s.home("alice") == .None
+        }
+        s.remember_home("alice", grid, before)
+        assert s.home("alice").is_some()
+        s.wipe()?
+        assert s.home("alice") == .None
+        s.remember_home("alice", grid, before)
+        assert s.home("alice") == .None
+    }
+}
+
+test "age is the time since the fetch and a read does not reset it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-age")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", 1_048_576)?
+        defer Store.close(move s)
+        let two_hours: u64 = 7_200_000_000_000
+        assert s.age(["k"]) == .None
+        s.put(["k"], "x", s.epoch())
+        backdate(entry_path(s, ["k"]), 2 * HOUR)?
+        assert (s.age(["k"]) ?? 0) >= two_hours
+        assert s.get(["k"]).is_some() && s.peek(["k"]).is_some()
+        assert (s.age(["k"]) ?? 0) >= two_hours
+        std.sys.Fs.set_times(entry_path(s, ["k"]), .Omit, .At(std.time.Timestamp { ns: -9_000_000_000_000_000_000 }))?
+        assert (s.age(["k"]) ?? 0) >= two_hours
+        s.put(["k"], "y", s.epoch())
+        assert (s.age(["k"]) ?? two_hours) < 60_000_000_000
+    }
+}
+
+test "a writer never shares a temp file with another process" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("api-temp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", 1_048_576)?
+        defer Store.close(move s)
+        let shared = t.join("s")?
+        for path in [entry_path(s, ["k"]), shared.clone()] { std.sys.write_text("$path.partial", "half")? }
+        s.put(["k"], "whole", s.epoch())
+        write_private(shared, "whole")?
+        assert std.sys.Fs.read_text(entry_path(s, ["k"]))? == "whole" && std.sys.Fs.read_text(shared)? == "whole"
+        for path in [entry_path(s, ["k"]), shared.clone()] { assert std.sys.Fs.read_text("$path.partial")? == "half" }
+        assert std.sys.Fs.list(t.path())?.len() == 3 && std.sys.Fs.list(t.join("api")?)?.len() == 2
+    }
+}
+
+test "the cache directory follows XDG_CACHE_HOME, then HOME" {
+    provide { std.sys.Env.Test } {
+        assert cache_dir() == .None
+        std.sys.Env.Test.set("HOME", "/home/a")
+        assert cache_dir() == .Some("/home/a/.cache/bramley")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "relative")
+        assert cache_dir() == .Some("/home/a/.cache/bramley")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/x")
+        assert cache_dir() == .Some("/x/bramley")
+    }
+}

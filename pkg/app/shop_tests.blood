@@ -1,0 +1,185 @@
+namespace app
+
+priv const SHOP: str = "http://shop.test:80"
+priv const DEVELOPER: str = "dev-token-fixture-0123456789"
+priv const USER: str = "user-token-fixture-9876543210"
+
+@derive(Copy)
+pub struct Serve {
+    me: u16 = 200
+    blips: u64 = 0
+    renewed: bool = false
+    chart: u16 = 200
+    chart_fails: u64 = 1_000_000
+    big: bool = false
+    redirect: bool = false
+    bad_albums: bool = false
+    albums: u64 = 50
+    listening: bool = false
+    token_fails: u64 = 0
+    published: u64 = 0
+    together: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Seen { path: str, auth: str, user: str }
+
+priv struct ShopState { serve: Serve, seen: Vec<Seen> = [], side: u32 = 0, picture: Vec<u8> = [], held: bool = false, waiting: bool = false, open: u64 = 0, peak: u64 = 0 }
+
+pub shareable service Shop {
+    fn serve(how: Serve)
+    fn seen() -> Vec<Seen>
+    fn peak() -> u64
+    fn hold()
+    fn release()
+    fn await_library()
+}
+
+priv fn header_of(r: api.Request, name: str) -> str {
+    for h in r.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+priv fn reply(status: u16, body: str) -> api.Response { api.Response { status, headers: [], body: std.bytes.of_str(body) } }
+
+priv fn shelved(id: str) -> str {
+    "{\"id\":\"$id\",\"type\":\"library-albums\",\"attributes\":{\"artwork\":{\"url\":\"$SHOP/art/${id[2..]}/{w}x{h}bb.jpg\"}}}"
+}
+
+priv fn bare(id: str, kind: str) -> str { "{\"id\":\"$id\",\"type\":\"$kind\"}" }
+
+priv fn relating(name: str, found: str) -> str { "{\"relationships\":{\"$name\":{\"data\":[$found]}}}" }
+
+priv fn listening(path: str) -> str {
+    let rows: Vec<str> = []
+    if path.contains("music-summaries") {
+        let album = relating("album", bare("c1005", "albums"))
+        let songs = "${relating("song", bare("7", "songs"))},${relating("song", bare("8", "songs"))}"
+        return "{\"data\":[{\"views\":{\"top-albums\":{\"data\":[$album]},\"top-songs\":{\"data\":[$songs]}}}]}"
+    }
+    if path.contains("/zz/songs?") {
+        rows = [relating("albums", bare("c1003", "albums")), relating("albums", bare("c1005", "albums"))]
+    } else if path.contains("/zz/albums?") {
+        for id in path.split("ids=")[1].split(",") {
+            let owned = if id == "c1009" { "" } else { shelved("l.${id[1..]}") }
+            rows.push("{\"id\":\"$id\",\"relationships\":{\"library\":{\"data\":[$owned]}}}")
+        }
+    } else if path.contains("/history/") {
+        rows = [shelved("l.1001"), bare("c1009", "albums")]
+    } else if path.contains("/recent/") {
+        rows = [bare("c1002", "albums"), bare("p.1", "library-playlists")]
+    } else {
+        rows = [shelved("l.1049")]
+    }
+    "{\"data\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn shelf(serve: Serve) -> str {
+    let rows: Vec<str> = []
+    for i in 0..serve.albums {
+        if i == 4 && serve.bad_albums {
+            rows.push(r#"{"id":"l.1004","attributes":{}}"#)
+            continue
+        }
+        let name = if i == 7 && serve.big { "7big" } else { "$i" }
+        let size = if i == 3 && serve.bad_albums { "{w}x{h}{c}.jpg" } else { "{w}x{h}bb.jpg" }
+        rows.push("{\"id\":\"l.${1000 + i}\",\"attributes\":{\"artwork\":{\"url\":\"$SHOP/art/$name/$size\"}}}")
+    }
+    "{\"data\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn count_of(seen: [Seen], start: str) -> u64 {
+    let n: u64 = 0
+    for s in seen { if s.path.starts_with(start) { n += 1 } }
+    n
+}
+
+priv fn answer(mut st: ShopState, request: api.Request) -> api.Response fails { api.HttpError } {
+    let how = st.serve
+    if !request.url.starts_with(SHOP) { fail .Transport("asked outside the shop") }
+    let path = request.url[SHOP.len()..].clone()
+    let auth = header_of(request, "authorization")
+    st.seen.push(Seen { path: path.clone(), auth: auth.clone(), user: header_of(request, "music-user-token") })
+    if path == STOREFRONT {
+        if how.me == 0 { fail .Transport("reset") }
+        let status: u16 = if how.renewed && auth == "Bearer renewed-token" { 200 } else if count_of(st.seen, STOREFRONT) <= how.blips { 403 } else { how.me }
+        return reply(status, r#"{"data":[{"id":"zz"}]}"#)
+    }
+    if path == "/developer-token.json" {
+        if count_of(st.seen, path) <= how.token_fails { return reply(500, "") }
+        return reply(200, published_as(if how.published == 1 { "renewed-token" } else { DEVELOPER }, 180))
+    }
+    if path.starts_with("/v1/me/library/albums?") {
+        let status = if count_of(st.seen, "/v1/me/library/albums?") > how.chart_fails { 200 } else { how.chart }
+        if status == 200 { return reply(200, shelf(how)) }
+        let refusal = reply(status, "{\"errors\":[{\"detail\":\"rejected $DEVELOPER\"}]}")
+        if status == 429 { refusal.headers.push(api.Header { name: "retry-after", value: "45" }) }
+        return refusal
+    }
+    if how.listening && path.starts_with("/v1/") { return reply(200, listening(path)) }
+    if how.redirect && path.starts_with("/art/9/") {
+        return api.Response { status: 302, headers: [api.Header { name: "location", value: "$SHOP/elsewhere/9.jpg" }], body: [] }
+    }
+    if path.starts_with("/art/") {
+        let parts = path.split("/")
+        let asked = std.num.parse_u32(parts[parts.len() - 1].split("x")[0]) ?? 0
+        let side = if path.contains("big/") { asked * 3 } else { asked }
+        if st.side != side {
+            st.side = side
+            st.picture = picture(side)
+        }
+        return api.Response { status: 200, headers: [], body: st.picture.clone() }
+    }
+    reply(404, "")
+}
+
+pub layer Shop.Open: Shop, api.Http, api.Hooks, desk.Keyring {
+    let state: Shared<Mutex<ShopState>> = Shared.new_mutex<ShopState>(ShopState { serve: Serve {} })
+    let changed: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move changed)
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } {
+        let want = Shared.with_mutex(state, { st =>
+            let ranking = request.url.contains("/me/") && !request.url.contains(STOREFRONT)
+            if ranking { st.open += 1 }
+            st.peak = std.num.max(st.peak, st.open)
+            if ranking { st.serve.together } else { 0 }
+        })
+        changed.notify_all()
+        let until = std.sync.wait_clock_ns() + 5_000_000_000
+        while Shared.with_mutex(state, { st => st.peak < want }) && std.sync.wait_clock_ns() < until { let _ = changed.wait_timeout(10_000_000) }
+        while request.url.contains(LIBRARY_ALBUMS) && Shared.with_mutex(state, { st => st.held }) {
+            Shared.with_mutex(state, { st => st.waiting = true })
+            changed.notify_all()
+            let _ = changed.wait_timeout(10_000_000)
+        }
+        let got = Shared.with_mutex(state, { st =>
+            if want > 0 { st.open -= 1 }
+            try answer(mut st, request)
+        })
+        match move got {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+    fn tokens() -> api.Tokens fails { api.NoTokens } { api.Tokens { developer: DEVELOPER, user: .Some(USER) } }
+    fn open() -> Option<bool> { .Some(false) }
+    fn read(_service: str) -> Option<std.Redacted<str>> fails { desk.KeyringError } { .None }
+    fn write(_service: str, _secret: std.Redacted<str>) fails { desk.KeyringError } {}
+    fn delete(_service: str) fails { desk.KeyringError } {}
+    fn locked() -> bool { false }
+    fn serve(how: Serve) { Shared.with_mutex(state, { st => st = ShopState { serve: how } }) }
+    fn seen() -> Vec<Seen> { Shared.with_mutex(state, { st => st.seen.clone() }) }
+    fn peak() -> u64 { Shared.with_mutex(state, { st => st.peak }) }
+    fn hold() { Shared.with_mutex(state, { st => st.held = true }) }
+    fn release() {
+        Shared.with_mutex(state, { st => st.held = false })
+        changed.notify_all()
+    }
+    fn await_library() { while !Shared.with_mutex(state, { st => st.waiting }) { let _ = changed.wait_timeout(10_000_000) } }
+}
+
+priv fn published_as(token: str, days: u64) -> str { "{\"token\":\"$token\",\"exp\":${days * 86_400}}" }
+
+priv fn paths() -> Vec<str> needs { Shop } { [s.path.clone() for s in Shop.seen()] }
+priv fn asks(start: str) -> u64 needs { Shop } { count_of(Shop.seen(), start) }
+priv fn rankings() -> u64 needs { Shop } { Shop.seen().len() - asks("/art/") }

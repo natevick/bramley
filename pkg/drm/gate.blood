@@ -1,0 +1,289 @@
+namespace drm.gate
+
+priv const LICENSE_URL: str = "https://proxy.uat.widevine.com/proxy?video_id=2015_tears&provider=widevine_test"
+priv const USAGE: str = "usage: gate --server ADDRESS --sink NAME --cdm FILE --playlist FILE [--seconds N] [--sabotage-skip-decrypt | --sabotage-refuse-license]"
+priv const CENC: u32 = 0
+priv const LICENSE_REQUEST: u32 = 0
+priv const USABLE: u32 = 0
+priv const AHEAD_SECS: u64 = 5
+priv const WAIT_MS: u64 = 10_000
+priv const MAX_BODY: u64 = 8 * 1024 * 1024
+priv const NEEDED_SECS: f64 = 30.0
+
+@derive(Eq, Show)
+pub struct Error { text: str }
+
+priv fn request(move r: net.Request, wanted: u64) -> Vec<u8> needs { net.Curl, std.sys.Clock } fails { Error } {
+    let client = net.Client.new(net.Options { https_only: true, max_body_bytes: MAX_BODY })
+    let got = client.perform(move r)
+    net.Client.free(move client)
+    if got.error is .Some(text) { fail Error { text: text.clone() } }
+    if got.status != wanted { fail Error { text: "HTTP ${got.status}, wanted $wanted" } }
+    let net.Response { body, .. } = move got
+    body
+}
+
+pub fn get_range(r: drm.Range) -> Vec<u8> needs { net.Curl, std.sys.Clock } fails { Error } {
+    let body = request(net.Request { url: r.url.clone(), headers: [net.Header { name: "Range", value: "bytes=${r.header()}" }] }, 206)?
+    if body.len() != r.len { fail Error { text: "asked for ${r.len} bytes and got ${body.len()}" } }
+    body
+}
+
+pub fn post(url: str, bytes: Vec<u8>) -> Vec<u8> needs { net.Curl, std.sys.Clock } fails { Error } {
+    request(net.Request { method: "POST", url: url.clone(), body: .Some(bytes.clone()) }, 200)?
+}
+
+@derive(Copy, Eq)
+priv enum Sabotage { None, SkipDecrypt, RefuseLicense }
+
+priv struct Options { server: str, sink: str, cdm: str, playlist: str, seconds: f64, sabotage: Sabotage }
+
+priv struct Tally {
+    samples: u64 = 0
+    protected: u64 = 0
+    decrypted: u64 = 0
+    no_key: u64 = 0
+    decrypt_failed: u64 = 0
+    decoded: u64 = 0
+    written: u64 = 0
+    pss_kib: Vec<u64> = []
+}
+
+priv struct Track { init: media.TrackInit, protection: media.Protection, config: media.AacConfig }
+
+priv fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options { server: "", sink: "", cdm: "", playlist: "", seconds: 45.0, sabotage: .None }
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at].clone()
+        at += 1
+        if flag == "--sabotage-skip-decrypt" {
+            o.sabotage = .SkipDecrypt
+            continue
+        }
+        if flag == "--sabotage-refuse-license" {
+            o.sabotage = .RefuseLicense
+            continue
+        }
+        if at == args.len() { return .None }
+        let value = args[at].clone()
+        at += 1
+        match flag {
+            "--server" => o.server = value
+            "--sink" => o.sink = value
+            "--cdm" => o.cdm = value
+            "--playlist" => o.playlist = value
+            "--seconds" => o.seconds = std.num.parse_f64(value) ?? 0.0
+            _ => { return .None }
+        }
+    }
+    if o.server.is_empty() || o.sink.is_empty() || o.cdm.is_empty() || o.playlist.is_empty() || o.seconds <= 0.0 { return .None }
+    .Some(o)
+}
+
+priv fn pss_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") ?? ""
+    for line in text.lines() {
+        if line.starts_with("Pss:") { return std.num.parse_u64(line.replace("Pss:", "").replace("kB", "").trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn wait_for<T>(mut w: drm.Widevine, what: str, pick: drm.CdmEvent -> Option<T> from { pick }) -> T needs { drm.Cdm, std.sys.Clock } fails { Error } {
+    for _ in 0..WAIT_MS / 10 {
+        for e in w.poll() {
+            if e is .Reject { message, system_code, .. } { fail Error { text: "the CDM refused: $message ($system_code)" } }
+            if pick(e) is .Some(v) { return v }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail Error { text: "the CDM did not answer: $what" }
+}
+
+priv fn has_usable(keys: Vec<drm.KeyState>, kid: [u8]) -> bool {
+    for k in keys {
+        if k.status == USABLE && k.kid.view_of().eq(kid) { return true }
+    }
+    false
+}
+
+priv fn license(mut w: drm.Widevine, pssh: [u8], kid: [u8], refuse: bool) -> bool needs { drm.Cdm, net.Curl, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    w.create_session(1, CENC, pssh)
+    let (sid, body) = wait_for<(str, Vec<u8>)>(mut w, "a license request", { e =>
+        if e is .Message { sid, kind, body } && kind == LICENSE_REQUEST { .Some((sid.clone(), body.clone())) } else { .None }
+    })?
+    std.sys.Stdio.write_out("INFO license request ${body.len()} bytes\n")?
+    if refuse {
+        std.sys.Stdio.write_out("SABOTAGE the license request is refused and the CDM gets no license\n")?
+        return false
+    }
+    let answer = post(LICENSE_URL, body)?
+    std.sys.Stdio.write_out("INFO license ${answer.len()} bytes\n")?
+    w.update_session(2, sid, answer)
+    wait_for<bool>(mut w, "key status", { e =>
+        if e is .Keys { keys, .. } { .Some(has_usable(keys, kid)) } else { .None }
+    })?
+}
+
+priv fn read_track(b: [u8]) -> Track fails { Error } {
+    let .Some(moov) = media.find(b, 0, b.len(), ["moov"]) else { fail Error { text: "no moov box" } }
+    let init = media.parse_init(b, moov) catch { e => fail Error { text: "init segment: $e" } }
+    let .Some(protection) = init.protection.clone() else { fail Error { text: "the stream is not protected" } }
+    let d = media.Decoder.new(init.asc) catch { e => fail Error { text: "AudioSpecificConfig: $e" } }
+    Track { init, protection, config: d.config() }
+}
+
+priv fn read_samples(b: [u8], init: media.TrackInit) -> Vec<media.Sample> fails { Error } {
+    let budget = b.len()
+    let out: Vec<media.Sample> = []
+    for x in media.boxes(b, 0, b.len()) {
+        if x.is_type("moof") {
+            let more = media.parse_fragment(b, x, init, mut budget) catch { e => fail Error { text: "segment: $e" } }
+            out.append_move(move more)
+        }
+    }
+    out
+}
+
+priv fn to_pcm(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(samples.len())
+    for x in samples { out.push(std.num.clamp(std.f32.round(x * 32768.0), -32768.0, 32767.0).to_i16()) }
+    out
+}
+
+priv fn check_output(o: drm.Output) fails { Error } {
+    if o.failed() { fail Error { text: "the audio output failed" } }
+}
+
+priv fn play_segment(
+    b: [u8], track: Track, mut w: drm.Widevine, mut d: media.Decoder, o: drm.Output, mut t: Tally, mut content: drm.Meter, sabotage: Sabotage,
+) needs { drm.Cdm, drm.Pulse, std.sys.Clock } fails { Error } {
+    let clear: Vec<u8> = []
+    let pcm: Vec<f32> = []
+    let rate = track.config.sample_rate
+    for s in read_samples(b, track.init)? {
+        t.samples += 1
+        let pts_us = media.ticks_to_us(s.dts, track.init.timescale)
+        if s.enc is .Some(_) { t.protected += 1 }
+        if s.enc is .Some(enc) && sabotage != .SkipDecrypt {
+            let sample = drm.EncryptedSample {
+                cbcs: track.protection.scheme == "cbcs", crypt: track.protection.crypt, skip: track.protection.skip
+                data: s.data.clone(), kid: track.protection.kid.clone(), iv: enc.iv.clone(), subsamples: enc.subsamples.clone(), pts_us
+            }
+            match w.decrypt(sample, mut clear) {
+                .Done => t.decrypted += 1
+                .NoKey => t.no_key += 1
+                .Failed(_) => t.decrypt_failed += 1
+            }
+        } else {
+            clear = s.data.clone()
+        }
+        let frames = d.decode(clear, mut pcm) ?? 0
+        if frames == 0 { continue }
+        t.decoded += 1
+        t.written += frames
+        let samples = to_pcm(pcm)
+        for x in samples { content.push([x.to_f32() / 32768.0]) }
+        o.write(pts_us, rate, track.config.channels, move samples)
+        while t.written > o.played_frames() + AHEAD_SECS * rate.to_u64() {
+            check_output(o)?
+            let _ = w.poll()
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}
+
+priv fn finish(o: drm.Output) needs { drm.Pulse, std.sys.Clock } fails { Error } {
+    o.drain()
+    for _ in 0..(AHEAD_SECS + 10) * 50 {
+        check_output(o)?
+        if o.drained() { return }
+        std.time.sleep(std.time.millis(20))
+    }
+    fail Error { text: "the server never confirmed the drain" }
+}
+
+priv fn stream(a: Options, mut w: drm.Widevine, o: drm.Output) -> u64 needs { drm.Cdm, drm.Pulse, net.Curl, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(a.playlist) catch {
+        std.sys.IoError { .. } => fail Error { text: "cannot read ${a.playlist}" }
+        std.Malformed { .. } => fail Error { text: "the playlist is not UTF-8" }
+    }
+    let list = drm.parse_playlist(text) catch { e => fail Error { text: "playlist: $e" } }
+    let track = read_track(get_range(list.init)?)?
+    let rate = track.config.sample_rate
+    std.sys.Stdio.write_out("INFO ${track.protection.scheme} ${track.protection.crypt}:${track.protection.skip}, ${track.init.codec}, $rate Hz, ${track.config.channels} channels\n")?
+    let started = wait_for<bool>(mut w, "initialized", { e => if e is .Initialized(ok) { .Some(ok) } else { .None } })?
+    if !started { fail Error { text: "the CDM did not initialize" } }
+    std.sys.Stdio.write_out("INFO Widevine CDM ${w.version()}\n")?
+    let usable = license(mut w, list.pssh, track.protection.kid, a.sabotage == .RefuseLicense)?
+    if a.sabotage == .SkipDecrypt { std.sys.Stdio.write_out("SABOTAGE samples go to the decoder without being decrypted\n")? }
+    let d = media.Decoder.new(track.init.asc) catch { e => fail Error { text: "AudioSpecificConfig: $e" } }
+    let t = Tally {}
+    let content = drm.Meter.new(rate.to_u64(), track.config.channels)
+    let queued = 0.0
+    for s in list.segments {
+        if queued >= a.seconds || t.decoded < t.samples { break }
+        play_segment(get_range(s.range)?, track, mut w, mut d, o, mut t, mut content, a.sabotage)?
+        if t.written > 0 { t.pss_kib.push(pss_kib()) }
+        queued += s.secs
+    }
+    if t.written > 0 { finish(o)? }
+    let played = o.played_frames().to_f64() / rate.to_f64()
+    let decrypted_secs = (t.decrypted * 1024).to_f64() / rate.to_f64()
+    let checks = [
+        (usable, "a usable key for the stream's key id"),
+        (decrypted_secs >= NEEDED_SECS && t.decrypted == t.protected, "samples decrypted: ${t.decrypted} of ${t.protected} protected, $decrypted_secs s (${t.no_key} without a key, ${t.decrypt_failed} failed)"),
+        (t.samples > 0 && t.decoded == t.samples, "samples decoded: ${t.decoded} of ${t.samples} (${t.samples - t.protected} were never encrypted)"),
+        (played >= NEEDED_SECS, "seconds played: $played"),
+    ]
+    let failed: u64 = 0
+    for c in checks {
+        if !c.0 { failed += 1 }
+        std.sys.Stdio.write_out("${if c.0 { "PASS" } else { "FAIL" }} ${c.1}\n")?
+    }
+    let r = content.report()
+    std.sys.Stdio.write_out("CONTENT span_ms=${r.span_ms} gap_ms=${r.gap_ms} rms=${r.rms}\n")?
+    std.sys.Stdio.write_out("INFO underflows ${o.take_underflows()}, PSS KiB while playing ${t.pss_kib}\n")?
+    failed
+}
+
+priv fn streamed(a: Options, mut w: drm.Widevine, o: drm.Output) -> u64 needs { drm.Cdm, drm.Pulse, net.Curl, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    stream(a, mut w, o) catch {
+        std.sys.IoError { .. } => fail Error { text: "cannot write the report" }
+        Error { text } => fail Error { text }
+    }
+}
+
+priv fn run(a: Options) -> u64 needs { drm.Cdm, drm.Pulse, drm.PulseCallbacks, net.Curl, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let w = drm.Widevine.create(a.cdm, false) catch { e => fail Error { text: e.text.clone() } }
+    defer drm.Widevine.close(move w)
+    let options = drm.OutputOptions { app_name: "bramley-drm-gate", device: .Some(a.sink.clone()), server: .Some(a.server.clone()) }
+    let o = drm.Output.new(move options) catch { e => fail Error { text: e.text.clone() } }
+    defer drm.Output.free(move o)
+    scope {
+        let sound: std.tasks.Task<(), drm.AudioError> = fork { o.run()? }
+        let result = try streamed(a, mut w, o)
+        o.stop()
+        if std.tasks.Task.join(move sound) is .Err(e) { fail Error { text: "audio: ${e.text}" } }
+        result?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "--monitor" { return monitor(args) }
+    let .Some(a) = parse_args(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { drm.Cdm, drm.Pulse, drm.PulseCallbacks, net.Curl, std.tasks.PoolTasks } {
+        try {
+            if run(a)? == 0 { 0 } else { 1 }
+        } catch {
+            Error { text } => {
+                std.sys.Stdio.eprintln("gate: $text")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+namespace drm.gate
+
+pub fn monitor(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let rate = if args.len() == 3 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    let channels = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+    if rate == 0 || channels == 0 {
+        std.sys.Stdio.eprintln("usage: gate --monitor RATE CHANNELS < samples")
+        return 2
+    }
+    let m = drm.Meter.new(rate, channels)
+    let measured: Result<(), std.sys.IoError> = try measure(mut m)
+    if measured.is_err() { return 1 }
+    let r = m.report()
+    let first: f64 = if r.first_ms is .Some(ms) { ms } else { -1.0 }
+    let printed: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("frames=${r.frames} first_ms=$first span_ms=${r.span_ms} gap_ms=${r.gap_ms} rms=${r.rms}\n")
+    if printed.is_err() { 1 } else { 0 }
+}
+
+priv fn measure(mut m: drm.Meter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rest = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let listening = false
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        if !listening { std.sys.Stdio.eprintln("listening") }
+        listening = true
+        m.push_raw(mut rest, chunk)
+        chunk.clear()
+    }
+}

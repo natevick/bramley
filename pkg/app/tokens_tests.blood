@@ -1,0 +1,92 @@
+namespace app
+
+test "the config directory follows BRAMLEY_CONFIG_DIR, then HOME" {
+    provide { std.sys.Env.Test } {
+        assert (try config_dir()) == .Err(ConfigError { why: "HOME is not set" })
+        std.sys.Env.TestControl.set("HOME", "/h")
+        assert config_dir()? == "/h/.config/bramley"
+        std.sys.Env.TestControl.set("BRAMLEY_CONFIG_DIR", "/c")
+        assert config_dir()? == "/c"
+    }
+}
+
+test "a token file is read trimmed, and a missing or blank one names its path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("app-tokens")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert (try read_token(root, "t")) is .Err(e) && e.why == "reading $root/t"
+        std.sys.write_text("$root/t", " \n")?
+        assert (try read_token(root, "t")) is .Err(e) && e.why == "$root/t is empty"
+        std.sys.write_text("$root/t", " opaque \n")?
+        let token = read_token(root, "t")?
+        assert token.eq_str("opaque") && !"$token".contains("opaque")
+    }
+}
+
+test "a blank user token is signed out" {
+    provide { std.sys.Host, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-tokens")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user = desk.Credentials.new(.Some(.File), "bramley-test", dir.path())
+        defer desk.Credentials.close(move user)
+        assert user.load()?.is_none()
+        for (body, signed_out) in [(" \n", true), ("user-token-opaque", false)] {
+            std.sys.write_text("${dir.path()}/music-user-token", body)?
+            assert user.load()?.is_none() == signed_out
+        }
+    }
+}
+
+priv fn glued(developer: view desk.DeveloperToken, user: view desk.Credentials) -> Result<api.Tokens, api.NoTokens> needs { desk.Keyring, api.Http, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    provide { Tokens(developer, user, .None) } { try api.Hooks.tokens() }
+}
+
+priv fn renewed(developer: view desk.DeveloperToken, user: view desk.Credentials, rejected: str) -> (bool, bool) needs { desk.Keyring, api.Http, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    provide { Tokens(developer, user, .None) } { (api.Hooks.renew(rejected), api.Hooks.halted()) }
+}
+
+pub fn Home.glued(h: Home) -> Result<api.Tokens, api.NoTokens> needs { desk.Keyring, api.Http, std.sys.Fs, std.sys.Clock, std.sys.Net } { glued(h.developer, h.user) }
+pub fn Home.renewed(h: Home, rejected: str) -> (bool, bool) needs { desk.Keyring, api.Http, std.sys.Fs, std.sys.Clock, std.sys.Net } { renewed(h.developer, h.user, rejected) }
+pub fn Home.stored(h: Home) -> Option<std.Redacted<str>> needs { desk.Keyring, std.sys.Fs } fails { desk.CredentialError } { h.user.load()? }
+pub fn Home.sign_out(h: Home) needs { desk.Keyring, std.sys.Fs } fails { desk.CredentialError } { h.user.clear()? }
+
+test "the client's tokens come from the stores, a missing user token is signed out, and nothing prints them" {
+    provide { std.sys.Host, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-tokens")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let both = h.glued()
+        assert both is .Ok(t) && t.developer == DEVELOPER && t.user == .Some(USER)
+        let held = h.stored()?
+        let shown = if held is .Some(t) { "refused $t for ${read_token(h.dir, "developer-token")?}" } else { "" }
+        assert shown == "refused <REDACTED> for <REDACTED>"
+        h.sign_out()?
+        let signed_out = h.glued()
+        assert signed_out is .Ok(t) && t.user.is_none()
+        std.sys.Fs.remove("${h.dir}/developer-token")?
+        let nothing = h.glued()
+        assert nothing is .Err(e) && !e.why.contains(DEVELOPER)
+    }
+}
+
+test "a rejected developer token is renewed from the published one" {
+    provide { std.sys.Host, Shop.Open } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("app-tokens")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let h = Home.at(dir)?
+            defer Home.close(move h)
+            let local = h.renewed(DEVELOPER)
+            assert local == (false, false)
+            std.sys.Fs.remove("${h.dir}/developer-token")?
+            Shop.serve(Serve { published: 1 })
+            let online = Home { dir: h.dir.clone(), developer: desk.DeveloperToken.new(.Some("$SHOP/developer-token.json"), "${h.dir}/cache", h.dir), user: desk.Credentials.new(.Some(.File), "bramley-test", h.dir) }
+            defer Home.close(move online)
+            let published = online.renewed(DEVELOPER)
+            let fresh = online.glued()
+            assert published.0 && fresh is .Ok(t) && t.developer == "renewed-token"
+        }
+    }
+}

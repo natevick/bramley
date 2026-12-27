@@ -1,0 +1,862 @@
+namespace bramley
+
+pub struct Rig { a: App, w: ui.Scene<Msg>, sh: ui.FakeShell, now: u64 = 0, ids: core.Ids = core.Ids.new() }
+
+pub fn Rig.of(move a: App) -> Rig {
+    let (w, h) = (a.w, a.h)
+    let r = Rig { a, w: ui.Scene.open<Msg>(512, w, h), sh: ui.FakeShell {} }
+    r.settle()
+    r
+}
+
+pub fn Rig.new(move model: Model, w: f32, h: f32) -> Rig {
+    let a = App.new(Palette.plain(.Dark), w, h)
+    a.model = move model
+    Rig.of(move a)
+}
+
+pub fn Rig.with(count: u64, move model: Model, w: f32, h: f32) -> Rig {
+    let a = App.new(Palette.plain(.Dark), w, h)
+    a.model = move model
+    a.screens.covers = covers(count)
+    Rig.of(move a)
+}
+
+pub fn Rig.step(mut r: Rig) {
+    r.a.prepare(r.now)
+    r.w.invalidate()
+    let _ = r.w.step_outline_with(r.a, mut r.sh, ui.OutlineText {}, draw)
+    if r.a.screens.shell.focus_search && r.a.screens.shell.route is .Search {
+        r.a.screens.shell.focus_search = false
+        r.w.input_with(mut r.a, .Focus { id: spot_id(SEARCH_KEY) }, draw, on)
+    }
+    r.a.field = r.w.focused() == spot_id(SEARCH_KEY)
+}
+
+pub fn Rig.settle(mut r: Rig) {
+    for _ in 0..4 {
+        r.step()
+        if !r.a.dirty { return }
+    }
+}
+
+pub fn Rig.send(mut r: Rig, ev: ui.engine.HostEvent) {
+    if !r.a.event(ev, r.now) { let _ = ui.engine.dispatch_host_event_with(ev, mut r.w, mut r.a, draw, on) }
+    if std.mem.replace(mut r.a.keys.leave_field, false) { r.w.input_with(mut r.a, .Focus { id: ui.Id.none() }, draw, on) }
+    r.a.field = r.w.focused() == spot_id(SEARCH_KEY)
+}
+
+pub fn Rig.key(mut r: Rig, code: i32, mods: u32) {
+    r.send(pressed(code, mods))
+    r.settle()
+}
+
+pub fn Rig.text(mut r: Rig, ch: u8) {
+    r.send(typed(ch, PLAIN))
+    r.settle()
+}
+
+pub fn point(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0, a: std.f32.to_i32_sat(x * 16.0), b: std.f32.to_i32_sat(y * 16.0), t_ns: 0 }
+}
+
+pub fn Rig.click(mut r: Rig, id: ui.Id) -> bool {
+    let .Some(at) = r.w.rect_of(id) else { return false }
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    r.send(point(ui.engine.EV_MOVE, x, y))
+    r.send(point(ui.engine.EV_DOWN, x, y))
+    r.send(point(ui.engine.EV_UP, x, y))
+    r.settle()
+    true
+}
+
+pub fn Rig.actions(mut r: Rig) -> Vec<player.Action> { std.mem.replace(mut r.a.actions, []) }
+
+pub fn flat() -> image.Image { image.Image { w: 1, h: 1, pixels: [9u8, 9, 9, 255] } }
+
+pub fn covers(count: u64) -> app.Grid {
+    let g = app.Grid.new()
+    for n in 0..count { g.receive(.Cover { round: 0, index: n, id: "l.$n", image: flat() }, 0) }
+    g.receive(.Total(count), 0)
+    g
+}
+
+pub fn signed_in() -> Model { Model { signed_in: true } }
+
+pub fn playing(rows: u64) -> player.Snapshot {
+    let queue: Vec<player.QueueItem> = [player.QueueItem { id: "i.$n", title: .Some("Song $n"), duration: .Some(200.0) } for n in 0..rows]
+    player.Snapshot { title: .Some("Paper Lanterns"), artist: .Some("The Invented"), position: .Some(75.0), duration: .Some(200.0), state: .Playing, queue, queue_position: .Some(3), queue_length: 40 }
+}
+
+pub fn started(rows: u64) -> Model { Model { started: true, volume: 50, shown: playing(rows), ..signed_in() } }
+
+test "nav items and player controls carry accessible labels" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    for (key, want) in [("side-Home", "Home, button, selected"), ("side-Albums", "Albums, button"), ("side-fold", "Collapse playlists, button"), ("previous", "Previous track, button"), ("play", "Pause, button"), ("next", "Next track, button"), ("shuffle", "Shuffle, button"), ("repeat", "Repeat off, button"), ("queue-button", "Queue, button"), ("position", "Position, button, 1:15"), ("volume", "Volume, button, 50%"), ("back", "Back, text, dimmed")] {
+        assert r.w.a11y.speak(spot_id(key)) == want
+    }
+}
+
+priv const KEYS: [str; 22] = ["previous", "play", "next", "position", "volume", "volume-menu", "shuffle", "repeat", "queue-button", "side-Home", "side-Search", "side-Artists", "side-Albums", "side-Songs", "side-Playlists", "side-fold", "side-sign-out", "menu", "back", "search-field", "sign-in", "queue-close"]
+
+priv struct Shown { key: str, rect: ui.Rect }
+
+fn Rig.shown(r: Rig) -> Vec<Shown> {
+    let all: Vec<Shown> = []
+    for key in KEYS { if r.w.rect_of(spot_id(key)) is .Some(rect) { all.push(Shown { key: key.clone(), rect }) } }
+    if r.a.home_view(r.a.content(r.a.frame()).body) is .Some(_) {
+        for n in 0..r.a.screens.covers.cells.len() { if r.w.rect_of(cover_id(r.a, n)) is .Some(rect) { all.push(Shown { key: "cover-$n", rect }) } }
+    }
+    all
+}
+
+fn Rig.rect(r: Rig, key: str) -> ui.Rect { r.w.rect_of(spot_id(key)) ?? ui.Rect.zero() }
+
+fn Rig.shows(r: Rig, key: str) -> bool { r.w.rect_of(spot_id(key)).is_some() }
+
+priv fn collisions(all: [Shown], w: f32, bottom: f32) -> Vec<str> {
+    let bad: Vec<str> = []
+    for i in 0..all.len() {
+        let a = all[i]
+        if a.key.starts_with("cover-") { if a.rect.x < 0.0 || a.rect.right() > w { bad.push("${a.key} leaves the window") }; continue }
+        if a.rect.x < 0.0 || a.rect.right() > w + 0.01 || a.rect.y < 0.0 || a.rect.bottom() > bottom + 0.01 { bad.push("${a.key} leaves the window") }
+        for j in i + 1..all.len() { if overlaps(a.rect, all[j].rect) && !all[j].key.starts_with("cover-") { bad.push("${a.key} covers ${all[j].key}") } }
+    }
+    bad
+}
+
+test "no route has overlapping controls at the minimum, phone and small desktop sizes" {
+    for (w, h) in [(360.0f32, 480.0f32), (400.0, 700.0), (640.0, 480.0), (700.0, 500.0), (1280.0, 800.0)] {
+        for route in [desk.Route.Home, desk.Route.Search, desk.Route.Artists, desk.Route.Albums, desk.Route.Songs, desk.Route.Playlists] {
+            let m = started(5)
+            m.banner = .Some(.SignInNeeded)
+            let r = Rig.with(50, move m, w, h)
+            r.a.screens.shell.apply(.Go(route.clone()))
+            r.settle()
+            let all = r.shown()
+            assert all.len() >= 10
+            assert collisions(all, w, h) == []
+        }
+    }
+}
+
+test "the player bar keeps every control apart and on screen from phone to desktop widths" {
+    for w in [360.0f32, 400.0, 500.0, 639.0, 640.0, 700.0, 800.0, 816.0, 900.0, 1100.0, 1280.0] {
+        let f = Frame.of(w, 700.0, Open { queue: false, drawer: false })
+        let b = Bar.of(f)
+        let all: Vec<Shown> = [Shown { key: control_key(s.control), rect: s.rect } for s in b.spots]
+        for (key, rect) in [("title", b.title), ("at", b.at), ("end", b.end)] { all.push(Shown { key: key.clone(), rect }) }
+        if b.icon is .Some(rect) { all.push(Shown { key: "icon", rect }) }
+        assert collisions(all, w, 700.0) == []
+        assert b.spots[3].rect.w >= 64.0
+        assert b.spots.len() == 8
+    }
+}
+
+test "the Mac's bar has no volume, gives the space to the position and keeps every control apart" {
+    for w in [360.0f32, 500.0, 639.0, 640.0, 816.0, 900.0, 1280.0] {
+        let b = Bar.of(Frame.of(w, 700.0, Open { queue: false, drawer: false, mac: true }))
+        let linux = Bar.of(Frame.of(w, 700.0, Open { queue: false, drawer: false }))
+        let all: Vec<Shown> = [Shown { key: control_key(s.control), rect: s.rect } for s in b.spots]
+        for (key, rect) in [("title", b.title), ("at", b.at), ("end", b.end)] { all.push(Shown { key: key.clone(), rect }) }
+        assert collisions(all, w, 700.0) == [] && b.spots.len() == 7 && b.volume.is_none() && b.icon.is_none()
+        for s in b.spots { assert !(s.control is .Volume) && !(s.control is .VolumeMenu) }
+        assert b.spots[3].rect.w > linux.spots[3].rect.w
+    }
+}
+
+test "volume keys, presses and messages do nothing on the Mac" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.a.keys.mac = true
+    r.settle()
+    let before = r.a.volume_shown()
+    r.a.update(.Volume { ratio: 0.2, done: true })
+    r.settle()
+    assert r.a.volume_shown() == before
+    for a in r.shown() { assert !a.key.contains("volume") }
+}
+
+priv fn close(a: ui.Rect, b: ui.Rect) -> bool {
+    std.f32.abs(a.x - b.x) < 0.1 && std.f32.abs(a.y - b.y) < 0.1 && std.f32.abs(a.w - b.w) < 0.1 && std.f32.abs(a.h - b.h) < 0.1
+}
+
+test "what is drawn lands where the layout says" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    let f = r.a.frame()
+    for s in Bar.of(f).spots { assert r.w.rect_of(spot_id(control_key(s.control))) is .Some(at) && close(at, s.rect) }
+    let .Some(view) = r.a.home_view(r.a.content(f).body) else { return assert false }
+    for n in [0u64, 1, 12] { assert r.w.rect_of(cover_id(r.a, n)) is .Some(at) && close(at, view.cover(n, 0.0)) }
+}
+
+test "below the compact width the bar puts title and queue above the transport" {
+    let narrow = Rig.with(50, started(5), 639.0, 700.0)
+    assert narrow.rect("queue-button").bottom() <= narrow.rect("play").y
+    let wide = Rig.with(50, started(5), 640.0, 700.0)
+    assert wide.rect("queue-button").y == wide.rect("play").y
+}
+
+test "shuffle and repeat sit at the right end beside the queue and volume sits before them" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    let xs = [r.rect("position").x, r.rect("volume").x, r.rect("shuffle").x, r.rect("repeat").x, r.rect("queue-button").x]
+    for i in 1..5 { assert xs[i - 1] < xs[i] }
+    assert r.w.a11y.speak(spot_id("volume")) == "Volume, button, 50%"
+}
+
+test "a narrow bar folds the volume into an icon that opens a slider popup" {
+    let r = Rig.with(50, started(5), 799.0, 700.0)
+    assert !r.shows("volume") && r.click(spot_id("volume-menu"))
+    assert r.a.popup
+    let slider = ui.Id.root().child("root").child("popup").child("volume").child("b")
+    assert r.w.a11y.speak(slider) == "Volume, button, 50%"
+    r.key(RIGHT, PLAIN)
+    assert r.actions() == [.Volume(0.51)] && r.a.popup
+    r.key(ESCAPE, PLAIN)
+    assert !r.a.popup && r.a.screens.shell.route == .Home
+}
+
+test "the shuffle and repeat buttons ask for the next mode and do nothing before a play" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    assert r.click(spot_id("shuffle")) && r.click(spot_id("repeat"))
+    assert r.actions() == [.SetShuffle(true), .SetRepeat(.All)]
+    let shown = playing(5)
+    shown.shuffle = true
+    shown.repeat = .All
+    r.a.model.shown = move shown
+    r.settle()
+    assert r.w.a11y.speak(spot_id("repeat")) == "Repeat all, button, selected"
+    assert r.click(spot_id("shuffle")) && r.click(spot_id("repeat"))
+    assert r.actions() == [.SetShuffle(false), .SetRepeat(.One)]
+    assert next_repeat(.One) == .Off
+    let idle = Rig.new(Model {}, 1100.0, 800.0)
+    for key in ["shuffle", "repeat", "previous", "play", "next"] { let _ = idle.click(spot_id(key)) }
+    assert idle.actions() == []
+    assert idle.w.a11y.speak(spot_id("shuffle")) == "Shuffle, text, dimmed"
+}
+
+test "dragging the volume slider sends at most ten values a second and the final one on release" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    let at = r.rect("volume")
+    let y = at.y + at.h / 2.0
+    r.send(point(ui.engine.EV_MOVE, at.x + 50.0, y))
+    r.send(point(ui.engine.EV_DOWN, at.x + 50.0, y))
+    r.step()
+    for n in 1..21 {
+        r.now = n * 10_000_000
+        r.send(point(ui.engine.EV_MOVE, at.x + 50.0 + n.to_f32(), y))
+        r.step()
+    }
+    let sent = r.actions()
+    assert sent.len() >= 1 && sent.len() <= 3
+    assert r.a.volume_shown() > 60
+    r.send(point(ui.engine.EV_UP, at.x + 90.0, y))
+    r.step()
+    let last = r.actions()
+    assert last.len() == 1 && last[0] is .Volume(to) && to > 0.9
+}
+
+test "a volume set elsewhere shows on the slider" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.a.model.volume = 20
+    r.settle()
+    assert r.w.a11y.speak(spot_id("volume")) == "Volume, button, 20%"
+    assert r.actions() == []
+}
+
+test "dragging the position seeks once, on release" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    let at = r.rect("position")
+    let y = at.y + at.h / 2.0
+    r.send(point(ui.engine.EV_MOVE, at.x + 20.0, y))
+    r.send(point(ui.engine.EV_DOWN, at.x + 20.0, y))
+    r.step()
+    r.send(point(ui.engine.EV_MOVE, at.x + at.w / 2.0, y))
+    r.step()
+    assert r.actions() == []
+    r.send(point(ui.engine.EV_UP, at.x + at.w / 2.0, y))
+    r.step()
+    let sent = r.actions()
+    assert sent.len() == 1 && sent[0] is .Seek(to) && to > 99.0 && to < 101.0
+}
+
+test "a long title and artist stay one line each inside their column" {
+    let m = started(5)
+    let long = ""
+    for _ in 0..4000 { long.push("W\n") }
+    m.shown.title = .Some(long.clone())
+    m.shown.artist = .Some(long.clone())
+    m.shown.queue[1].title = .Some(long.clone())
+    let r = Rig.with(50, move m, 360.0, 480.0)
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.settle()
+    let title = r.rect("bar-title")
+    assert title.h == 20.0 && title.right() <= r.rect("queue-button").x
+    let f = r.a.frame()
+    assert title == Bar.of(f).title
+    assert one_line("a\u{202e}b\u{0}c\nd") == "a b c d"
+    assert one_line(long).len() == 300
+}
+
+test "a queue row jumps to its absolute index and the current row does nothing" {
+    let shown = playing(5)
+    assert jump(shown, 0).is_none() && jump(shown, 9).is_none()
+    assert jump(shown, 2) == .Some(.JumpTo(5, "i.2"))
+    shown.queue[2].id = ""
+    assert jump(shown, 2).is_none()
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.settle()
+    assert r.w.a11y.speak(spot_id("queue-current")) == "Play Song 0, button, selected"
+    assert r.click(spot_id("queue-current")) && r.actions() == []
+    assert r.click(spot_id("queue-rows").index(1).child("row").child("b"))
+    assert r.actions() == [.JumpTo(5, "i.2")]
+    assert r.a.model.ahead() == 37
+}
+
+test "an open queue never leaves the content under 336 points, it overlays instead" {
+    assert Frame.of(796.0, 700.0, Open { queue: true, drawer: false }).docked && !Frame.of(795.0, 700.0, Open { queue: true, drawer: false }).docked
+    for w in [640.0f32, 700.0, 795.0, 796.0, 1100.0, 1280.0] {
+        let f = Frame.of(w, 700.0, Open { queue: true, drawer: false })
+        assert f.content.w >= CONTENT_MIN_PT
+        assert f.queue is .Some(q) && q.w == QUEUE_PT && q.right() == w
+    }
+    let phone = Frame.of(500.0, 700.0, Open { queue: true, drawer: false })
+    assert phone.queue is .Some(q) && q == phone.free
+}
+
+test "the compact sidebar is a drawer that opens from the menu and closes on navigation" {
+    let r = Rig.with(50, started(5), 400.0, 700.0)
+    assert !r.shows("side-Home") && r.click(spot_id("menu"))
+    let inside = ui.Id.root().child("root").child("drawer")
+    let albums = inside.child("side-Albums").child("b")
+    assert r.a.screens.shell.drawer_open && r.w.rect_of(albums) is .Some(at) && at.right() <= 300.0
+    assert r.click(albums)
+    assert r.a.screens.shell.route == .Albums && !r.a.screens.shell.drawer_open
+    assert r.click(spot_id("menu")) && r.a.screens.shell.drawer_open
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { r.send(point(kind, 380.0, 300.0)) }
+    r.settle()
+    assert !r.a.screens.shell.drawer_open && r.a.screens.shell.route == .Albums
+}
+
+test "the footer says signed in above sign out and says nothing when signed out" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    assert r.w.a11y.speak(spot_id("side-account")) == "Signed in to Apple Music, text"
+    assert r.rect("side-account").bottom() <= r.rect("side-sign-out").y
+    assert r.click(spot_id("side-sign-out")) && r.a.asks == [.SignOut]
+    let out = Rig.new(Model {}, 1100.0, 800.0)
+    assert !out.shows("side-account") && !out.shows("side-sign-out")
+}
+
+test "tab walks queue, home, nothing and back to queue before a play" {
+    let r = Rig.new(Model {}, 1100.0, 800.0)
+    let seen: Vec<str> = []
+    for _ in 0..4 {
+        r.key(TAB, PLAIN)
+        seen.push(r.ringed())
+    }
+    assert seen == ["queue-button", "side-Home", "", "queue-button"]
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.settle()
+    seen.clear()
+    for _ in 0..4 {
+        r.key(TAB, PLAIN)
+        seen.push(r.ringed())
+    }
+    assert seen == ["side-Home", "", "", "queue-button"]
+}
+
+fn Rig.ringed(r: Rig) -> str {
+    let .Some(at) = r.a.ringed else { return "" }
+    for s in r.shown() { if close(s.rect, at) { return s.key.clone() } }
+    "?"
+}
+
+test "the sidebar and player bar walk with j k h l and the bar is entered on its first control" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.key(TAB, PLAIN)
+    assert r.ringed() == "cover-0"
+    r.key(TAB, PLAIN)
+    assert r.a.focus.area is .Player && r.ringed() == "previous"
+    r.text('l')
+    r.text('l')
+    assert r.ringed() == "next"
+    r.text('h')
+    assert r.ringed() == "play"
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.Pause]
+    r.key(TAB, PLAIN)
+    assert r.ringed() == "side-Home"
+    r.text('j')
+    r.text('j')
+    assert r.ringed() == "side-Artists"
+    r.key(ENTER, PLAIN)
+    assert r.a.screens.shell.route == .Artists
+}
+
+test "a focused slider moves with its arrows and escape leaves it for the bar" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.a.focus.area = .Player
+    r.a.focus.spot = 3
+    r.a.focus.lit = true
+    r.key(RIGHT, PLAIN)
+    assert r.actions() == [.Seek(80.0)] && r.ringed() == "position"
+    r.text('l')
+    assert r.ringed() == "volume"
+    r.key(LEFT, PLAIN)
+    assert r.actions() == [.Volume(0.49)] && r.ringed() == "volume"
+    r.key(ESCAPE, PLAIN)
+    assert r.a.screens.shell.route == .Home && r.ringed() == ""
+    r.key(RIGHT, PLAIN)
+    assert r.ringed() == "shuffle"
+}
+
+test "down arrows ring queue rows and play nothing and enter plays the ringed one" {
+    let r = Rig.with(50, started(30), 1100.0, 500.0)
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.a.focus.area = .Queue
+    r.settle()
+    for _ in 0..20 { r.key(DOWN, PLAIN) }
+    assert r.actions() == [] && r.a.queue.offset > 0.0
+    assert r.a.ringed is .Some(at) && at.h == QUEUE_ROW_PT && at.bottom() <= 500.0
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.JumpTo(23, "i.20")]
+}
+
+test "a queue ring stays on its song as the queue advances" {
+    let r = Rig.with(50, started(30), 1100.0, 800.0)
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.a.focus.area = .Queue
+    r.settle()
+    for _ in 0..4 { r.key(DOWN, PLAIN) }
+    r.a.model.shown.queue_position = .Some(4)
+    let _ = try r.a.model.shown.queue.remove(0)
+    r.settle()
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.JumpTo(7, "i.4")]
+}
+
+test "escape unwinds the field, the help, the overlay and then goes back" {
+    let r = Rig.with(50, started(5), 700.0, 600.0)
+    r.a.screens.shell.apply(.Go(.Albums))
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.key(KEY_L, CTRL)
+    assert r.a.field && r.a.screens.shell.route == .Search
+    r.key(ESCAPE, PLAIN)
+    assert !r.a.field && r.a.screens.shell.route == .Search
+    r.text('?')
+    assert r.a.screens.shell.help_open
+    r.key(ESCAPE, PLAIN)
+    assert !r.a.screens.shell.help_open && r.a.screens.shell.queue_open
+    r.key(ESCAPE, PLAIN)
+    assert !r.a.screens.shell.queue_open && r.a.screens.shell.route == .Search
+    r.key(ESCAPE, PLAIN)
+    assert r.a.screens.shell.route == .Albums
+}
+
+test "every back key goes back but backspace deletes in search" {
+    for (code, mods) in [(ESCAPE, PLAIN), (BACKSPACE, PLAIN), (LEFT, ALT)] {
+        let r = Rig.with(50, started(5), 1100.0, 800.0)
+        r.a.screens.shell.apply(.Go(.Albums))
+        r.settle()
+        r.key(code, mods)
+        assert r.a.screens.shell.route == .Home
+    }
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.text('/')
+    r.text('a')
+    r.text('b')
+    r.key(BACKSPACE, PLAIN)
+    assert r.a.screens.shell.route == .Search && r.a.screens.shell.query == "a"
+}
+
+test "slash focuses search with an empty query and typed shortcuts change only the text" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.text('/')
+    assert r.a.field && r.a.screens.shell.query == ""
+    let typed_in: Vec<u8> = ['h', 'j', 'g', 'G', '/', '?', '<', '>', '=', '-']
+    for ch in typed_in { r.text(ch) }
+    r.key(SPACE, PLAIN)
+    assert r.a.screens.shell.query == "hjgG/?<>=- "
+    assert r.actions() == [] && !r.a.screens.shell.help_open && r.a.screens.shell.route == .Search && r.a.ringed.is_none()
+}
+
+test "an open help scrolls in a short window and leaves what is behind it alone" {
+    let r = Rig.with(50, started(5), 700.0, 480.0)
+    r.text('?')
+    assert r.a.screens.shell.help_open && r.a.help.offset == 0.0
+    r.key(PAGE_DOWN, PLAIN)
+    assert r.a.help.offset > 0.0
+    r.key(ENTER, PLAIN)
+    r.key(SPACE, PLAIN)
+    r.key(KEY_L, CTRL)
+    r.key(TAB, PLAIN)
+    assert r.a.screens.shell.help_open && r.actions() == [] && r.a.screens.shell.route == .Home && r.a.focus.area is .Content
+    r.text('?')
+    assert !r.a.screens.shell.help_open
+}
+
+test "g scrolls to the end on list routes only" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    r.text('G')
+    assert r.a.screens.shell.scroll.is_none()
+    r.a.screens.shell.apply(.Go(.Albums))
+    r.settle()
+    r.text('G')
+    assert r.a.screens.shell.scroll == .Some(.End)
+}
+
+test "queueing before anything plays is handed over and what the app says about it is shown" {
+    let r = Rig.with(50, signed_in(), 1100.0, 800.0)
+    r.a.model.song = .Some("s.1")
+    r.key(ENTER, SHIFT)
+    assert r.actions() == [.PlayNext("s.1")]
+    r.a.model.notice = .Some(core.QUEUE_FIRST)
+    r.settle()
+    assert r.w.a11y.speak(spot_id("note-0")).starts_with("Play something first")
+    r.a.model.started = true
+    r.key(ENTER, SHIFT)
+    r.key(ENTER, CTRL)
+    assert r.actions() == [.PlayNext("s.1"), .QueueAdd("s.1")]
+}
+
+test "the home grid draws full rows inside the width under one line of caption" {
+    for w in [300.0f32, 800.0, 1100.0, 3440.0] {
+        let r = Rig.with(50, signed_in(), w, 1400.0)
+        let .Some(view) = r.a.home_view(r.a.content(r.a.frame()).body) else { return assert false }
+        assert view.grid.shown == 50 && 50 % view.grid.columns == 0
+        assert view.grid.columns == 2 || view.grid.columns == 5 || view.grid.columns == 10 || view.grid.columns == 25
+        for n in 0..50 { let at = view.cover(n, 0.0); assert at.x >= view.list.x && at.right() <= view.list.right() }
+        let head = spot_id("home").index(0)
+        assert r.w.a11y.speak(head.child("heading")) == "Top 50 albums, text"
+        assert r.w.rect_of(head.child("caption")) is .Some(line) && line.h == 18.0
+    }
+}
+
+test "the home heading is absent without albums and an empty library says so" {
+    let r = Rig.new(signed_in(), 1100.0, 800.0)
+    r.a.screens.covers.receive(.Empty, 0)
+    r.settle()
+    assert r.w.rect_of(spot_id("home").index(0).child("heading")).is_none()
+    assert r.w.a11y.speak(spot_id("home-note-0")) == "Your library has no albums yet., text"
+}
+
+test "covers that fail to load say why" {
+    let r = Rig.new(signed_in(), 1100.0, 800.0)
+    r.a.screens.covers.receive(.Failed { why: "no network", covers: 3 }, 0)
+    r.settle()
+    assert r.w.a11y.speak(spot_id("home-note-0")) == "Some covers did not load: no network, text"
+}
+
+test "clicking a home cover opens that album" {
+    let r = Rig.with(50, signed_in(), 1100.0, 800.0)
+    assert r.w.a11y.speak(cover_id(r.a, 7)) == "Open album 8, button"
+    assert r.click(cover_id(r.a, 7))
+    assert r.a.screens.shell.route == .Album("l.7")
+    assert r.click(spot_id("back")) && r.a.screens.shell.route == .Home
+}
+
+test "home keys walk rows, reveal, come back and open the ringed cover once" {
+    let r = Rig.with(50, signed_in(), 700.0, 480.0)
+    let .Some(view) = r.a.home_view(r.a.content(r.a.frame()).body) else { return assert false }
+    let columns = view.grid.columns
+    r.key(DOWN, PLAIN)
+    assert r.a.ringed.is_some() && r.a.home.offset == 0.0
+    r.key(DOWN, PLAIN)
+    r.key(RIGHT, PLAIN)
+    r.key(END, PLAIN)
+    assert r.a.home.offset > 0.0 && r.a.ringed.is_some()
+    r.key(ENTER, PLAIN)
+    r.send(pressed(ENTER, REPEAT))
+    r.settle()
+    assert r.a.screens.shell.route == .Album("l.49")
+    r.key(BACKSPACE, PLAIN)
+    assert r.a.screens.shell.route == .Home && r.a.ringed.is_some()
+    r.key(UP, PLAIN)
+    r.key(ENTER, PLAIN)
+    assert r.a.screens.shell.route == .Album("l.${49 - columns}")
+    r.key(BACKSPACE, PLAIN)
+    r.key(HOME, PLAIN)
+    assert r.a.home.offset == 0.0
+}
+
+test "the wheel scrolls what is under the pointer" {
+    let r = Rig.with(50, started(40), 1100.0, 480.0)
+    r.a.screens.shell.apply(.ToggleQueue)
+    r.settle()
+    r.send(point(ui.engine.EV_MOVE, 400.0, 200.0))
+    r.send(point(ui.engine.EV_SCROLL, 0.0, -120.0))
+    r.settle()
+    assert r.a.home.offset == 120.0 && r.a.queue.offset == 0.0
+    r.send(point(ui.engine.EV_MOVE, 1000.0, 300.0))
+    r.send(point(ui.engine.EV_SCROLL, 0.0, -60.0))
+    r.settle()
+    assert r.a.home.offset == 120.0 && r.a.queue.offset == 60.0
+}
+
+priv struct Gpu { live: Vec<u32>, next: u32 = 1, most: u64 = 0 }
+
+priv fn Gpu.call(mut g: Gpu, raw: u32, shot: Option<image.Image>) -> u32 {
+    if shot.is_some() && raw != 0 { return raw }
+    if shot.is_none() {
+        g.live.retain({ id => id != raw })
+        return 0
+    }
+    g.live.push(g.next)
+    g.next += 1
+    if g.live.len() > g.most { g.most = g.live.len() }
+    g.next - 1
+}
+
+test "covers that scroll away give their textures back and all of them go when home is left or signed out" {
+    let r = Rig.with(1000, signed_in(), 1100.0, 800.0)
+    let g = Gpu { live: [] }
+    let .Some(view) = r.a.home_view(r.a.content(r.a.frame()).body) else { return assert false }
+    let screen = (std.f32.to_u32_sat(view.list.h / view.step()).to_u64() + 2) * view.grid.columns
+    let asked: u64 = 0
+    while r.a.home.offset + r.a.home.view < r.a.home.content {
+        r.a.sync_art({ _g, _n => .Some(flat()) }, { raw, shot => g.call(raw, shot) })
+        let (first, end) = r.a.wanted()
+        assert g.live.len() == end - first && r.a.art.live() == g.live.len()
+        for n in first..end { assert r.a.art.id(n) != 0 }
+        r.a.home.by(300.0)
+        asked += 1
+    }
+    assert asked > 20 && g.most <= screen && g.most < ART_CAP
+    r.a.screens.shell.apply(.Go(.Albums))
+    r.a.sync_art({ _g, _n => .Some(flat()) }, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 0 && r.a.art.live() == 0
+    r.a.screens.shell.apply(.Back)
+    r.a.sync_art({ _g, _n => .Some(flat()) }, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() > 0
+    r.a.model.signed_in = false
+    r.a.sync_art({ _g, _n => .Some(flat()) }, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 0
+}
+
+priv fn kept(a: App) -> u64 {
+    let bytes: u64 = 0
+    for cell in a.screens.covers.cells { bytes += cell.image.pixels.len() }
+    bytes
+}
+
+test "Home covers leave memory once uploaded and keep their textures until sign-out" {
+    let r = Rig.with(50, signed_in(), 360.0, 480.0)
+    let g = Gpu { live: [] }
+    assert kept(r.a) == 200
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 50 && r.a.art.live() == 50 && kept(r.a) == 0
+    r.a.home.by(300.0)
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    r.a.screens.shell.apply(.Go(.Albums))
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    r.a.screens.shell.apply(.Back)
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 50 && r.a.art.uploads == 50 && r.a.art.failed == 0
+    for n in 0..50 { assert r.a.art.id(n) != 0 }
+    r.a.screens.covers.receive(.Cover { round: 0, index: 7, id: "l.7", image: flat() }, 0)
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert r.a.art.uploads == 50 && kept(r.a) == 0
+    r.a.model.signed_in = false
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 0 && r.a.art.live() == 0
+}
+
+test "a cover the GPU refuses stays in memory for another try" {
+    let r = Rig.with(5, signed_in(), 1100.0, 800.0)
+    r.a.sync_art(from_grid, { _raw, _shot => 0u32 })
+    assert r.a.art.failed == 5 && r.a.screens.covers.cells[4].image.pixels.len() == 4
+    let g = Gpu { live: [] }
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert g.live.len() == 5 && r.a.screens.covers.cells[4].image.pixels.is_empty()
+}
+
+test "a picture whose bytes do not match its size is never uploaded" {
+    let r = Rig.with(5, signed_in(), 1100.0, 800.0)
+    let asked: u64 = 0
+    r.a.sync_art({ _g, _n => .Some(image.Image { w: 9, h: 9, pixels: [1u8, 2, 3, 4] }) }, { _raw, _shot => { asked += 1; 1u32 } })
+    assert asked == 0 && r.a.art.live() == 0
+}
+
+test "signing out hides the covers in the frame it arrives" {
+    let r = Rig.with(50, signed_in(), 1100.0, 800.0)
+    assert r.shows("home")
+    r.a.model.signed_in = false
+    r.a.model.banner = .Some(.SignInNeeded)
+    r.step()
+    assert !r.shows("home") && r.click(spot_id("sign-in")) && r.a.asks == [.SignIn]
+}
+
+test "every banner offers sign in while signed out and none does while signed in" {
+    let m = Model { banner: .Some(.SignInNeeded) }
+    assert m.banner_text() is .Some(b) && b.text.starts_with("Sign in needed") && b.offer
+    m.banner = .Some(.Error("no output"))
+    assert m.banner_text() is .Some(b) && b.text == "Playback error: no output" && b.offer
+    m.banner = .Some(.SigningIn("https://example.invalid/x"))
+    assert m.banner_text() is .Some(b) && b.text.starts_with("Finish signing in") && b.offer
+    m.signed_in = true
+    m.banner = .Some(.Error("no output"))
+    assert m.banner_text() is .Some(b) && !b.offer
+    m.banner = .None
+    assert m.banner_text().is_none()
+}
+
+test "a developer token Apple turned down is never drawn" {
+    let r = Rig.new(Model { banner: .Some(.SignInNeeded) }, 1100.0, 800.0)
+    r.a.screens.covers.receive(.DeveloperRejected("dev-token-fixture"), 0)
+    r.settle()
+    assert r.w.a11y.speak(spot_id("banner-text")).starts_with("Sign in needed")
+}
+
+test "the agent notice says where names go and Got it dismisses it" {
+    for (w, h) in [(1100.0f32, 800.0f32), (360.0, 480.0)] {
+        let r = Rig.with(5, Model { agent: true, ..signed_in() }, w, h)
+        assert r.w.a11y.speak(spot_id("agent-title")).starts_with("An agent is connected to Bramley")
+        for n in 0..mcp.NOTICE.len() { assert r.shows("agent-$n") }
+        assert r.click(spot_id("agent-ok")) && r.a.asks == [.Dismiss]
+        r.a.model.agent = false
+        r.settle()
+        assert !r.shows("agent-ok") && !r.shows("agent-title")
+    }
+}
+
+test "a cover that changes place keeps its texture and one that changes picture is uploaded again" {
+    let r = Rig.with(5, signed_in(), 1100.0, 800.0)
+    let g = Gpu { live: [] }
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert r.a.art.uploads == 5
+    let third = r.a.art.id(3)
+    r.a.screens.covers = app.Grid.new()
+    for n in 0..5 { r.a.screens.covers.receive(.Cover { round: 0, index: n, id: "l.${n + 1}", image: flat() }, 0) }
+    r.settle()
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert r.a.art.uploads == 6 && g.live.len() == 5 && r.a.art.id(2) == third
+    let wide = image.Image { w: 2, h: 1, pixels: [9u8, 9, 9, 255, 9, 9, 9, 255] }
+    r.a.screens.covers.receive(.Cover { round: 0, index: 2, id: "l.3", image: wide }, 0)
+    r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+    assert r.a.art.uploads == 7 && g.live.len() == 5
+}
+
+test "covers that arrive out of order all stay on the GPU" {
+    let r = Rig.with(0, signed_in(), 1100.0, 800.0)
+    let g = Gpu { live: [] }
+    for k in 0..50 {
+        let n = k * 7 % 50
+        r.a.screens.covers.receive(.Cover { round: 0, index: n, id: "l.$n", image: flat() }, 0)
+        r.a.sync_art(from_grid, { raw, shot => g.call(raw, shot) })
+        assert r.a.art.live() == k + 1
+    }
+    assert g.live.len() == 50 && r.a.art.uploads == 50 && kept(r.a) == 0
+    for n in 0..50 { assert r.a.art.id(n) == (n * 43 % 50 + 1).to_u32() }
+}
+
+test "enter in the content never dismisses the agent notice" {
+    let r = Rig.with(50, Model { agent: true, ..signed_in() }, 1100.0, 800.0)
+    for code in [TAB, TAB, TAB, ENTER, ENTER] {
+        r.key(code, PLAIN)
+        r.settle()
+    }
+    assert !r.a.asks.contains(.Dismiss) && r.shows("agent-ok")
+}
+
+test "an app with nothing changing asks for no frame on any page and a key wakes it" {
+    for route in [desk.Route.Home, desk.Route.Search, desk.Route.Albums, desk.Route.Album("l.1")] {
+        let r = Rig.with(50, signed_in(), 1100.0, 800.0)
+        r.a.screens.shell.apply(.Go(route.clone()))
+        r.settle()
+        assert !r.a.dirty && r.a.due().is_none()
+        assert !r.w.wants_frame()
+        r.send(pressed(TAB, PLAIN))
+        assert r.a.dirty
+    }
+}
+
+test "a paused player idles and a playing one ticks once a second" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    assert r.a.due() == .Some(TICK_NS)
+    r.a.model.shown.state = .Paused
+    assert r.a.due().is_none()
+}
+
+test "the playing queue row uses the selection colours on every theme" {
+    provide { std.sys.Host } {
+        for (_name, p) in palettes()? {
+            let a = App.new(p, 1100.0, 800.0)
+            a.model = started(5)
+            a.screens.shell.apply(.ToggleQueue)
+            let r = Rig.of(move a)
+            assert r.shows("queue-current") && contrast(p.inks().selected, p.accent) >= 4.5
+        }
+    }
+}
+
+test "the bramley program has no way to write a picture to disk" {
+    provide { std.sys.Host } {
+        for entry in std.sys.Fs.list("apps/bramley")? {
+            if entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") {
+                let text = std.sys.Fs.read_text("apps/bramley/${entry.name}")?
+                for word in ["screenshot(", "read_pixels(", "write_text(", "png_encode", "jpeg_encode"] { assert !text.contains(word) }
+            }
+        }
+    }
+}
+
+pub fn cover_id(a: App, n: u64) -> ui.Id {
+    let columns = if a.home_view(a.content(a.frame()).body) is .Some(view) { view.grid.columns } else { 1 }
+    spot_id("home").index(n / columns + 1).child("cover-$n").child("b")
+}
+
+pub fn overlaps(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
+test "the help names the player bar's own controls" {
+    let names: Vec<str> = [b.help.clone() for b in bindings(false)]
+    let a = App.new(Palette.plain(.Dark), 1100.0, 800.0)
+    for c in [Control.Next, Control.Previous, Control.Position, Control.Volume] { assert names.contains(a.label(c)) }
+    assert a.label(.Play) == "Play"
+    a.model = started(5)
+    assert a.label(.Play) == "Pause" && names.contains("Play or pause")
+}
+
+test "the chevron folds and unfolds the playlists and the link still opens the page" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    assert r.shows("side-nest") && r.click(spot_id("side-fold"))
+    assert !r.shows("side-nest") && r.w.a11y.speak(spot_id("side-fold")) == "Expand playlists, button"
+    assert r.click(spot_id("side-Playlists")) && r.a.screens.shell.route == .Playlists && r.a.folded
+    assert r.click(spot_id("side-fold")) && r.shows("side-nest")
+}
+
+priv fn seen(change: (mut Model) -> ()) -> Sight {
+    let a = App.new(Palette.plain(.Dark), WINDOW_W_PT, WINDOW_H_PT)
+    a.model = Model { shown: playing(5), started: true, signed_in: true }
+    change(mut a.model)
+    a.sight(1.0)
+}
+
+test "a report that changes nothing you can see asks for no new picture" {
+    let was = seen({ mut _ => {} })
+    assert was.at == "1:15" && was.end > 100
+    assert was.same(seen({ mut m => m.shown.position = .Some(75.01) }))
+    assert was.same(seen({ mut m => m.shown = player.Snapshot { sent_us: 9, decrypted_us: 9, skipped_us: 9, applied: 9, readiness_dips: 9, background_done: 9, ..playing(5) } }))
+}
+
+test "a new second, a longer bar or any other news asks for a new picture" {
+    let was = seen({ mut _ => {} })
+    let near = seen({ mut m => m.shown.position = .Some(75.9) })
+    assert near.at == was.at && !was.same(near)
+    let next = seen({ mut m => m.shown = player.Snapshot { position: .Some(76.0), duration: .Some(200_000.0), ..playing(5) } })
+    let long = seen({ mut m => m.shown = player.Snapshot { position: .Some(75.9), duration: .Some(200_000.0), ..playing(5) } })
+    assert next.end == long.end && !next.same(long)
+    assert !was.same(seen({ mut m => m.shown.title = .Some("Another") }))
+    assert !was.same(seen({ mut m => m.shown.state = .Paused }))
+    assert !was.same(seen({ mut m => m.shown.queue_position = .Some(4) }))
+    assert !was.same(seen({ mut m => m.volume = 3 }))
+    assert !was.same(seen({ mut m => m.notice = .Some("news") }))
+}
+
+test "lists scroll in whole screen pixels" {
+    let a = App.new(Palette.plain(.Dark), WINDOW_W_PT, WINDOW_H_PT)
+    assert a.on_pixels(10.3) == 10.0
+    a.scale = 2.0
+    assert a.on_pixels(10.3) == 10.5
+    a.scale = 1.5
+    assert std.f32.abs(a.on_pixels(10.3) * 1.5 - 15.0) < 0.001
+}

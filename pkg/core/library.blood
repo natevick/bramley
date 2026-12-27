@@ -1,0 +1,519 @@
+namespace core
+
+pub const MARGIN: u64 = 20
+pub const QUEUE_AHEAD: u64 = 100
+pub const TOP_UP_AT: u64 = 10
+pub const QUEUE_CAP: u64 = 1_000
+pub const TOP_UP_BATCH: u64 = 16
+pub const LIBRARY_DEADLINE_NS: u64 = 15_000_000_000
+pub const LIBRARY_RETRY_NS: u64 = 5_000_000_000
+
+priv const TOP_UP_RETRIES_NS: [u64; 3] = [5_000_000_000, 30_000_000_000, 60_000_000_000]
+priv const REFUSED_WAITS_NS: [u64; 2] = [250_000_000, 750_000_000]
+priv const TYPING_PAUSE_NS: u64 = 1_000_000_000
+priv const NS_PER_S: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum List { Playlists, Albums, Songs, Tracks, Artists, ArtistAlbums, ArtistSongs, ArtistName }
+
+priv const LISTS: [List; 8] = [.Playlists, .Albums, .Songs, .Tracks, .Artists, .ArtistAlbums, .ArtistSongs, .ArtistName]
+
+fn List.at(list: List) -> u64 {
+    match list {
+        .Playlists => 0,
+        .Albums => 1,
+        .Songs => 2,
+        .Tracks => 3,
+        .Artists => 4,
+        .ArtistAlbums => 5,
+        .ArtistSongs => 6,
+        .ArtistName => 7,
+    }
+}
+
+struct Paged {
+    items: Vec<api.Item> = []
+    next: Option<str> = .None
+    total: Option<u32> = .None
+    pages: u64 = 0
+    busy_until: Option<u64> = .None
+    asked: u64 = 0
+    wanted: bool = false
+    failed: bool = false
+    refused: u64 = 0
+    read: u64 = 0
+    skipped: u64 = 0
+}
+
+priv fn Paged.complete(p: Paged) -> bool { p.pages > 0 && p.next.is_none() }
+
+priv fn Paged.idle(p: Paged, now: u64) -> bool { p.wanted && now >= (p.busy_until ?? 0) }
+
+priv fn Paged.call(p: Paged, list: List, owner: Option<str>) -> Option<api.Call> {
+    if p.next is .Some(link) { return .Some(.Next(link.clone())) }
+    let .Some(id) = owner else { return .None }
+    if list == .ArtistSongs { return .Some(.AlbumTracks(id.clone())) }
+    if p.pages > 0 { return .None }
+    .Some(match list {
+        .Playlists => .Library(.Playlists),
+        .Albums => .Library(.Albums),
+        .Songs => .Library(.Songs),
+        .Artists => .Library(.Artists),
+        .Tracks => if id.starts_with("l.") { .AlbumTracks(id.clone()) } else { .PlaylistTracks(id.clone()) },
+        .ArtistAlbums => if from_catalog(id) { .CatalogArtistAlbums(id.clone()) } else { .ArtistAlbums(id.clone()) },
+        .ArtistName => .LibraryArtist(id.clone()),
+        .ArtistSongs => .AlbumTracks(id.clone()),
+    })
+}
+
+@derive(Copy)
+priv struct Refresh { id: u64, list: List, start: u64, pages: u64 }
+
+priv struct Follow {
+    list: List
+    owner: str
+    next: u64
+    batch: Vec<str>
+    previous: Vec<str> = []
+    generation: Option<u64> = .None
+    tries: u64 = 0
+    sent: u64 = 0
+}
+
+@derive(Copy)
+pub struct Player { pub generation: u64, pub settled: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Jump { Stay, Row(u64), End }
+
+priv struct Sought { list: List, prefix: str }
+
+pub struct Library {
+    pub art: Art
+    pub denied: bool = false
+    pub top_up_failed: bool = false
+    pub playlists_collapsed: bool = false
+    pub mac: bool = false
+    lists: Vec<Paged>
+    follow: Option<Follow> = .None
+    priv playlist: str = ""
+    priv artist: str = ""
+    priv refreshes: Vec<Refresh> = []
+    priv built: u64 = 0
+    priv built_max: u64 = 0
+    priv shown_to: u64 = 0
+    priv sought: Option<Sought> = .None
+    priv typed: str = ""
+    priv typed_at: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListStatus { pub loaded: u64, pub total: Option<u32>, pub pages: u64, pub more: bool, pub failed: bool }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ArtistSongsStatus { pub loaded: u64, pub total: Option<u32>, pub pages: u64, pub more: bool, pub failed: bool, pub skipped: u64 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LibraryStatus {
+    pub playlists: ListStatus
+    pub albums: ListStatus
+    pub songs: ListStatus
+    pub tracks: ListStatus
+    pub artists: ListStatus
+    pub artist_albums: ListStatus
+    pub artist_songs: ArtistSongsStatus
+    pub rows_built: u64
+    pub rows_built_max: u64
+    pub shown_to: u64
+    pub art_textures: u64
+    pub art_decoded: u64
+}
+
+priv fn no_lists() -> Vec<Paged> { [Paged {} for _ in LISTS] }
+
+pub fn Library.new(art_prefix: Option<str>) -> Library { Library { art: Art.new(.Library, art_prefix), lists: no_lists() } }
+
+pub fn from_catalog(id: str) -> bool {
+    for i in 0..id.len() { if id.byte(i) < '0' || id.byte(i) > '9' { return false } }
+    !id.is_empty()
+}
+
+pub fn lists_of(route: desk.Route) -> Vec<List> {
+    match route {
+        .Playlists => [.Playlists],
+        .Albums => [.Albums],
+        .Songs => [.Songs],
+        .Artists => [.Artists],
+        .Artist(id) => if from_catalog(id) { [.ArtistAlbums] } else { [.ArtistAlbums, .ArtistSongs] },
+        .Playlist(id) if id.starts_with("p.") => [.Tracks],
+        .Album(id) if id.starts_with("l.") => [.Tracks],
+        _ => [],
+    }
+}
+
+pub fn Library.items(l: Library, list: List) -> [api.Item] { l.lists[list.at()].items.view_of() }
+
+pub fn Library.failed(l: Library, list: List) -> bool { l.lists[list.at()].failed }
+
+priv fn Library.owner(l: Library, list: List) -> str {
+    match list {
+        .Tracks => l.playlist.clone(),
+        .ArtistAlbums | .ArtistSongs | .ArtistName => l.artist.clone(),
+        .Playlists | .Albums | .Songs | .Artists => "",
+    }
+}
+
+priv fn Library.unread_album(l: Library) -> Option<str> {
+    let read = l.lists[List.ArtistSongs.at()].read
+    let albums = l.lists[List.ArtistAlbums.at()]
+    if albums.complete() && read < albums.items.len() { .Some(albums.items[read].id.clone()) } else { .None }
+}
+
+priv fn Library.next_call(l: Library, list: List) -> Option<api.Call> {
+    l.lists[list.at()].call(list, if list == .ArtistSongs { l.unread_album() } else { .Some(l.owner(list)) })
+}
+
+priv fn Library.more(l: Library, list: List) -> bool {
+    if list != .ArtistSongs { return !l.lists[list.at()].complete() }
+    !l.lists[List.ArtistAlbums.at()].complete() || l.unread_album().is_some() || l.lists[list.at()].next.is_some()
+}
+
+pub fn Library.queued(l: Library, now: u64, signed_in: bool) -> bool {
+    if !signed_in || l.denied { return false }
+    for list in LISTS { if l.lists[list.at()].idle(now) && l.next_call(list).is_some() { return true } }
+    false
+}
+
+pub fn Library.next_due(l: Library) -> Option<u64> {
+    let due: Option<u64> = .None
+    for p in l.lists { due = earlier(due, p.busy_until) }
+    if l.follow is .Some(f) && !f.previous.is_empty() && f.tries < TOP_UP_RETRIES_NS.len() {
+        due = earlier(due, .Some(after(f.sent, TOP_UP_RETRIES_NS[f.tries])))
+    }
+    due
+}
+
+priv fn Library.restart(mut l: Library, list: List) {
+    l.lists[list.at()] = Paged {}
+    l.refreshes.retain({ r => r.list != list })
+}
+
+pub fn Library.open(mut l: Library, route: desk.Route) {
+    l.built = 0
+    match route {
+        .Playlist(id) | .Album(id) => {
+            if lists_of(route).is_empty() || l.playlist == id { return }
+            l.playlist = id.clone()
+            l.restart(.Tracks)
+        }
+        .Artist(id) => {
+            if l.artist != id {
+                l.artist = id.clone()
+                for list in [List.ArtistAlbums, .ArtistSongs, .ArtistName] { l.restart(list) }
+            }
+            if !from_catalog(id) && l.heading().is_none() { l.lists[List.ArtistName.at()].wanted = true }
+        }
+        _ => {}
+    }
+}
+
+pub fn Library.heading(l: Library) -> Option<str> {
+    if from_catalog(l.artist) {
+        let albums = l.items(.ArtistAlbums)
+        return if albums.len() > 0 { albums[0].artist.clone() } else { .None }
+    }
+    for artist in l.items(.Artists) { if artist.id == l.artist { return artist.name.clone() } }
+    let named = l.items(.ArtistName)
+    if named.len() > 0 { named[0].name.clone() } else { .None }
+}
+
+pub fn Library.skipped_notice(l: Library) -> Option<str> {
+    let skipped = l.lists[List.ArtistSongs.at()].skipped
+    if skipped == 0 { return .None }
+    .Some("$skipped album${if skipped == 1 { "" } else { "s" }} couldn't be read.")
+}
+
+pub fn Library.near(mut l: Library, list: List, end: u64) {
+    if end + MARGIN >= l.lists[list.at()].items.len() { l.lists[list.at()].wanted = true }
+    if list == .ArtistSongs && l.lists[list.at()].wanted && !l.lists[List.ArtistAlbums.at()].complete() {
+        l.lists[List.ArtistAlbums.at()].wanted = true
+    }
+}
+
+pub fn Library.drew(mut l: Library, list: List, first: u64, end: u64) {
+    l.near(list, end)
+    l.built += std.u64.saturating_sub(end, first)
+    l.built_max = std.num.max(l.built_max, l.built)
+    l.shown_to = end
+}
+
+pub fn Library.at_end(l: Library, list: List) -> bool { !l.more(list) && l.shown_to == l.items(list).len() }
+
+pub fn Library.reset(mut l: Library) {
+    l.lists = no_lists()
+    l.refreshes = []
+    l.follow = .None
+    l.denied = false
+    l.art.clear()
+}
+
+priv fn Library.used(l: Library) -> bool {
+    for p in l.lists { if p.pages > 0 || p.busy_until.is_some() { return true } }
+    l.denied
+}
+
+pub fn Library.tick(mut l: Library, now: u64, signed_in: bool, mut ids: Ids) -> Vec<api.Job> {
+    if !signed_in {
+        if l.used() { l.reset() }
+        return []
+    }
+    if l.denied { return [] }
+    let jobs: Vec<api.Job> = []
+    let deadline = after(now, LIBRARY_DEADLINE_NS)
+    for list in LISTS {
+        let i = list.at()
+        if !l.lists[i].idle(now) { continue }
+        let .Some(call) = l.next_call(list) else { continue }
+        let id = ids.next()
+        l.lists[i].wanted = false
+        l.lists[i].busy_until = .Some(deadline)
+        l.lists[i].asked = id
+        let revalidate = list != .ArtistSongs
+        if revalidate { l.refreshes.push(Refresh { id, list, start: l.lists[i].items.len(), pages: l.lists[i].pages }) }
+        jobs.push(api.Job { id, call, deadline, revalidate })
+    }
+    jobs
+}
+
+pub fn Library.receive(mut l: Library, a: api.Answer, now: u64) -> bool {
+    if a.refresh { return l.refreshed(a) }
+    for list in LISTS {
+        if l.lists[list.at()].asked != a.id || a.id == 0 { continue }
+        l.lists[list.at()].asked = 0
+        match a.result {
+            .Ok(.Page(page)) => landed(mut l.lists[list.at()], list, page),
+            .Ok(_) => l.wait(list, LIBRARY_RETRY_NS, now),
+            .Err(e) => l.failed_page(list, e, now),
+        }
+        return true
+    }
+    false
+}
+
+priv fn landed(mut p: Paged, list: List, page: api.Page) {
+    p.items.append_cloned(page.items)
+    if list == .ArtistSongs {
+        if page.next.is_none() { p.read += 1 }
+    } else if page.total.is_some() {
+        p.total = page.total
+    }
+    p.next = page.next.clone()
+    p.busy_until = .None
+    p.failed = false
+    p.refused = 0
+    p.wanted = false
+    p.pages += 1
+}
+
+priv fn Library.wait(mut l: Library, list: List, wait_ns: u64, now: u64) {
+    l.lists[list.at()].busy_until = .Some(after(now, wait_ns))
+    l.lists[list.at()].failed = true
+}
+
+priv fn Library.failed_page(mut l: Library, list: List, e: api.Error, now: u64) {
+    let i = list.at()
+    if e is .SignInNeeded {
+        let refused = l.lists[i].refused
+        if refused < REFUSED_WAITS_NS.len() {
+            l.lists[i].refused = refused + 1
+            l.wait(list, REFUSED_WAITS_NS[refused], now)
+            return
+        }
+        l.lists[i].busy_until = .None
+        l.lists[i].failed = true
+        l.denied = true
+    } else if list == .ArtistSongs && permanent(e) {
+        l.lists[i].next = .None
+        l.lists[i].busy_until = .None
+        l.lists[i].read += 1
+        l.lists[i].skipped += 1
+    } else {
+        let asked_s = if e is .RateLimited(seconds) { seconds } else { 0u64 }
+        l.wait(list, std.num.max(LIBRARY_RETRY_NS, std.u64.saturating_mul(asked_s, NS_PER_S)), now)
+    }
+}
+
+priv fn permanent(e: api.Error) -> bool {
+    match e {
+        .Http { status, .. } => status >= 400 && status < 500 && status != 429,
+        .Decode(_) | .Refused(_) | .TooLarge => true,
+        _ => false,
+    }
+}
+
+priv fn Library.refreshed(mut l: Library, a: api.Answer) -> bool {
+    let known: Option<Refresh> = l.refreshes.find({ r => r.id == a.id })
+    let .Some(r) = known else { return false }
+    l.refreshes.retain({ other => other.id != a.id })
+    let i = r.list.at()
+    match a.result {
+        .Ok(.Page(page)) if l.lists[i].items.len() >= r.start => {
+            l.lists[i].items.truncate(r.start)
+            l.lists[i].items.append_cloned(page.items)
+            if page.total.is_some() { l.lists[i].total = page.total }
+            l.lists[i].next = page.next.clone()
+            l.lists[i].pages = r.pages + 1
+        }
+        .Err(.SignInNeeded) => {
+            l.restart(r.list)
+            l.lists[i].wanted = true
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn queue_id(song: api.Item, mac: bool) -> str { if mac && song.catalog_id is .Some(id) { id.clone() } else { song.id.clone() } }
+
+pub fn play(list: List, items: [api.Item], index: u64, mac: bool) -> Option<player.Action> {
+    if index >= items.len() { return .None }
+    match list {
+        .Playlists | .Artists | .ArtistName => .None,
+        .Albums | .ArtistAlbums => .Some(.PlayIn(.Album(items[index].id.clone()), 0)),
+        .Songs | .Tracks | .ArtistSongs => .Some(.PlayIn(.Songs([queue_id(song, mac) for song in items[index..std.num.min(items.len(), index + QUEUE_AHEAD)]]), 0)),
+    }
+}
+
+pub fn Library.click(mut l: Library, list: List, index: u64) -> Option<Click> {
+    if index >= l.items(list).len() { return .None }
+    let id = l.items(list)[index].id.clone()
+    match list {
+        .Playlists => return .Some(.Open(.Playlist(id))),
+        .Artists => return .Some(.Open(.Artist(id))),
+        .ArtistAlbums if from_catalog(l.artist) => return .Some(.Open(.Album(id))),
+        _ => {}
+    }
+    let asked = play(list, l.items(list), index, l.mac)
+    l.follow = .None
+    if asked is .Some(.PlayIn(.Songs(batch), _)) {
+        l.follow = .Some(Follow { list, owner: l.owner(list), next: index + batch.len(), batch: batch.clone() })
+    }
+    let .Some(action) = asked else { return .None }
+    .Some(.Play(action.clone()))
+}
+
+pub fn Library.started(mut l: Library, generation: u64) {
+    let taken: Option<Follow> = std.mem.replace(mut l.follow, .None)
+    let .Some(f) = move taken else { return }
+    if f.generation.is_none() { f.generation = .Some(generation) }
+    l.follow = .Some(f)
+}
+
+pub fn Library.top_up(mut l: Library, snap: player.Snapshot, live: Player, now: u64) -> Option<player.Action> {
+    let taken: Option<Follow> = std.mem.replace(mut l.follow, .None)
+    let .Some(f) = move taken else { return .None }
+    let (keep, action) = l.topped(mut f, snap, live, now)
+    if keep { l.follow = .Some(f) }
+    action
+}
+
+priv fn Library.topped(mut l: Library, mut f: Follow, snap: player.Snapshot, live: Player, now: u64) -> (bool, Option<player.Action>) {
+    if f.generation != .Some(live.generation) { return (f.generation.is_none(), .None) }
+    let .Some(at) = snap.queue_position else { return (true, .None) }
+    let shown = snap.queue.len()
+    if shown == 0 || !live.settled { return (true, .None) }
+    let length = snap.queue_length
+    if std.u64.saturating_add(at, shown) != length || length > std.u64.saturating_add(at, 1 + TOP_UP_AT) { return (true, .None) }
+    let tail = snap.queue[shown - 1].id.clone()
+    if f.previous.contains(tail) {
+        if f.tries >= TOP_UP_RETRIES_NS.len() {
+            l.top_up_failed = true
+            return (false, .None)
+        }
+        if now < after(f.sent, TOP_UP_RETRIES_NS[f.tries]) { return (true, .None) }
+        f.tries += 1
+        f.sent = now
+        return (true, .Some(.TopUp(f.batch.clone())))
+    }
+    if !f.batch.contains(tail) { return (true, .None) }
+    let items = l.items(f.list)
+    let same = f.owner == l.owner(f.list) && f.next <= items.len() && queue_id(items[f.next - 1], l.mac) == f.batch[f.batch.len() - 1]
+    let room = std.u64.saturating_sub(QUEUE_CAP, length)
+    if !same || room == 0 { return (false, .None) }
+    let end = std.num.min(items.len(), f.next + std.num.min(TOP_UP_BATCH, room))
+    if end == f.next {
+        l.lists[f.list.at()].wanted = true
+        return (true, .None)
+    }
+    let batch: Vec<str> = [queue_id(song, l.mac) for song in items[f.next..end]]
+    f.previous = std.mem.replace(mut f.batch, batch.clone())
+    f.next = end
+    f.tries = 0
+    f.sent = now
+    (true, .Some(.TopUp(batch)))
+}
+
+priv fn searchable(text: str) -> str {
+    let kept = ""
+    for c in text.chars() { if std.text.is_alphanumeric(c) { std.text.push_char(mut kept, c) } }
+    std.text.lower(kept)
+}
+
+priv fn jumps(list: List) -> bool { list == .Artists || list == .Albums }
+
+pub fn Library.typed(mut l: Library, list: List, text: str, now: u64) {
+    let letters = searchable(text)
+    if letters.is_empty() || !jumps(list) { return }
+    if now > after(l.typed_at, TYPING_PAUSE_NS) { l.typed = "" }
+    l.typed.push(letters)
+    l.typed_at = now
+    l.sought = .Some(Sought { list, prefix: l.typed.clone() })
+}
+
+pub fn Library.typing_until(l: Library) -> u64 { if l.typed.is_empty() { 0 } else { after(l.typed_at, TYPING_PAUSE_NS) } }
+
+pub fn Library.jump_letter(mut l: Library, list: List, letter: u32) {
+    let shown = ""
+    std.text.push_char(mut shown, std.text.Char(letter))
+    l.sought = .Some(Sought { list, prefix: searchable(shown) })
+    l.typed = ""
+}
+
+pub fn Library.jump_to(mut l: Library, list: List) -> Jump {
+    let wanted: Option<str> = if l.sought is .Some(s) && s.list == list { .Some(s.prefix.clone()) } else { .None }
+    let .Some(prefix) = wanted else { return .Stay }
+    let items = l.items(list)
+    for i in 0..items.len() {
+        if items[i].name is .Some(name) && searchable(name).starts_with(prefix) {
+            l.sought = .None
+            return .Row(i)
+        }
+    }
+    if l.more(list) { return .End }
+    l.sought = .None
+    .Stay
+}
+
+pub fn Library.status(l: Library) -> LibraryStatus {
+    let songs = l.list_status(.ArtistSongs)
+    LibraryStatus {
+        playlists: l.list_status(.Playlists)
+        albums: l.list_status(.Albums)
+        songs: l.list_status(.Songs)
+        tracks: l.list_status(.Tracks)
+        artists: l.list_status(.Artists)
+        artist_albums: l.list_status(.ArtistAlbums)
+        artist_songs: ArtistSongsStatus { loaded: songs.loaded, total: songs.total, pages: songs.pages, more: l.more(.ArtistSongs), failed: songs.failed, skipped: l.lists[List.ArtistSongs.at()].skipped }
+        rows_built: l.built
+        rows_built_max: l.built_max
+        shown_to: l.shown_to
+        art_textures: l.art.held()
+        art_decoded: l.art.decoded()
+    }
+}
+
+priv fn Library.list_status(l: Library, list: List) -> ListStatus {
+    let p = l.lists[list.at()]
+    ListStatus { loaded: p.items.len(), total: p.total, pages: p.pages, more: p.next.is_some(), failed: p.failed }
+}

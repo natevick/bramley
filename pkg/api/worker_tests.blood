@@ -1,0 +1,316 @@
+namespace api
+
+priv const SONGS: str = "/v1/me/library/songs"
+priv const TEN_SECONDS: u64 = 10_000_000_000
+
+priv fn shelf() -> Call { .Library(.Songs) }
+
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + TEN_SECONDS }
+
+priv fn is_none(reply: Option<Reply>) -> bool { reply.is_none() }
+
+priv fn stale_names(reply: Option<Reply>) -> str {
+    let .Some(found) = reply else { return "nothing" }
+    names(found)
+}
+
+priv struct Rig { jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer> }
+
+priv fn Rig.new() -> Rig { Rig { jobs: std.sync.Channel.new(0), answers: std.sync.Channel.new(0) } }
+
+priv fn Rig.close(move r: Rig) {
+    let Rig { jobs, answers } = move r
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+}
+
+priv fn Rig.send(r: Rig, move job: Job) { let _ = r.jobs.send(move job) }
+
+priv struct Heard { id: u64, refresh: bool, text: str }
+
+priv fn Rig.next(r: Rig) -> Heard {
+    match r.answers.recv_timeout(TEN_SECONDS) {
+        .Err(_) => Heard { id: 0, refresh: false, text: "no answer" },
+        .Ok(a) => {
+            let text = match a.result {
+                .Ok(reply) => match reply {
+                    .Page(_) => names(reply),
+                    .Search(found) => "found ${found.songs.items[0].id}",
+                    .Storefront(id) => id.clone(),
+                    .Detail(_) => "detail",
+                },
+                .Err(e) => "$e",
+            }
+            Heard { id: a.id, refresh: a.refresh, text }
+        }
+    }
+}
+
+test "the worker answers each job, and drops one past its deadline" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, Fake.Server } {
+        searchable([ok(fixture("search")?)])?
+        let c = plain()
+        defer Client.close(move c)
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        rig.send(Job { id: 1, call: .Search("late"), deadline: std.sys.Clock.now() })
+        rig.send(Job { id: 2, call: .Search("a"), deadline: soon() })
+        rig.send(Job { id: 3, call: .Album(".."), deadline: soon() })
+        scope {
+            let worker = fork { serve(c, rig.jobs, rig.answers) }
+            let (first, second) = (rig.next(), rig.next())
+            rig.jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            assert first.id == 2 && first.text == "found 1000001"
+            assert second.id == 3 && second.text == "request refused: \"..\" is not an id"
+        }
+        assert rig.answers.len() == 0
+        for target in targets() { assert !target.contains("late") }
+    }
+}
+
+test "newer UI searches supersede queued ones, but CLI jobs always run" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, Fake.Server } {
+        searchable([ok(fixture("search")?)])?
+        let c = plain()
+        defer Client.close(move c)
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        rig.send(Job { id: 1, call: .Storefront, deadline: soon() })
+        Fake.hold(true)
+        scope {
+            let worker = fork { serve(c, rig.jobs, rig.answers) }
+            Fake.await_request()
+            rig.send(Job { id: 2, call: .Search("ui-a"), deadline: soon(), supersedable: true })
+            rig.send(Job { id: 3, call: .Search("cli"), deadline: soon() })
+            rig.send(Job { id: 4, call: .Search("ui-ab"), deadline: soon(), supersedable: true })
+            rig.send(Job { id: 5, call: .Search("cli-2"), deadline: soon() })
+            Fake.hold(false)
+            let heard = [rig.next() for _ in 0u64..5]
+            rig.jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            assert [h.id for h in heard] == [1, 2, 3, 4, 5]
+            assert [h.text.clone() for h in heard] == ["us", "superseded by a newer search", "found 1000001", "found 1000001", "found 1000001"]
+        }
+        for target in targets() { assert !target.contains("term=ui-a&") }
+    }
+}
+
+test "another account's key misses and no token is in the cache" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-scope")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["one"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        assert is_none(c.stale(shelf()))
+        let _ = c.run(shelf())?
+        assert stale_names(c.stale(shelf())) == "one"
+        assert s.counts().hits == 1 && s.counts().misses == 1
+        Fake.sign_in(.Some("another-user-token-0123456789"))
+        assert is_none(c.stale(shelf()))
+        Fake.sign_in(.None)
+        assert is_none(c.stale(shelf()))
+        let files = std.sys.Fs.list(t.join("api")?)?
+        assert files.len() == 1
+        for file in files {
+            let text = std.sys.Fs.read_text(t.join("api/${file.name}")?)?
+            for token in [USER, DEVELOPER] { assert !file.name.contains(token) && !text.contains(token) }
+        }
+    }
+}
+
+test "only browse paths are cached: never search, recent plays or the storefront" {
+    for path in ["/v1/me/storefront", "/v1/me/recent/played", "/v1/catalog/us/search", "/v1/catalog/us/search?term=a"] { assert allowed(path) && !browse(path) }
+    for path in [SONGS, "/v1/me/library/albums/l.1/tracks", "/v1/catalog/us/albums/1", "/v1/me/library/songs?offset=100"] { assert browse(path) }
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-never")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        searchable([ok(fixture("search")?)])?
+        Fake.route("/v1/me/recent/played", [ok(songs(["one"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(.Search("a"))?
+        let _ = c.run(.RecentlyPlayed)?
+        assert is_none(c.stale(.Search("a"))) && is_none(c.stale(.RecentlyPlayed))
+        let files = std.sys.Fs.list(t.join("api")?)?
+        assert files.len() == 1 && std.sys.Fs.read_text(t.join("api/${files[0].name}")?)? == "us"
+    }
+}
+
+test "a catalog page is found after a restart through the remembered storefront" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-hint")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route("/v1/me/storefront", [ok(fixture("storefront")?)])
+        Fake.route("/v1/catalog/us/albums/2000001", [ok(fixture("album")?)])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(.Album("2000001"))?
+        let restarted = caching(s)
+        defer Client.close(move restarted)
+        assert restarted.stale(.Album("2000001")) is .Some(found) && found is .Detail(_)
+        assert Fake.hits().len() == 2
+        std.sys.write_text(entry_path(s, ["storefront", digest([USER])]), "../x")?
+        let tampered = caching(s)
+        defer Client.close(move tampered)
+        assert is_none(tampered.stale(.Album("2000001")))
+    }
+}
+
+test "a stale page is refreshed only when the fresh one differs" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-swr")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["old"])), ok(songs(["old"])), ok(songs(["new"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(shelf())?
+        let .Some(stale) = c.stale(shelf()) else { return std.r#test.fail_msg("nothing cached") }
+        assert c.revalidate(shelf(), stale).is_none() && Fake.hits().len() == 2
+        assert c.revalidate(shelf(), stale) is .Some(fresh) && fresh is .Ok(reply) && names(reply) == "new"
+        assert stale_names(c.stale(shelf())) == "new" && s.counts().revalidations == 2
+    }
+}
+
+test "a 403 on revalidation reaches the refresh and drops the page, other errors keep it" {
+    provide { std.sys.Host, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-revoked")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["kept"])), status(500, "{}"), status(403, "{}")])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(shelf())?
+        let .Some(stale) = c.stale(shelf()) else { return std.r#test.fail_msg("nothing cached") }
+        assert c.revalidate(shelf(), stale).is_none() && stale_names(c.stale(shelf())) == "kept"
+        assert c.revalidate(shelf(), stale) == .Some(.Err(.SignInNeeded))
+        assert is_none(c.stale(shelf()))
+    }
+}
+
+test "the worker answers from the cache at once, then revalidates, and a revoked token ends that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-worker")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["old"])), ok(songs(["new"])), status(403, "{}")])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(shelf())?
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        scope {
+            let worker = fork { serve(c, rig.jobs, rig.answers) }
+            let heard: Vec<Heard> = []
+            for id in 1u64..3 {
+                rig.send(Job { id, call: shelf(), deadline: soon(), revalidate: true })
+                heard.push(rig.next())
+                heard.push(rig.next())
+            }
+            rig.send(Job { id: 3, call: shelf(), deadline: soon(), revalidate: true })
+            heard.push(rig.next())
+            rig.jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            assert [h.text.clone() for h in heard] == ["old", "new", "new", "sign in needed", "sign in needed"]
+            assert [h.refresh for h in heard] == [false, true, false, true, false]
+        }
+    }
+}
+
+priv fn revisit(id: u64, page: u64) -> Job needs { std.sys.Clock } {
+    Job { id, call: .Next("$SONGS?offset=$page"), deadline: soon(), revalidate: true }
+}
+
+test "stale hits queue for one revalidation at a time, deduped and capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-bounded")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["old"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        for page in 0u64..12 { let _ = c.run(.Next("$SONGS?offset=$page"))? }
+        Fake.route(SONGS, [ok(songs(["new"]))])
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        Fake.hold(true)
+        scope {
+            let worker = fork { serve(c, rig.jobs, rig.answers) }
+            for id in 0u64..24 { rig.send(revisit(id, if id < 12 { id } else { 0 })) }
+            let burst = [rig.next() for _ in 0u64..24]
+            Fake.hold(false)
+            let refreshed = [rig.next() for _ in 0u64..8]
+            Fake.hold(true)
+            for id in 100u64..105 { rig.send(revisit(id, 11)) }
+            let again = [rig.next() for _ in 0u64..5]
+            Fake.hold(false)
+            let once = rig.next()
+            rig.send(revisit(200, 10))
+            let (last, last_fresh) = (rig.next(), rig.next())
+            rig.jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            for h in burst { assert h.text == "old" && !h.refresh }
+            assert [h.id for h in refreshed] == [0, 1, 2, 3, 4, 5, 6, 7]
+            for h in refreshed { assert h.text == "new" && h.refresh }
+            for h in again { assert h.text == "old" && !h.refresh }
+            assert once.id == 100 && once.refresh
+            assert last.id == 200 && last.text == "old" && last_fresh.id == 200 && last_fresh.refresh
+            assert rig.answers.len() == 0 && Fake.hits().len() == 12 + 8 + 1 + 1 && Fake.peak() == 1
+        }
+    }
+}
+
+test "a failure while reading the cache does not end the worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-locked")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["one"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(shelf())?
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        Fake.fail_readings(1)
+        scope {
+            let worker = fork { serve(c, rig.jobs, rig.answers) }
+            for id in 1u64..3 { rig.send(Job { id, call: shelf(), deadline: soon(), revalidate: true }) }
+            let (first, second) = (rig.next(), rig.next())
+            rig.jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            assert first.text == "one" && second.text == "one"
+        }
+    }
+}
+
+test "a job that did not ask for revalidation always goes to the network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake.Server } {
+        let t = std.r#test.TempDir.with_prefix("api-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Store.open(t.path(), "api", API_CAP)?
+        defer Store.close(move s)
+        Fake.route(SONGS, [ok(songs(["one"])), ok(songs(["two"]))])
+        let c = caching(s)
+        defer Client.close(move c)
+        let _ = c.run(shelf())?
+        let rig = Rig.new()
+        defer Rig.close(move rig)
+        rig.send(Job { id: 1, call: shelf(), deadline: soon() })
+        rig.jobs.close()
+        scope { serve(c, rig.jobs, rig.answers) }
+        assert rig.next().text == "two" && Fake.hits().len() == 2
+    }
+}

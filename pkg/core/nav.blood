@@ -1,0 +1,72 @@
+namespace core
+
+pub const BACK_LIMIT: u64 = 32
+
+pub fn title(route: desk.Route) -> str {
+    match route {
+        .Home => "Home",
+        .Search => "Search",
+        .Artists => "Artists",
+        .Artist(_) => "Artist",
+        .Playlists => "Playlists",
+        .Albums => "Albums",
+        .Songs => "Songs",
+        .Album(_) => "Album",
+        .Playlist(_) => "Playlist",
+    }
+}
+
+pub fn lists(route: desk.Route) -> bool {
+    match route {
+        .Artists | .Artist(_) | .Playlists | .Albums | .Songs => true,
+        .Playlist(id) => id.starts_with("p."),
+        .Album(id) => id.starts_with("l."),
+        .Home | .Search => false,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Nav { Go(desk.Route), Back, ToggleQueue, ToggleDrawer, ToggleHelp, FocusSearch, Scroll(desk.Edge) }
+
+pub struct Shell {
+    pub route: desk.Route = .Home
+    pub queue_open: bool = false
+    pub drawer_open: bool = false
+    pub help_open: bool = false
+    pub focus_search: bool = false
+    pub query: str = ""
+    pub scroll: Option<desk.Edge> = .None
+    priv past: Vec<desk.Route> = []
+}
+
+pub fn Shell.new() -> Shell { Shell {} }
+
+pub fn Shell.can_go_back(s: Shell) -> bool { !s.past.is_empty() }
+
+priv fn Shell.go(mut s: Shell, route: desk.Route) {
+    s.drawer_open = false
+    if route == s.route { return }
+    if s.past.len() == BACK_LIMIT { s.past = [r.clone() for r in s.past.view_of()[1..]] }
+    s.past.push(std.mem.replace(mut s.route, route.clone()))
+    s.scroll = .None
+}
+
+pub fn Shell.apply(mut s: Shell, nav: Nav) {
+    match nav {
+        .Go(route) => s.go(route),
+        .Back => {
+            if (try s.past.pop()) is .Ok(route) {
+                s.route = route.clone()
+                s.scroll = .None
+            }
+        }
+        .ToggleQueue => s.queue_open = !s.queue_open,
+        .ToggleDrawer => s.drawer_open = !s.drawer_open,
+        .ToggleHelp => s.help_open = !s.help_open,
+        .FocusSearch => {
+            s.go(.Search)
+            s.focus_search = true
+        }
+        .Scroll(edge) => s.scroll = .Some(edge),
+    }
+}

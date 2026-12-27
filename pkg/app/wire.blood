@@ -1,0 +1,64 @@
+namespace app
+
+priv const MAX_IDLE: u64 = 10
+
+priv linear struct Pool { idle: Vec<net.Client>, generation: u64 }
+
+priv fn Pool.empty(mut p: Pool) needs { net.Curl } {
+    let idle = std.mem.replace(mut p.idle, Vec.new_linear<net.Client>())
+    Vec.drain_with(move idle) { move client => net.Client.free(move client) }
+}
+
+priv fn close_pool(move pool: Shared<Mutex<Pool>>) needs { net.Curl } {
+    Shared.release_mutex_with(move pool) { move p =>
+        let Pool { idle, generation: _ } = move p
+        Vec.drain_with(move idle) { move client => net.Client.free(move client) }
+    }
+}
+
+pub layer Wire(https_only: bool): api.Http needs { net.Curl, std.sys.Clock } {
+    let pool: Shared<Mutex<Pool>> = Shared.new_mutex<Pool>(Pool { idle: Vec.new_linear<net.Client>(), generation: 0 })
+    defer close_pool(move pool)
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } { send_on(pool, https_only, request)? }
+}
+
+priv fn send_on(pool: Shared<Mutex<Pool>>, https_only: bool, request: api.Request) -> api.Response needs { net.Curl, std.sys.Clock } fails { api.HttpError } {
+    let (kept, generation) = Shared.with_mutex(pool, { mut p =>
+        if request.fresh { drop_pool(mut p) }
+        ((try p.idle.pop_linear()).ok(), p.generation)
+    })
+    let client = match move kept {
+        .Some(client) => move client,
+        .None => net.Client.new(net.Options { https_only }),
+    }
+    let limits = request.limits
+    let got = client.perform(net.Request {
+        method: request.method.clone(),
+        url: request.url.clone(),
+        headers: [net.Header { name: h.name.clone(), value: h.value.clone() } for h in request.headers],
+        body: if request.body.is_empty() { .None } else { .Some(request.body.clone()) },
+        timeout_ms: limits.total_ms,
+        direct: .Some(net.Direct { connect_ms: limits.connect_ms, reply_ms: limits.receive_ms, max_body_bytes: limits.max_body }),
+    })
+    let broken = got.error.is_some() && !got.too_large
+    Shared.with_mutex(pool, { mut p =>
+        if broken { drop_pool(mut p) }
+        if broken || request.fresh || p.generation != generation || p.idle.len() >= MAX_IDLE {
+            net.Client.free(move client)
+        } else {
+            p.idle.push_linear(move client)
+        }
+    })
+    if got.too_large { fail .TooLarge }
+    if got.error is .Some(why) { fail .Transport(why.clone()) }
+    api.Response {
+        status: got.status.to_u16(),
+        headers: [api.Header { name: h.name.clone(), value: h.value.clone() } for h in got.headers],
+        body: got.body.clone(),
+    }
+}
+
+priv fn drop_pool(mut p: Pool) needs { net.Curl } {
+    p.generation += 1
+    p.empty()
+}

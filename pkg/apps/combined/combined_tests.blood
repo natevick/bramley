@@ -1,0 +1,37 @@
+namespace combined
+
+test "clear sound at the start is not counted as decrypted sound" {
+    let p = Progress.new()
+    p.note_sample(false, 0)
+    p.note_played(48000)
+    assert !p.heard_decrypted(48000)
+    p.note_sample(true, 480000)
+    p.note_played(480000)
+    assert !p.heard_decrypted(48000)
+    p.note_played(527999)
+    assert !p.heard_decrypted(48000)
+    p.note_played(528000)
+    assert p.heard_decrypted(48000)
+}
+
+test "a clear sample after the first protected one is counted" {
+    let p = Progress.new()
+    p.note_sample(false, 0)
+    p.note_sample(true, 1024)
+    p.note_sample(true, 2048)
+    assert p.clear_after() == 0
+    p.note_sample(false, 3072)
+    assert p.clear_after() == 1
+}
+
+test "options are read, and a missing one is refused" {
+    let all: Vec<str> = ["--server", "unix:/x", "--sink", "s", "--cdm", "/c", "--playlist", "p", "--seconds", "90"]
+    assert parse_args(all) is .Some(o) && o.seconds == 90.0 && o.sabotage == .None && !o.musickit && !o.plan.hold_all
+    let more = all.clone()
+    more.push("--hold-all")
+    more.push("--musickit")
+    more.push("--sabotage-stop")
+    assert parse_args(more) is .Some(m) && m.plan.hold_all && m.musickit && m.sabotage == .Stop
+    assert parse_args(["--server", "unix:/x"]) is .None
+    assert parse_args(["--seconds"]) is .None
+}

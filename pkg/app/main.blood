@@ -1,0 +1,21 @@
+namespace app.bramley
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    let args: Vec<str> = [a.clone() for a in std.os.args()]
+    let slot: Option<desk.Slot> = (try desk.own_slot()).ok()
+    if app.warm_starts(args, slot) is .Some(code) { return code }
+    let .Some(own) = slot else { return 1 }
+    let config = try { app.config_dir()? } catch { e => return app.warm_ended(.Err(app.WarmError { why: "$e" })) }
+    let developer = desk.DeveloperToken.system(desk.DEVELOPER_TOKEN_URL, config)
+    defer desk.DeveloperToken.close(move developer)
+    let user = desk.Credentials.system(config)
+    defer desk.Credentials.close(move user)
+    provide { net.Curl, desk.Dbus, desk.Crypt, desk.BusAddress.At(desk.bus_address()), desk.Keyring.System(desk.Waits {}), app.Wire(true) } {
+        warmed(developer, user, own)
+    }
+}
+
+priv fn warmed(developer: view desk.DeveloperToken, user: view desk.Credentials, slot: desk.Slot) -> u8 needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let root = api.cache_dir()
+    provide { app.Tokens(developer, user, .Some(slot.clone())) } { app.warm_ended(try app.warm_run(user, root)) }
+}

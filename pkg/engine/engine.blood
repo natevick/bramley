@@ -1,0 +1,201 @@
+namespace engine
+
+pub struct Options {
+    pub page: js.PageOptions = js.PageOptions {}
+    pub sink: SinkMaker
+    pub cdm: CdmMaker
+}
+
+pub linear struct Engine { pub page: js.Page, priv native: u64, priv last_gc: u64, priv held_after_gc: u64, priv start: u64, priv dips: Vec<str> }
+
+priv const GC_INTERVAL_NS: u64 = 2_000_000_000
+priv const GC_LONGEST_NS: u64 = 10_000_000_000
+priv const GC_WORTH_BYTES: u64 = 512 * 1024
+priv const ACTIVE_WAIT_MS: f64 = 5.0
+pub const IDLE_WAIT_MS: f64 = 60_000.0
+
+pub fn Engine.new(move options: Options) -> Engine
+    needs { js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    let Options { page, sink, cdm } = move options
+    let native = std.hot.box_new<Native>(Native.new(move sink, move cdm))
+    let prepared = try js.Page.prepare(move page, native)
+    let p = match move prepared {
+        .Ok(p) => move p
+        .Err(e) => {
+            std.hot.box_drop<Native>(native)
+            fail e
+        }
+    }
+    let now = std.sys.Clock.now()
+    let e = Engine { page: move p, native, last_gc: now, held_after_gc: 0, start: now, dips: [] }
+    let ready = try e.bind()
+    if ready is .Err(error) {
+        Engine.free(move e)
+        fail error.clone()
+    }
+    e
+}
+
+priv fn Engine.bind(mut e: Engine) needs { js.Quick, Ops } fails { js.Error } {
+    for op in js.ENGINE_OPS { e.page.engine.bind("__op_$op", Ops.op())? }
+    e.page.start()?
+}
+
+pub fn Engine.free(move e: Engine) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let Engine { page, native, .. } = move e
+    js.Page.free(move page)
+    Native.free(std.hot.box_into_inner<Native>(native))
+}
+
+pub fn Engine.run_script(mut e: Engine, name: str, source: str) needs { js.Quick } fails { js.Error } { e.page.run_script(name, source)? }
+
+pub fn Engine.eval_json(mut e: Engine, expression: str) -> std.json.Value needs { js.Quick } fails { js.Error } {
+    let got = e.page.engine.eval("eval", std.bytes.of_str("JSON.stringify(($expression))"))?
+    e.page.drain()
+    let .Text(text) = got else { return .Null }
+    std.json.Value.parse(text) ?? .Null
+}
+
+pub fn Engine.run_gc(mut e: Engine) needs { js.Quick, std.sys.Clock } {
+    e.page.engine.run_gc()
+    e.last_gc = std.sys.Clock.now()
+    e.held_after_gc = e.page.engine.held_bytes()
+    e.page.drain()
+}
+
+priv fn gc_due(since_ns: u64, held: u64, held_after_gc: u64) -> bool {
+    since_ns >= GC_LONGEST_NS || since_ns >= GC_INTERVAL_NS && held >= held_after_gc + GC_WORTH_BYTES
+}
+
+@derive(std.Json)
+priv struct KeyMeta { kid: str, status: u32 }
+
+@derive(std.Json)
+priv struct CdmMeta {
+    type: str
+    ok: Option<bool> = .None
+    promise: Option<u32> = .None
+    sid: Option<str> = .None
+    kind: Option<u32> = .None
+    exception: Option<u32> = .None
+    code: Option<u32> = .None
+    message: Option<str> = .None
+    expiry: Option<f64> = .None
+    keys: Option<Vec<KeyMeta>> = .None
+}
+
+priv fn hex(bytes: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn cdm_meta(event: drm.CdmEvent) -> CdmMeta {
+    match event {
+        .Initialized(ok) => CdmMeta { type: "initialized", ok: .Some(ok) }
+        .NewSession { promise, sid } => CdmMeta { type: "newSession", promise: .Some(promise), sid: .Some(sid.clone()) }
+        .Resolve(promise) => CdmMeta { type: "resolve", promise: .Some(promise) }
+        .Reject { promise, exception, system_code, message } => CdmMeta {
+            type: "reject", promise: .Some(promise), exception: .Some(exception), code: .Some(system_code), message: .Some(message.clone()),
+        }
+        .Message { sid, kind, .. } => CdmMeta { type: "message", sid: .Some(sid.clone()), kind: .Some(kind) }
+        .Keys { sid, keys } => {
+            let shown: Vec<KeyMeta> = []
+            for k in keys { shown.push(KeyMeta { kid: hex(k.kid), status: k.status }) }
+            CdmMeta { type: "keys", sid: .Some(sid.clone()), keys: .Some(move shown) }
+        }
+        .Expiration { sid, expiry } => CdmMeta { type: "expiration", sid: .Some(sid.clone()), expiry: .Some(expiry) }
+        .Closed(sid) => CdmMeta { type: "closed", sid: .Some(sid.clone()) }
+    }
+}
+
+priv fn Engine.deliver_cdm_events(mut e: Engine) -> bool needs { js.Quick, drm.Cdm } {
+    let any = false
+    let keys: Vec<(u32, Cdm)> = std.hot.with_box<Native, Vec<(u32, Cdm)>>(e.native) { n => [(k.id, k.cdm) for k in n.keys] }
+    let all: Vec<(u32, drm.CdmEvent)> = []
+    for (id, cdm) in keys { for event in cdm.poll() { all.push((id, event.clone())) } }
+    for (id, event) in all {
+        any = true
+        let body: js.Value = if event is .Message { body, .. } { .Buffer(body.clone()) } else { .Null }
+        let _ = e.page.platform("dispatchCdm", [number(id), .Text(std.json.encode(cdm_meta(event))), move body])
+        e.page.drain()
+    }
+    any
+}
+
+priv fn Engine.pump_media(mut e: Engine) -> bool needs { js.Quick, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    let n = std.hot.box_take<Native>(e.native)
+    let now = std.sys.Clock.now()
+    let news = n.pump(now)
+    for d in n.take_dips() { e.dips.push(d.line(e.page.segment_in_flight_ns(now))) }
+    std.hot.box_put<Native>(e.native, move n)
+    let any = !news.is_empty()
+    for x in move news {
+        let News { id, payload } = move x
+        let _ = e.page.platform("dispatchMedia", [number(id), .Text(move payload)])
+        e.page.drain()
+        let _ = e.page.run_tasks()
+    }
+    any
+}
+
+@derive(Copy)
+priv struct Pass { busy: bool, next_ms: Option<f64> }
+
+priv fn Engine.pass(mut e: Engine) -> Pass needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    e.page.drain()
+    let landed = e.page.land()
+    let heard = e.deliver_cdm_events()
+    let tasks = e.page.run_tasks()
+    let moved = e.pump_media()
+    Pass { busy: landed || heard || tasks.any || moved, next_ms: tasks.next_ms }
+}
+
+pub fn Engine.tick(mut e: Engine) -> f64
+    needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    if gc_due(std.sys.Clock.now() - e.last_gc, e.page.engine.held_bytes(), e.held_after_gc) { e.run_gc() }
+    let done = e.pass()
+    if done.busy { done = e.pass() }
+    let media_ms = std.hot.with_box<Native, f64>(e.native) { n => n.rest_ms(std.sys.Clock.now()) }
+    if done.busy || media_ms < ACTIVE_WAIT_MS || e.page.in_flight() > 0 {
+        return std.num.clamp(done.next_ms ?? ACTIVE_WAIT_MS, 1.0, ACTIVE_WAIT_MS)
+    }
+    let wait = std.num.min(std.num.clamp(done.next_ms ?? IDLE_WAIT_MS, 1.0, IDLE_WAIT_MS), media_ms)
+    if e.next_cdm_timer_ms() is .Some(ms) { std.num.min(wait, ms.to_f64()) } else { wait }
+}
+
+priv fn Engine.next_cdm_timer_ms(e: Engine) -> Option<u64> needs { drm.Cdm } {
+    let cdms = std.hot.with_box<Native, Vec<Cdm>>(e.native) { n => [k.cdm for k in n.keys] }
+    let soonest: Option<u64> = .None
+    for c in cdms { if c.next_timer_ms() is .Some(ms) { soonest = .Some(std.num.min(ms, soonest ?? ms)) } }
+    soonest
+}
+
+pub fn Engine.rest(e: Engine, ms: f64) needs { net.Curl, std.sys.Clock } {
+    if e.page.in_flight() > 0 {
+        e.page.wait_for_net(std.num.max(ms, 1.0).to_u64())
+    } else {
+        std.sys.Clock.sleep(std.time.nanos((ms * 1_000_000.0).to_u64()))
+    }
+}
+
+pub fn Engine.current_time(e: Engine) -> Option<f64> {
+    std.hot.with_box<Native, Option<f64>>(e.native) {
+        n => if n.primary() is .Some(at) { .Some(secs_of(n.medias[at].time_us())) } else { .None }
+    }
+}
+
+pub fn Engine.item_time(e: Engine) -> Option<f64> {
+    let us = std.hot.with_box<Native, Option<i64>>(e.native) { n => n.item_time_us() }
+    if us is .Some(t) { .Some(secs_of(t)) } else { .None }
+}
+
+pub fn Engine.output_failed(e: Engine) -> bool {
+    std.hot.with_box<Native, bool>(e.native) { n => n.medias.find_index({ m => m.output_failed }).is_some() }
+}
+
+pub fn Engine.output_counts(e: Engine) -> [u64; 8] {
+    std.hot.with_box<Native, [u64; 8]>(e.native) { n => n.output_counts() }
+}
+
+pub fn Engine.take_dips(mut e: Engine) -> Vec<str> { std.mem.take(mut e.dips) }

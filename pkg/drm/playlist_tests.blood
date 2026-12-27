@@ -1,0 +1,37 @@
+namespace drm
+
+test "the test stream's playlist gives its init range, key data and segments" {
+    provide { std.sys.Host } {
+        let p = parse_playlist(std.sys.Fs.read_text("pkg/drm/testdata/tears-audio-cbcs.m3u8")?)?
+        let url = "https://storage.googleapis.com/wvmedia/cbcs/h264/tears/tears_audio_eng_aes_cbcs.mp4"
+        assert p.init == Range { url: url.clone(), start: 0, len: 1003 }
+        assert p.segments.len() == 74
+        assert p.segments[0] == Segment { range: Range { url: url.clone(), start: 1923, len: 162210 }, secs: 10.0078 }
+        assert p.segments[1].range.start == 164133
+        assert p.pssh.len() == 83
+        assert p.pssh.view_of()[4..8].eq("pssh")
+        assert p.segments[0].range.header() == "1923-164132"
+    }
+}
+
+test "a playlist missing a part the gate needs is refused by name" {
+    let map = "#EXT-X-MAP:URI=\"https://a/i.mp4\",BYTERANGE=\"10@0\"\n"
+    let key = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;base64,AAAA\"\n"
+    let segment = "#EXTINF:1.0,\n#EXT-X-BYTERANGE:5@10\nhttps://a/i.mp4\n"
+    let ok: Result<Playlist, PlaylistError> = try parse_playlist("#EXTM3U\n$map$key$segment")
+    assert ok.is_ok()
+    let cases = [
+        ("$map$key$segment", "#EXTM3U"),
+        ("#EXTM3U\n$key$segment", "EXT-X-MAP"),
+        ("#EXTM3U\n$map$segment", "EXT-X-KEY"),
+        ("#EXTM3U\n$map$key", "segments"),
+        ("#EXTM3U\n$map$key#EXTINF:1.0,\nhttps://a/i.mp4\n", "EXT-X-BYTERANGE"),
+        ("#EXTM3U\n$map$key#EXTINF:1.0,\n#EXT-X-BYTERANGE:5\nhttps://a/i.mp4\n", "byte range"),
+        ("#EXTM3U\n$map$key#EXTINF:1.0,\n#EXT-X-BYTERANGE:0@5\nhttps://a/i.mp4\n", "byte range"),
+        ("#EXTM3U\n$map#EXT-X-KEY:URI=\"skd://x\"\n$segment", "key data"),
+    ]
+    for c in cases {
+        let got: Result<Playlist, PlaylistError> = try parse_playlist(c.0)
+        assert got.err() == .Some(PlaylistError { missing: c.1.clone() })
+    }
+}

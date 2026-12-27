@@ -1,0 +1,123 @@
+namespace engine
+
+pub linear struct Lab { pub e: Engine, pub sinks: u64, pub cdms: u64 }
+
+priv const PRELUDE: str = r#"
+globalThis.log = []; globalThis.done = false;
+globalThis.L = x => log.push(x);
+globalThis.outcome = (name, p) => p.then(() => L(name + ":ok"), e => L(name + ":" + e.name));
+globalThis.later = ms => new Promise(r => setTimeout(r, ms));
+globalThis.keys = async () => (await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [{ initDataTypes: ["cenc"], audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }])).createMediaKeys();
+"#
+
+priv const MEDIA_PRELUDE: str = r#"
+globalThis.H = h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+globalThis.bytes = H("ALL");
+globalThis.mediaOnly = H("SEGMENT");
+globalThis.audio = document.createElement("audio");
+globalThis.fresh = () => {
+    const ms = new MediaSource();
+    const opened = new Promise(r => ms.addEventListener("sourceopen", r, { once: true }));
+    return { ms, opened };
+};
+globalThis.fill = async (ms, opened, data) => {
+    await opened;
+    const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    sb.appendBuffer(data);
+    await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+    return sb;
+};
+globalThis.next = (target, type) => new Promise(r => target.addEventListener(type, r, { once: true }));
+"#
+
+priv const ELEMENT_EVENTS: str = r#"for (const t of ["emptied", "play", "playing", "pause", "waiting", "ended", "error"]) audio.addEventListener(t, () => L("ev:" + t));"#
+
+priv fn new_lab() -> Lab
+    needs { js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    let sinks = std.hot.box_new<FakeSinks>(FakeSinks {})
+    let cdms = std.hot.box_new<FakeCdms>(FakeCdms {})
+    let page = js.PageOptions { net: net.Options { https_only: false } }
+    let e = Engine.new(Options { page: move page, sink: .Fake(sinks), cdm: .Fake(cdms) })?
+    let ready = try e.run_script("prelude.js", PRELUDE)
+    if ready is .Err(x) {
+        Engine.free(move e)
+        fail x.clone()
+    }
+    Lab { e: move e, sinks, cdms }
+}
+
+pub fn Lab.with_media(mut lab: Lab) needs { js.Quick, std.sys.Fs } fails { js.Error, std.sys.IoError } {
+    lab.with_bytes(segments()?.all)?
+}
+
+pub fn Lab.with_bytes(mut lab: Lab, all: Vec<u8>) needs { js.Quick, std.sys.Fs } fails { js.Error, std.sys.IoError } {
+    lab.e.run_script("media.js", MEDIA_PRELUDE.replace("ALL", hex(all)).replace("SEGMENT", hex(segments()?.media[0])))?
+}
+
+pub fn Lab.free(move lab: Lab) needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let Lab { e, sinks, cdms } = move lab
+    Engine.free(move e)
+    let ids = std.hot.with_box<FakeSinks, Vec<u64>>(sinks) { x => x.ids.clone() }
+    for id in ids { std.hot.box_drop<FakeSink>(id) }
+    std.hot.box_drop<FakeSinks>(sinks)
+    let made = std.hot.with_box<FakeCdms, Vec<u64>>(cdms) { x => x.ids.clone() }
+    for id in made { std.hot.box_drop<FakeCdm>(id) }
+    std.hot.box_drop<FakeCdms>(cdms)
+}
+
+pub fn Lab.sink_ids(lab: Lab) -> Vec<u64> { std.hot.with_box<FakeSinks, Vec<u64>>(lab.sinks) { x => x.ids.clone() } }
+
+pub fn Lab.last_cdm(lab: Lab) -> u64 { std.hot.with_box<FakeCdms, u64>(lab.cdms) { x => x.ids[x.ids.len() - 1] } }
+
+pub fn Lab.advance(lab: Lab) {
+    for id in lab.sink_ids() { std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.advance(480) } }
+}
+
+pub fn Lab.log(mut lab: Lab) -> Vec<str> needs { js.Quick } fails { js.Error } {
+    let v = lab.e.eval_json("log.map(String)")?
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_str() is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+@derive(Copy)
+pub struct Sample { raw: f64, item: f64 }
+
+pub fn Lab.start(mut lab: Lab, script: str) needs { js.Quick } fails { js.Error } {
+    lab.e.run_script("test.js", "done = false; (async () => { $script })().catch(e => L('threw:' + e)).finally(() => { done = true; });")?
+}
+
+pub fn Lab.sampled(mut lab: Lab, script: str, mut samples: Vec<Sample>) -> Vec<str>
+    needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    lab.start(script)?
+    for _ in 0..8000 {
+        let _ = lab.e.tick()
+        lab.advance()
+        if lab.e.current_time() is .Some(raw) && lab.e.item_time() is .Some(item) { samples.push(Sample { raw, item }) }
+        if lab.e.eval_json("done")?.as_bool() == .Some(true) { return lab.log()? }
+        lab.e.rest(1.0)
+    }
+    let log = lab.log()?
+    log.push("the script never finished")
+    log
+}
+
+pub fn Lab.run(mut lab: Lab, script: str) -> Vec<str>
+    needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } fails { js.Error } {
+    let samples: Vec<Sample> = []
+    lab.sampled(script, mut samples)?
+}
+
+pub fn Lab.first_idle_wait(mut lab: Lab) -> f64 needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    for _ in 0..20 {
+        let wait = lab.e.tick()
+        if wait > 5.0 { return wait }
+    }
+    5.0
+}
+
+priv fn count(log: Vec<str>, entry: str) -> u64 {
+    let n: u64 = 0
+    for l in log { if l == entry { n += 1 } }
+    n
+}

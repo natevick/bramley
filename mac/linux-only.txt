@@ -1,0 +1,158 @@
+core.desktop players see and control what plays, and nothing once signed out
+desk.a damaged secret is unreadable
+desk.a keyring or a bus that stops answering is an error within the wait
+desk.a locked keyring whose prompt is dismissed is an error, never a file
+desk.a peer key outside the group is refused and two sides agree on one key
+desk.a token goes both ways between desk and secret-tool through gnome-keyring
+desk.sign-in through the system keyring survives a restart and imports an old file
+desk.the rig refuses a bus it did not start
+desk.two matching items and a missing default collection are errors
+desk.without a Secret Service on the bus, or without a bus, the file is used
+drm.a CDM callback on a foreign thread stops the process
+drm.a drain is acknowledged by the server, reports the clock, and a flush cancels it
+drm.a library without the CDM's exports fails cleanly every time
+drm.a lost server fails the output
+drm.a named sink that disappears fails the output instead of moving to another sink
+drm.a named sink the server does not have fails, and no stream reaches another sink
+drm.a paused output takes no samples until it is resumed, and stops at once
+drm.a speaker plays on its own thread, opens again after closing, and reports a missing sink
+drm.flush, pause and write never wait on a stalled server
+drm.keys are grouped by session and other events keep their order
+drm.running dry is counted as an underflow and is not a failure
+drm.stopping a paused output closes its connection
+drm.the real CDM starts, writes a license request and refuses a bad license, with and without stored state
+engine.HE-AAC is not advertised
+engine.a CDM that cannot be made rejects createMediaKeys and shows in the status
+engine.a corrupt segment mid playback is a decode error, not the end
+engine.a dip records how much was left and when the last seek landed
+engine.a dip says whether a segment request was in flight
+engine.a failed output is an error event on the element
+engine.a failed output reopens where it left off and a dead one is an error
+engine.a gapless append starting inside the short frame plays every frame once
+engine.a last frame shorter than the lookup slack is written once and the track ends
+engine.a media element relays abort, range and index errors
+engine.a media element's play promise, volume and seek reach native
+engine.a new load at another rate gets its own output, and late underflows still count
+engine.a paused element sleeps until the next timer and a playing one until its next news
+engine.a playing element polls again when its sound runs low, or its last second begins
+engine.a playing engine that sleeps as long as it is told keeps its sound and its news
+engine.a playing play queued before a load does not resolve the new play
+engine.a rate change mid stream drains the old output then opens one at the new rate
+engine.a request in flight keeps the engine polling until it lands
+engine.a seek outside the buffer waits for appended data
+engine.a seek while playing reports waiting then playing
+engine.a seek within the buffer while paused lands exactly and discards queued audio
+engine.a server certificate reaches the CDM, and an empty one is rejected
+engine.a session's promises and events keep their order
+engine.a task queued by a media event runs before the next completion is dispatched
+engine.a valid src clears the error of an unsupported one
+engine.a video source buffer is refused by the native side too
+engine.abort cancels a queued append
+engine.an aborted request does not keep the engine polling
+engine.an append error before metadata is a src not supported error
+engine.an engine with nothing to do sleeps for a minute
+engine.an idle engine wakes for the CDM's next timer
+engine.an output that never acknowledges its drain times out after two seconds
+engine.appended media past the mvhd duration extends it
+engine.appending a document fragment moves its children
+engine.buffered frames decrypt with the init they were appended under
+engine.current time follows rendered audio
+engine.decrypted time counts only decrypted frames at their rate
+engine.detach removes source buffers, and unreachable objects release native state
+engine.drain acks count across tracks and outlive the element that played them
+engine.encrypted frames wait for a key without skipping audio
+engine.ended waits until the output has drained the last frame
+engine.endpoint logging records only the scheme of data URLs
+engine.every server underflow the sink reports is counted once
+engine.failing platform callbacks keep redacted errors
+engine.gain reaches the sink before and after it exists
+engine.host objects are ordinary objects by default
+engine.host ops called with the wrong arguments throw and leave the engine usable
+engine.item time follows a revert that reappends the current item at offset zero
+engine.item time follows a seek that carries the offset with no transition pending
+engine.item time resets at a seamless transition and then advances
+engine.loading a new src while playing does not reject the next play
+engine.looping seeks to the start instead of ending
+engine.media elements get a native player only once a source attaches
+engine.media time that never reaches the output is counted as skipped
+engine.misses are not logged unless diagnostics are loaded
+engine.pause freezes time, corks output and resumes without discarding
+engine.pausing before a new src lets the next play resolve
+engine.persistent state access lets the CDM persist, and temporary access does not
+engine.play before data waits then fires playing
+engine.protected audio plays through EME once its licence arrives
+engine.readiness events follow spec order while paused
+engine.removing the range under the playhead is not an underrun while queued output covers it
+engine.running out of data mid stream fires timeupdate then waiting
+engine.samples that do not decode are counted and never trap
+engine.seeking before metadata sets the start position without events
+engine.seeking to a new init never prerolls a frame of the old one
+engine.session methods enforce the EME state machine
+engine.source buffer setters follow MSE validation, and the window filters appends
+engine.the end of the stream fires timeupdate, pause, ended, and play restarts
+engine.the first init segment sets a NaN duration, so remove works
+engine.the held bytes follow what the page keeps
+engine.timeupdate fires at most every 250 ms while playing
+engine.unknown globals and host properties are logged
+engine.video answers maybe on both elements, but video source buffers fail loudly
+js.JS calls Blood functions and gets their answers
+js.a Blood failure is an Error that JS can catch
+js.a JS exception reaches Blood with its text and script name
+js.a function inside functions does not hold its own copy of the script
+js.a new page starts with an empty HTTP cache
+js.a page closes at once with a request in flight and hangs up on the server
+js.a reply that lands before its request is aborted in the same tick is never delivered
+js.a request in flight keeps the page polling until it lands
+js.a request is answered while the engine thread is still blocked in the tick that made it
+js.a task queued by one completion runs before the next completion is dispatched
+js.a token never reaches the output through print
+js.an aborted request does not keep the page polling
+js.an op that is not built reaches a script as a thrown error
+js.calling something that is not a function fails
+js.closed pages leave no descriptors open
+js.concurrent identical cacheable fetches share one request and no-store makes its own
+js.drain runs promise jobs and reports only unhandled rejections
+js.every kind of function still prints its own source, after its script and a collection
+js.every op that is not built yet throws an error naming itself
+js.failing platform callbacks keep redacted errors
+js.fetch and XHR carry methods, bodies, statuses and headers both ways
+js.fetch and XHR drop forbidden headers before they leave the process
+js.navigator reports Bramley's own user agent and origin
+js.platform.js is the Rust app's file, unchanged
+js.random values are random and op globals are gone
+js.runaway recursion is a JS error and not a crash
+js.scripts are hashed as fetched and truncation happens in memory only
+js.sequential fetches to one host reuse one connection
+js.timers and tasks run in due order and uncaught errors are kept
+js.values cross from Blood to JS
+js.values cross from JS to Blood
+mpris.a D-Bus method called with the wrong type is refused and presses nothing
+mpris.a taken name and a bus that dies end it with one line
+mpris.changes and jumps are signalled once
+mpris.playerctl reads the status and presses play, pause and next
+mpris.signing out withdraws the metadata and leaves the bus, and signing in returns
+mpris.without a session bus it says so once and does nothing
+player.a hung last command is never applied until another command arrives
+player.a hung set queue holds later commands only until the bound
+player.a new queue waits for a top-up in flight but a pause does not
+player.a newer set queue supersedes one still waiting and play uses it
+player.a persistent storefront 403 asks for sign-in after three calls
+player.a script that does not load, or an account that is not authorized, ends in a named error
+player.a storefront 401 asks for sign-in without retrying
+player.a storefront 403 that outlasts the deadline still asks for sign-in
+player.a storefront failure that clears on retry still signs in and plays
+player.a transient storefront failure is retried twice, then is a load failure and not a sign-in
+player.an unauthorized user asks for sign-in without calling the storefront
+player.commands run in order after setup and are ticked before a snapshot
+player.commands wait for sign-in, then run in arrival order
+player.ids are passed as JSON so they cannot run script
+player.losing sign-in or a preview-only account stops playback
+player.play later appends after the queue and is skipped once the queue failed
+player.playback errors survive skipped steps and clear on the next success
+player.player.js is Rust Bramley'\''s file, byte for byte
+player.settling waits until every player thread has ended and gives up on one that has not
+player.shuffle and repeat use MusicKit's public modes and the queue window follows the shuffled order
+player.the player thread loads MusicKit by a script tag, signs it in and applies commands in order
+player.the queue window reads the public queue and jumps only to the item shown
+player.the spawner reads the stored tokens on the player's own thread
+player.the storefront check gives up at one overall deadline whether it hangs or keeps failing

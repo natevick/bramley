@@ -1,0 +1,65 @@
+namespace js
+
+priv const MIN_PREFIX: u64 = 16
+priv const MASK: str = "<redacted>"
+
+pub fn redact(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for secret in secrets {
+        if secret.is_empty() { continue }
+        let encoded = secret.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+        out = mask_forms(out, [secret.clone(), move encoded])
+    }
+    mask_tokens(out)
+}
+
+priv fn mask_forms(text: str, forms: Vec<str>) -> str {
+    let shown = text.clone()
+    for form in forms {
+        let head = if form.len() > MIN_PREFIX && form.is_char_boundary(MIN_PREFIX) { form[0..MIN_PREFIX].clone() } else { form.clone() }
+        let next = ""
+        let from: u64 = 0
+        loop {
+            let i = std.text.find_from(shown, head, from) ?? shown.len()
+            if i == shown.len() { break }
+            let end = i
+            for f in forms { end = std.num.max(end, i + shared_prefix(shown[i..shown.len()], f)) }
+            while !shown.is_char_boundary(end) { end += 1 }
+            next.push(shown[from..i])
+            next.push(MASK)
+            from = end
+        }
+        next.push(shown[from..shown.len()])
+        shown = move next
+    }
+    shown
+}
+
+priv fn shared_prefix(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+priv fn mask_tokens(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let start = std.text.find_from(text, "eyJ", from) ?? text.len()
+        out.push(text[from..start])
+        if start == text.len() { break }
+        let end = start
+        let dots: u64 = 0
+        while end < text.len() && in_token(text.byte(end)) {
+            if text.byte(end) == '.' { dots += 1 }
+            end += 1
+        }
+        if dots >= 2 { out.push("<jwt>") } else { out.push(text[start..end]) }
+        from = end
+    }
+    out
+}
+
+priv fn in_token(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_' || b == '.'
+}

@@ -1,0 +1,251 @@
+namespace engine
+
+pub const QUOTA_BYTES: u64 = 4 * 1024 * 1024
+
+priv const FARTHEST_US: i64 = 1_000_000_000_000_000
+priv const EVICTION_MARGIN_US: i64 = 1_000_000
+priv const RANGE_GAP_US: i64 = 50_000
+
+@derive(Eq, Show)
+pub enum AppendError {
+    Bad(media.Mp4Error)
+    NoInit
+    TooFar
+}
+
+pub struct Frame {
+    pub pts_us: i64
+    pub dur_us: i64
+    pub offset_us: i64
+    pub data: Vec<u8>
+    pub enc: Option<media.SampleEnc>
+    pub init: u64
+}
+
+pub fn Frame.end_us(f: Frame) -> i64 { f.pts_us + f.dur_us }
+
+pub struct Init { pub id: u64, pub track: media.TrackInit }
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: i64, pub end: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct Appended { pub init: bool, pub frames: u64 }
+
+pub struct SourceBuffer {
+    pub id: u32
+    pub mime: str
+    pub frames: Vec<Frame>
+    pub inits: Vec<Init>
+    pub init: Option<u64>
+    pub init_data: Option<Vec<u8>>
+    pub appended_bytes: u64
+    pub bytes: u64
+    pub evicted_frames: u64
+    pub window_us: Span
+    pub spans: Vec<Span>
+    priv pending: Vec<u8>
+    priv quota: u64
+    priv last_init: u64
+}
+
+pub struct MediaSource { pub id: u32, pub duration: f64, pub ended: bool, pub buffers: Vec<u32> }
+
+pub fn us_of(secs: f64) -> i64 {
+    std.num.clamp(std.f64.round(secs * 1_000_000.0).to_i64(), -FARTHEST_US, FARTHEST_US)
+}
+
+pub fn secs_of(us: i64) -> f64 { us.to_f64() / 1_000_000.0 }
+
+pub fn SourceBuffer.new(id: u32, mime: str, quota: u64) -> SourceBuffer {
+    SourceBuffer {
+        id, mime: mime.clone(), frames: [], inits: [], init: .None, init_data: .None, appended_bytes: 0, bytes: 0, evicted_frames: 0
+        window_us: Span { start: 0, end: std.i64.MAX }, spans: [], pending: [], quota, last_init: 0
+    }
+}
+
+pub fn SourceBuffer.abort(mut sb: SourceBuffer) { sb.pending = [] }
+
+pub fn SourceBuffer.first_at(sb: SourceBuffer, us: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = sb.frames.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sb.frames[mid].pts_us < us { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn SourceBuffer.track(sb: SourceBuffer, id: u64) -> Option<view media.TrackInit> {
+    for i in 0..sb.inits.len() { if sb.inits[i].id == id { return .Some(sb.inits[i].track) } }
+    .None
+}
+
+pub fn SourceBuffer.end_us(sb: SourceBuffer) -> Option<i64> {
+    if sb.frames.is_empty() { .None } else { .Some(sb.frames[sb.frames.len() - 1].end_us()) }
+}
+
+pub fn SourceBuffer.offset_us_at(sb: SourceBuffer, us: i64) -> Option<i64> {
+    if sb.frames.is_empty() { return .None }
+    let after = sb.first_at(us.saturating_add(1))
+    .Some(sb.frames[if after == 0 { 0 } else { after - 1 }].offset_us)
+}
+
+pub fn SourceBuffer.find_spans(mut sb: SourceBuffer) {
+    let out: Vec<Span> = []
+    for f in sb.frames {
+        let last = out.len()
+        if last > 0 && f.pts_us - out[last - 1].end <= RANGE_GAP_US {
+            out[last - 1].end = std.num.max(out[last - 1].end, f.end_us())
+        } else {
+            out.push(Span { start: f.pts_us, end: f.end_us() })
+        }
+    }
+    sb.spans = move out
+}
+
+priv fn SourceBuffer.cut(mut sb: SourceBuffer, start: i64, end: i64) -> u64 {
+    if start >= end { return 0 }
+    let from = sb.first_at(start)
+    let to = sb.first_at(end)
+    if from == to { return 0 }
+    for i in from..to { sb.bytes -= sb.frames[i].data.len() }
+    if from == 0 {
+        sb.frames.drop_front(to)
+    } else if to == sb.frames.len() {
+        sb.frames.truncate(from)
+    } else {
+        sb.frames.retain { f => f.pts_us < start || f.pts_us >= end }
+    }
+    to - from
+}
+
+pub fn SourceBuffer.remove(mut sb: SourceBuffer, start: f64, end: f64) {
+    let _ = sb.cut((start * 1_000_000.0).to_i64(), (end * 1_000_000.0).to_i64())
+    sb.find_spans()
+}
+
+pub fn SourceBuffer.evict_for(mut sb: SourceBuffer, incoming: u64, position_us: i64) -> bool {
+    let wanted = sb.pending.len().saturating_add(incoming)
+    if sb.bytes.saturating_add(wanted) <= sb.quota { return true }
+    let limit = position_us - EVICTION_MARGIN_US
+    let cut: Option<i64> = .None
+    let left = sb.bytes
+    for f in sb.frames {
+        if f.end_us() > limit || left.saturating_add(wanted) <= sb.quota { break }
+        left -= f.data.len()
+        cut = .Some(f.end_us())
+    }
+    if cut is .Some(us) {
+        sb.evicted_frames += sb.cut(std.i64.MIN, us)
+        sb.find_spans()
+    }
+    sb.bytes.saturating_add(wanted) <= sb.quota
+}
+
+priv fn SourceBuffer.put(mut sb: SourceBuffer, move f: Frame) {
+    sb.bytes += f.data.len()
+    let n = sb.frames.len()
+    if n > 0 && sb.frames[n - 1].pts_us == f.pts_us {
+        sb.bytes -= sb.frames[n - 1].data.len()
+        sb.frames.truncate(n - 1)
+    }
+    sb.frames.push(move f)
+}
+
+priv fn SourceBuffer.insert(mut sb: SourceBuffer, move batch: Vec<Frame>) {
+    if batch.is_empty() { return }
+    let _ = sb.cut(batch[0].pts_us, batch[batch.len() - 1].end_us())
+    batch.sort_by_key { f => f.pts_us }
+    let at = sb.first_at(batch[0].pts_us)
+    let later: Vec<Frame> = []
+    while sb.frames.len() > at {
+        if sb.frames.try_pop() is .Some(f) {
+            sb.bytes -= f.data.len()
+            later.push(move f)
+        }
+    }
+    for f in move batch {
+        while !later.is_empty() && later[later.len() - 1].pts_us <= f.pts_us {
+            if later.try_pop() is .Some(old) { sb.put(move old) }
+        }
+        sb.put(move f)
+    }
+    while later.try_pop() is .Some(old) { sb.put(move old) }
+}
+
+priv fn SourceBuffer.set_init(mut sb: SourceBuffer, move track: media.TrackInit) {
+    if !track.pssh.is_empty() { sb.init_data = .Some(track.pssh.clone()) }
+    let used: Vec<u64> = []
+    for f in sb.frames { if used.is_empty() || used[used.len() - 1] != f.init { used.push(f.init) } }
+    sb.inits.retain { i => used.contains(i.id) }
+    sb.last_init += 1
+    sb.init = .Some(sb.last_init)
+    sb.inits.push(Init { id: sb.last_init, track: move track })
+}
+
+priv fn SourceBuffer.read_fragment(
+    mut sb: SourceBuffer, buf: [u8], moof: media.BoxRef, offset_us: i64, mut budget: u64,
+) -> u64 fails { AppendError } {
+    let .Some(id) = sb.init else { fail .NoInit }
+    let samples = try {
+        let .Some(track) = sb.track(id) else { fail AppendError.NoInit }
+        media.parse_fragment(buf, moof, track, mut budget)?
+    } catch {
+        AppendError.NoInit => fail .NoInit
+        AppendError.TooFar => fail .TooFar
+        AppendError.Bad(e) => fail .Bad(e)
+        e => fail .Bad(e)
+    }
+    let timescale: u32 = if sb.track(id) is .Some(t) { t.timescale } else { 1 }
+    let frames: Vec<Frame> = []
+    for s in move samples {
+        let media.Sample { dts, dur, data, enc } = move s
+        let pts_us = media.ticks_to_us(dts, timescale).saturating_add(offset_us)
+        let dur_us = media.ticks_to_us(dur.to_i64(), timescale)
+        if pts_us > FARTHEST_US || dur_us > FARTHEST_US { fail .TooFar }
+        if pts_us >= sb.window_us.start && pts_us.saturating_add(dur_us) <= sb.window_us.end {
+            frames.push(Frame { pts_us, dur_us, offset_us, data: move data, enc: move enc, init: id })
+        }
+    }
+    let n = frames.len()
+    sb.insert(move frames)
+    n
+}
+
+pub fn SourceBuffer.append(mut sb: SourceBuffer, more: [u8], offset_us: i64) -> Appended fails { AppendError } {
+    let result = try sb.read_boxes(more, offset_us)
+    sb.find_spans()
+    result?
+}
+
+priv fn SourceBuffer.read_boxes(mut sb: SourceBuffer, more: [u8], offset_us: i64) -> Appended fails { AppendError } {
+    sb.appended_bytes += more.len()
+    let buf = std.mem.take(mut sb.pending)
+    buf.push_bytes(more)
+    let tops = media.boxes(buf, 0, media.complete_top_level(buf))
+    let budget = buf.len()
+    let result = Appended { init: false, frames: 0 }
+    let consumed: u64 = 0
+    let i: u64 = 0
+    while i < tops.len() {
+        let b = tops[i]
+        i += 1
+        if b.is_type("moov") {
+            let track = media.parse_init(buf, b) catch { e => fail .Bad(e) }
+            sb.set_init(move track)
+            result.init = true
+        } else if b.is_type("moof") {
+            if i == tops.len() { break }
+            if tops[i].is_type("mdat") {
+                result.frames += sb.read_fragment(buf, b, offset_us, mut budget)?
+                consumed = tops[i].end
+                i += 1
+                continue
+            }
+        }
+        consumed = b.end
+    }
+    sb.pending = buf.view_of()[consumed..].to_vec()
+    result
+}

@@ -1,0 +1,336 @@
+namespace app
+
+priv const COUNT: u64 = 50
+priv const LOOKUP: u64 = 100
+priv const LIBRARY_PAGE: u64 = 100
+priv const LIBRARY_PAGES: u64 = 10
+priv const STOREFRONT: str = "/v1/me/storefront"
+priv const LIBRARY_ALBUMS: str = "/v1/me/library/albums?limit=100"
+priv const REPLAY: str = "/v1/me/music-summaries?filter%5Byear%5D=latest&views=top-albums,top-songs"
+priv const HEAVY: str = "/v1/me/history/heavy-rotation"
+priv const RECENT: str = "/v1/me/recent/played"
+priv const ADDED: str = "/v1/me/library/recently-added"
+priv const STOREFRONT_DEADLINE_NS: u64 = 10_000_000_000
+priv const STOREFRONT_BACKOFF_MS: [u64; 2] = [250, 750]
+priv const EDITION_WORDS: [str; 11] = ["remaster", "remastered", "deluxe", "expanded", "anniversary", "edition", "mono", "stereo", "bonus", "special", "mix"]
+
+pub struct Source {
+    pub api: str
+    pub art_prefix: Option<str>
+    pub developer: view desk.DeveloperToken
+    pub user: view desk.Credentials
+    pub cache: Option<view api.Store>
+}
+
+priv struct Auth { api: str, art_prefix: Option<str>, developer: str, user: str }
+
+@derive(Eq, Show)
+pub struct Album { pub id: str, pub art: Option<str>, pub edition: str }
+
+@derive(Eq)
+pub enum Pick { Library(Album), Catalog(str) }
+
+priv fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let here = v.clone()
+    for key in path {
+        let next = if key.is_empty() { here.at_view(0) } else { here.get_view(key) }
+        here = match next {
+            .Some(found) => found.to_owned(),
+            .None => .Null,
+        }
+    }
+    here
+}
+
+priv fn text(v: std.json.Value, path: [str]) -> Option<str> { at(v, path).as_str() }
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+
+priv fn parsed(body: [u8]) -> Option<std.json.Value> { (try std.json.Value.parse_bytes(body)).ok() }
+
+priv fn me(auth: Auth) -> Vec<api.Header> {
+    let headers = bearer(auth)
+    headers.push(api.Header { name: "music-user-token", value: auth.user.clone() })
+    headers
+}
+
+priv fn bearer(auth: Auth) -> Vec<api.Header> { [api.Header { name: "authorization", value: "Bearer ${auth.developer}" }] }
+
+priv fn apple_error(got: api.Response, what: str) -> Trouble {
+    let body = parsed(got.body) ?? .Null
+    let first = at(body, ["errors", ""])
+    let detail = text(first, ["detail"]) ?? text(first, ["title"]) ?? ""
+    let why = if detail.is_empty() { "HTTP ${got.status}" } else { "HTTP ${got.status}: $detail" }
+    .Refused { status: got.status, wait_s: api.retry_after(got.headers), why: "$what: $why" }
+}
+
+priv fn within(what: str, e: Trouble) -> Trouble {
+    match e {
+        .DeveloperRejected => .DeveloperRejected,
+        .Refused { status, wait_s, why } => .Refused { status, wait_s, why: "$what: $why" },
+        .Network(why) => .Network("$what: $why"),
+        .Other(why) => .Other("$what: $why"),
+    }
+}
+
+priv fn signed_in(tally: Tally, auth: Auth) -> Option<Vec<u8>> needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    let until = std.sys.Clock.now() + STOREFRONT_DEADLINE_NS
+    let waits: u64 = 0
+    loop {
+        let got = try { ask(tally, "${auth.api}$STOREFRONT", me(auth))? } catch { e => fail within("sign-in check", e) }
+        if got.status == 200 { return .Some(got.body.clone()) }
+        if got.status == 401 { fail .DeveloperRejected }
+        if got.status != 403 { fail apple_error(got, "sign-in check") }
+        if waits == STOREFRONT_BACKOFF_MS.len() { return .None }
+        let wait = STOREFRONT_BACKOFF_MS[waits]
+        if std.sys.Clock.now() + wait * 1_000_000 >= until { return .None }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        waits += 1
+    }
+}
+
+pub fn rank(sources: [Vec<Pick>], found: std.SecureMap<str, Album>, library: [Album]) -> Vec<Album> needs { std.sys.Random } fails { std.sys.IoError } {
+    let ids: std.SecureMap<str, ()> = std.SecureMap.new()?
+    let arts: std.SecureMap<str, ()> = std.SecureMap.new()?
+    let editions: std.SecureMap<str, ()> = std.SecureMap.new()?
+    let out: Vec<Album> = []
+    let ordered: Vec<Album> = []
+    for source in sources {
+        for pick in source {
+            match pick {
+                .Library(a) => ordered.push(a.clone()),
+                .Catalog(id) => { if found.get_view(id) is .Some(a) { ordered.push(a.to_owned()) } }
+            }
+        }
+    }
+    for a in library { ordered.push(a.clone()) }
+    for a in ordered {
+        if unseen(mut ids, a.id) && (a.art.is_none() || unseen(mut arts, a.art ?? "")) && unseen(mut editions, a.edition) { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn unseen(mut seen: std.SecureMap<str, ()>, key: str) -> bool {
+    if seen.contains(key) { return false }
+    seen.insert(key.clone(), ())
+    true
+}
+
+priv fn catalog(id: str) -> bool { (try desk.catalog_id(id)).is_ok() }
+
+priv fn pick(resource: std.json.Value) -> Option<Pick> {
+    let .Some(id) = text(resource, ["id"]) else { return .None }
+    let kind = text(resource, ["type"]) ?? ""
+    if kind == "library-albums" && album(resource) is .Some(a) { return .Some(.Library(a)) }
+    if kind == "albums" && catalog(id) { return .Some(.Catalog(id)) }
+    .None
+}
+
+priv fn picks(resources: [std.json.Value]) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for r in resources { if pick(r) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+priv fn related(list: std.json.Value, relationship: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in items(list) {
+        let found = at(item, ["relationships", relationship.clone(), "data", ""])
+        if !found.is_null() { out.push(found) }
+    }
+    out
+}
+
+priv fn album(resource: std.json.Value) -> Option<Album> {
+    let .Some(id) = text(resource, ["id"]) else { return .None }
+    if !api.segment(id) { return .None }
+    let named: Option<str> = match (text(resource, ["attributes", "artistName"]), text(resource, ["attributes", "name"])) {
+        (.Some(artist), .Some(name)) => edition(artist, name),
+        _ => .None,
+    }
+    .Some(Album { id: id.clone(), art: text(resource, ["attributes", "artwork", "url"]), edition: named ?? id })
+}
+
+priv fn qualifier(span: str) -> bool {
+    let word = ""
+    for c in std.text.chars("${std.text.lower(span)} ") {
+        if std.text.is_alphanumeric(c) {
+            std.text.push_char(mut word, c)
+            continue
+        }
+        for known in EDITION_WORDS { if word == known { return true } }
+        word = ""
+    }
+    false
+}
+
+pub fn edition(artist: str, name: str) -> Option<str> {
+    let title = ""
+    let rest = name.clone()
+    loop {
+        let open = first_of(rest, 0, '(', '[')
+        let close = first_of(rest, open, ')', ']')
+        if close == rest.len() { break }
+        title.push(rest[..open])
+        if !qualifier(rest[open + 1..close]) { title.push(rest[open..close + 1]) }
+        rest = rest[close + 1..].clone()
+    }
+    title.push(rest)
+    let words = std.text.split_whitespace(title)
+    if words.is_empty() { return .None }
+    .Some(std.text.lower("${std.text.join(std.text.split_whitespace(artist), " ")}\0${std.text.join(words, " ")}"))
+}
+
+priv fn first_of(s: str, from: u64, a: u8, b: u8) -> u64 {
+    for i in from..s.len() { if s.byte(i) == a || s.byte(i) == b { return i } }
+    s.len()
+}
+
+priv fn asked(tally: Tally, auth: Auth, path: str, move headers: Vec<api.Header>) -> std.json.Value needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    let got = try ask(tally, "${auth.api}$path", move headers)
+    match got {
+        .Ok(r) if r.status == 200 => parsed(r.body) ?? .Null,
+        .Ok(r) if r.status == 401 => fail .DeveloperRejected,
+        _ => .Null,
+    }
+}
+
+priv fn replay(tally: Tally, auth: Auth, storefront: Option<str>, early: std.sync.Channel<Vec<Pick>>) -> Vec<Vec<Pick>> needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    defer std.sync.Channel.close(early)
+    let views = at(asked(tally, auth, REPLAY, me(auth))?, ["data", "", "views"])
+    let top = picks(related(at(views, ["top-albums", "data"]), "album"))
+    let _ = early.try_send(top.clone())
+    let ids: Vec<str> = []
+    for song in related(at(views, ["top-songs", "data"]), "song") {
+        if text(song, ["id"]) is .Some(id) && catalog(id) { ids.push(id.clone()) }
+    }
+    let .Some(sf) = storefront else { return [top] }
+    if ids.is_empty() { return [top] }
+    let songs = asked(tally, auth, "/v1/catalog/$sf/songs?include=albums&ids=${std.text.join(ids, ",")}", bearer(auth))?
+    [top, picks(related(at(songs, ["data"]), "albums"))]
+}
+
+priv fn listed(tally: Tally, auth: Auth, path: str) -> Vec<Pick> needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    picks(items(at(asked(tally, auth, path, me(auth))?, ["data"])))
+}
+
+priv fn lookup(tally: Tally, auth: Auth, storefront: Option<str>, sources: [Vec<Pick>], mut found: std.SecureMap<str, Album>) needs { api.Http, api.Hooks, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let .Some(sf) = storefront else { return }
+    let seen: std.SecureMap<str, ()> = secure_map()?
+    let ids: Vec<str> = []
+    for source in sources {
+        for p in source { if p is .Catalog(id) && ids.len() < LOOKUP && unseen(mut seen, id) { ids.push(id.clone()) } }
+    }
+    if ids.is_empty() { return }
+    let answer = asked(tally, auth, "/v1/catalog/$sf/albums?include=library&ids=${std.text.join(ids, ",")}", me(auth))?
+    for item in items(at(answer, ["data"])) {
+        let owned = at(item, ["relationships", "library", "data", ""])
+        if text(item, ["id"]) is .Some(id) && album(owned) is .Some(a) { found.insert(id.clone(), a.clone()) }
+    }
+}
+
+priv fn secure_map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { Trouble } {
+    try { std.SecureMap.new()? } catch { std.sys.IoError { .. } => fail .Other("no system randomness") }
+}
+
+priv fn library_albums(tally: Tally, auth: Auth) -> Vec<Album> needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    let what = "library albums"
+    let albums: Vec<Album> = []
+    for page in 0..LIBRARY_PAGES {
+        let url = "${auth.api}$LIBRARY_ALBUMS&offset=${page * LIBRARY_PAGE}"
+        let got = try { ask(tally, url, me(auth))? } catch { e => fail within(what, e) }
+        if got.status == 401 { fail .DeveloperRejected }
+        if got.status != 200 { fail apple_error(got, what) }
+        let .Some(body) = parsed(got.body) else { fail .Other("$what: unreadable response") }
+        let data = at(body, ["data"])
+        if !data.is_array() { fail .Other("the library has no album list") }
+        for item in items(data) { if album(item) is .Some(a) { albums.push(a.clone()) } }
+        if at(body, ["next"]).is_null() || albums.len() >= 2 * COUNT { break }
+    }
+    albums
+}
+
+@derive(Eq)
+pub struct Job { round: u8, index: u64, id: str, url: str }
+
+priv struct Sent {
+    emitted: u64 = 0
+    processed: u64 = 0
+    skipped: u64 = 0
+    grid: Vec<api.HomeCell> = []
+    held: Vec<Job> = []
+}
+
+@derive(Copy)
+priv struct Target { jobs: view std.sync.Channel<Job>, px: u32, hold: bool }
+
+priv fn send(mut sent: Sent, ranked: [Album], target: Target, art_prefix: Option<str>) {
+    for n in sent.processed..ranked.len() {
+        if sent.emitted == COUNT { break }
+        sent.processed += 1
+        let template = ranked[n].art.clone() ?? ""
+        let url = api.art_url(template, target.px) ?? ""
+        if !allowed_art(url, art_prefix) {
+            sent.skipped += 1
+            continue
+        }
+        sent.grid.push(api.HomeCell { id: ranked[n].id.clone(), art: template })
+        let job = Job { round: SHOWN, index: sent.emitted, id: ranked[n].id.clone(), url }
+        if target.hold { sent.held.push(move job) } else { let _ = target.jobs.try_send(move job) }
+        sent.emitted += 1
+    }
+}
+
+priv fn home(tally: Tally, auth: Auth, signed: [u8], target: Target) -> Sent needs { api.Http, api.Hooks, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let id = text(parsed(signed) ?? .Null, ["data", "", "id"]) ?? ""
+    let storefront: Option<str> = if api.segment(id) { .Some(id) } else { .None }
+    let early: std.sync.Channel<Vec<Pick>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move early)
+    let found: std.SecureMap<str, Album> = secure_map()?
+    let sent = Sent {}
+    let failed: Option<Trouble> = .None
+    scope {
+        let played = fork { try replay(tally, auth, storefront, early) }
+        let heavy = fork { try listed(tally, auth, HEAVY) }
+        let recent = fork { try listed(tally, auth, RECENT) }
+        let added = fork { try listed(tally, auth, ADDED) }
+        let library = fork { try library_albums(tally, auth) }
+        if (try early.recv()) is .Ok(top) { failed = (try first_rank(tally, auth, storefront, [top], mut found, mut sent, target)).err() }
+        let sources: Vec<Vec<Pick>> = []
+        match std.tasks.Task.join_ok(move played) {
+            .Ok(lists) => sources.append_cloned(lists),
+            .Err(e) => { if failed.is_none() { failed = .Some(e.clone()) } }
+        }
+        for list in [std.tasks.Task.join_ok(move heavy), std.tasks.Task.join_ok(move recent), std.tasks.Task.join_ok(move added)] {
+            match list {
+                .Ok(found_here) => sources.push(found_here.clone()),
+                .Err(e) => { if failed.is_none() { failed = .Some(e.clone()) } }
+            }
+        }
+        if failed.is_none() { failed = (try first_rank(tally, auth, storefront, sources, mut found, mut sent, target)).err() }
+        let owned = std.tasks.Task.join_ok(move library)
+        if failed.is_none() && sent.emitted < COUNT {
+            match owned {
+                .Ok(albums) => failed = (try fill(mut sent, sources, found, albums, target, auth.art_prefix)).err(),
+                .Err(e) => failed = .Some(e.clone()),
+            }
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    sent
+}
+
+priv fn first_rank(tally: Tally, auth: Auth, storefront: Option<str>, sources: [Vec<Pick>], mut found: std.SecureMap<str, Album>, mut sent: Sent, target: Target) needs { api.Http, api.Hooks, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    lookup(tally, auth, storefront, sources, mut found)?
+    fill(mut sent, sources, found, [], target, auth.art_prefix)?
+}
+
+priv fn fill(mut sent: Sent, sources: [Vec<Pick>], found: std.SecureMap<str, Album>, library: [Album], target: Target, art_prefix: Option<str>) needs { std.sys.Random } fails { Trouble } {
+    let ranked = try { rank(sources, found, library)? } catch { std.sys.IoError { .. } => fail .Other("no system randomness") }
+    send(mut sent, ranked, target, art_prefix)
+}

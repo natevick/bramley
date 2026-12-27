@@ -1,0 +1,81 @@
+namespace net
+
+priv const TLS_SERVER: str = """
+set -e
+cd "$$1"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem 2>openssl.txt
+cat >server.py <<'END'
+import http.server, ssl
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain("cert.pem", "key.pem")
+server.socket = tls.wrap_socket(server.socket, server_side=True)
+print("ACCEPT 127.0.0.1:%d" % server.server_address[1], flush=True)
+server.serve_forever()
+END
+python3 -I server.py >out.txt 2>server.txt </dev/null &
+server=$$!
+tries=0
+while [ ! -e stop ] && [ $$tries -lt 400 ]; do sleep 0.05; tries=$$((tries + 1)); done
+kill $$server
+"""
+
+priv fn run_tls_server(dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", TLS_SERVER, "sh", dir.clone()]
+    try { std.sys.Process.run(cmd)?.stderr.clone() } catch {
+        std.sys.IoError { .. } => "the TLS server did not start"
+        std.sys.Nonzero { .. } => "the TLS server failed"
+    }
+}
+
+priv fn tls_port(dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        let text = std.sys.Fs.read_text("$dir/out.txt") ?? ""
+        for line in text.lines() {
+            if line.starts_with("ACCEPT 127.0.0.1:") { return std.num.parse_u64(line.replace("ACCEPT 127.0.0.1:", "").trim()) ?? 0 }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    0
+}
+
+priv fn tls_get(url: str, ca: Option<str>) -> Response needs { Curl, std.sys.Clock } {
+    let c = Client.new(Options {})
+    c.trusted_ca = ca.clone()
+    let r = c.perform(Request { url: url.clone(), timeout_ms: 5000 })
+    Client.free(move c)
+    r
+}
+
+test "a certificate nobody trusts and a certificate for another host are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let dir = std.r#test.TempDir.with_prefix("net-tls")?
+        let path = dir.path()
+        scope {
+            let server = fork { run_tls_server(path) }
+            let port = tls_port(path)
+            assert port != 0
+            let trusted: Option<str> = .Some("$path/cert.pem")
+            let good = tls_get("https://localhost:$port/", trusted)
+            assert good.error.is_none() && good.status == 200
+            let unknown = tls_get("https://localhost:$port/", .None)
+            assert unknown.status == 0 && (unknown.error ?? "").starts_with("curl 60: ")
+            let other_host = tls_get("https://127.0.0.1:$port/", trusted)
+            assert other_host.status == 0 && (other_host.error ?? "").starts_with("curl 60: ")
+            let _ = try std.sys.write_text("$path/stop", "")
+            assert std.tasks.Task.join_ok(move server) == ""
+        }
+        std.r#test.TempDir.close(move dir)?
+    }
+}
+
+test "Linux connections share one certificate store from the system's own OpenSSL" {
+    provide { Curl } { assert Curl.shares_trust() == (if std.os.target() is .Linux { 1 } else { 0 }) }
+}

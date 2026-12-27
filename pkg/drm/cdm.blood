@@ -1,0 +1,218 @@
+namespace drm
+
+pub extern service Cdm {
+    priv fn load(path: std.ffi.CStr, mut err: [u8]) -> i32 = "bdrm_load"
+    priv fn version() -> std.ffi.CStr = "bdrm_version"
+    priv fn host_version() -> i32 = "bdrm_host_version"
+    priv fn create(interface_version: i32, state: u64) -> Option<std.ffi.MutPtr<u8>> = "bdrm_create"
+    priv fn initialize(h: std.ffi.MutPtr<u8>, persistent: u32) = "bdrm_initialize"
+    priv fn set_server_certificate(h: std.ffi.MutPtr<u8>, promise: u32, cert: [u8]) = "bdrm_set_server_certificate"
+    priv fn create_session(h: std.ffi.MutPtr<u8>, promise: u32, kind: u32, init: [u8]) = "bdrm_create_session"
+    priv fn update_session(h: std.ffi.MutPtr<u8>, promise: u32, sid: [u8], response: [u8]) = "bdrm_update_session"
+    priv fn close_session(h: std.ffi.MutPtr<u8>, promise: u32, sid: [u8]) = "bdrm_close_session"
+    priv fn remove_session(h: std.ffi.MutPtr<u8>, promise: u32, sid: [u8]) = "bdrm_remove_session"
+    priv fn decrypt(
+        h: std.ffi.MutPtr<u8>, scheme: u32, crypt: u32, skip: u32, data: [u8], kid: [u8], iv: [u8],
+        pairs: [u32], pts_us: i64, mut out: [u8], mut size: u32,
+    ) -> u32 = "bdrm_decrypt"
+    priv fn pump(h: std.ffi.MutPtr<u8>) = "bdrm_pump"
+    priv fn next_timer_ms(h: std.ffi.MutPtr<u8>) -> i64 = "bdrm_next_timer_ms"
+    priv fn destroy(h: std.ffi.MutPtr<u8>) = "bdrm_destroy"
+}
+
+@derive(Eq, Show)
+pub struct CdmError { pub text: str }
+
+@derive(Eq, Show)
+pub struct KeyState { pub kid: Vec<u8>, pub status: u32 }
+
+@derive(Eq, Show)
+pub enum CdmEvent {
+    Initialized(bool)
+    NewSession { promise: u32, sid: str }
+    Resolve(u32)
+    Reject { promise: u32, exception: u32, system_code: u32, message: str }
+    Message { sid: str, kind: u32, body: Vec<u8> }
+    Keys { sid: str, keys: Vec<KeyState> }
+    Expiration { sid: str, expiry: f64 }
+    Closed(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decrypted { Done, NoKey, Failed(u32) }
+
+pub struct EncryptedSample {
+    pub cbcs: bool
+    pub crypt: u32
+    pub skip: u32
+    pub data: Vec<u8>
+    pub kid: Vec<u8>
+    pub iv: Vec<u8>
+    pub subsamples: Vec<media.Subsample>
+    pub pts_us: i64
+}
+
+pub struct Inbox { events: Vec<CdmEvent>, pending: Vec<(str, KeyState)>, logs: Vec<str> }
+
+pub linear struct Widevine { priv raw: std.ffi.MutPtr<u8>, priv state: u64 }
+
+priv const INTERFACE: i32 = 10
+priv const MAX_LOGS: u64 = 64
+priv const OUT_ROOM: u64 = 64
+priv const IV_BYTES: u64 = 16
+
+pub fn Inbox.new() -> Inbox { Inbox { events: [], pending: [], logs: [] } }
+
+priv fn on_owning_thread(state: u64, f: (mut Inbox) -> () from { f }) {
+    assert std.hot.try_with_box_mut<Inbox, ()>(state, f) is .Some(_)
+}
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+@target(os: "linux")
+@export("bdrm_on_initialized")
+pub fn on_initialized(state: u64, ok: u32) { on_owning_thread(state) { mut b => b.events.push(.Initialized(ok != 0)) } }
+
+@target(os: "linux")
+@export("bdrm_on_new_session")
+pub fn on_new_session(state: u64, promise: u32, sid: [u8]) {
+    on_owning_thread(state) { mut b => b.events.push(.NewSession { promise, sid: text(sid) }) }
+}
+
+@target(os: "linux")
+@export("bdrm_on_resolve")
+pub fn on_resolve(state: u64, promise: u32) { on_owning_thread(state) { mut b => b.events.push(.Resolve(promise)) } }
+
+@target(os: "linux")
+@export("bdrm_on_reject")
+pub fn on_reject(state: u64, promise: u32, exception: u32, system_code: u32, message: [u8]) {
+    on_owning_thread(state) { mut b => b.events.push(.Reject { promise, exception, system_code, message: text(message) }) }
+}
+
+@target(os: "linux")
+@export("bdrm_on_message")
+pub fn on_message(state: u64, sid: [u8], kind: u32, body: [u8]) {
+    on_owning_thread(state) { mut b => b.events.push(.Message { sid: text(sid), kind, body: body.to_vec() }) }
+}
+
+@target(os: "linux")
+@export("bdrm_on_key")
+pub fn on_key(state: u64, sid: [u8], kid: [u8], status: u32) {
+    on_owning_thread(state) { mut b => b.pending.push((text(sid), KeyState { kid: kid.to_vec(), status })) }
+}
+
+@target(os: "linux")
+@export("bdrm_on_keys_done")
+pub fn on_keys_done(state: u64, sid: [u8]) {
+    on_owning_thread(state) { mut b =>
+        let session = text(sid)
+        let keys: Vec<KeyState> = []
+        for p in std.mem.take(mut b.pending) {
+            if p.0 == session { keys.push(p.1.clone()) }
+        }
+        b.events.push(.Keys { sid: session, keys })
+    }
+}
+
+@target(os: "linux")
+@export("bdrm_on_expiration")
+pub fn on_expiration(state: u64, sid: [u8], expiry: f64) {
+    on_owning_thread(state) { mut b => b.events.push(.Expiration { sid: text(sid), expiry }) }
+}
+
+@target(os: "linux")
+@export("bdrm_on_closed")
+pub fn on_closed(state: u64, sid: [u8]) { on_owning_thread(state) { mut b => b.events.push(.Closed(text(sid))) } }
+
+@target(os: "linux")
+@export("bdrm_on_log")
+pub fn on_log(state: u64, message: std.ffi.CStr) {
+    on_owning_thread(state) { mut b => if b.logs.len() < MAX_LOGS { b.logs.push(message.to_str() ?? "") } }
+}
+
+pub fn Widevine.create(path: str, allow_persistent_state: bool) -> Widevine needs { Cdm } fails { CdmError } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail CdmError { text: "the CDM path holds a NUL byte" }
+        }
+        let err: [u8] = std.slice.new<u8>(512, 0)
+        let rc = Cdm.load(name, mut err)
+        if rc != 0 { fail CdmError { text: "loading $path failed rc=$rc: ${text(err).split("\0")[0]}" } }
+    }
+    let state = std.hot.box_new<Inbox>(Inbox.new())
+    let .Some(raw) = Cdm.create(INTERFACE, state) else {
+        std.hot.box_drop<Inbox>(state)
+        fail CdmError { text: "CreateCdmInstance returned null (host version requested ${Cdm.host_version()})" }
+    }
+    Cdm.initialize(raw, if allow_persistent_state { 1 } else { 0 })
+    Widevine { raw, state }
+}
+
+pub fn Widevine.close(move w: Widevine) needs { Cdm } {
+    let Widevine { raw, state } = move w
+    Cdm.destroy(raw)
+    std.hot.box_drop<Inbox>(state)
+}
+
+pub fn Widevine.set_server_certificate(mut w: Widevine, promise: u32, cert: [u8]) needs { Cdm } {
+    Cdm.set_server_certificate(w.raw, promise, cert)
+}
+
+pub fn Widevine.create_session(mut w: Widevine, promise: u32, init_data_type: u32, init: [u8]) needs { Cdm } {
+    Cdm.create_session(w.raw, promise, init_data_type, init)
+}
+
+pub fn Widevine.update_session(mut w: Widevine, promise: u32, sid: str, response: [u8]) needs { Cdm } {
+    Cdm.update_session(w.raw, promise, std.bytes.of_str(sid), response)
+}
+
+pub fn Widevine.close_session(mut w: Widevine, promise: u32, sid: str) needs { Cdm } {
+    Cdm.close_session(w.raw, promise, std.bytes.of_str(sid))
+}
+
+pub fn Widevine.remove_session(mut w: Widevine, promise: u32, sid: str) needs { Cdm } {
+    Cdm.remove_session(w.raw, promise, std.bytes.of_str(sid))
+}
+
+pub fn Widevine.decrypt(mut w: Widevine, s: EncryptedSample, mut out: Vec<u8>) -> Decrypted needs { Cdm } {
+    let pairs: Vec<u32> = []
+    for x in s.subsamples {
+        pairs.push(x.clear)
+        pairs.push(x.encrypted)
+    }
+    let iv: Vec<u8> = Vec.filled(IV_BYTES, 0)
+    for i in 0..std.num.min(s.iv.len(), IV_BYTES) { iv[i] = s.iv[i] }
+    out.clear()
+    for _ in 0..s.data.len() + OUT_ROOM { out.push(0) }
+    let size: u32 = 0
+    let scheme: u32 = if s.cbcs { 2 } else { 1 }
+    let room = out.len()
+    let status = Cdm.decrypt(
+        w.raw, scheme, s.crypt, s.skip, s.data, s.kid, iv, pairs, s.pts_us, mut out.items.slice_mut(0, room), mut size,
+    )
+    out.truncate(size.to_u64())
+    match status {
+        0 => .Done
+        2 => .NoKey
+        _ => .Failed(status)
+    }
+}
+
+pub fn Widevine.poll(mut w: Widevine) -> Vec<CdmEvent> needs { Cdm } {
+    Cdm.pump(w.raw)
+    std.hot.with_box_mut<Inbox, Vec<CdmEvent>>(w.state) { mut b => std.mem.take(mut b.events) }
+}
+
+pub fn Widevine.next_timer_ms(w: Widevine) -> Option<u64> needs { Cdm } {
+    let ms = Cdm.next_timer_ms(w.raw)
+    if ms < 0 { .None } else { .Some(ms.to_u64()) }
+}
+
+pub fn Widevine.version(w: Widevine) -> str needs { Cdm } {
+    let _ = w.raw
+    Cdm.version().to_str() ?? ""
+}
+
+pub fn Widevine.logs(w: Widevine) -> Vec<str> {
+    std.hot.with_box<Inbox, Vec<str>>(w.state) { b => b.logs.clone() }
+}

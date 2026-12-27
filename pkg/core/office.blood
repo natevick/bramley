@@ -1,0 +1,313 @@
+namespace core
+
+priv const LOAD_LOOK_NS: u64 = 250_000_000
+
+@derive(Copy)
+priv struct Load { round: u64, px: u32 }
+
+priv struct Arrival { round: u64, loaded: app.Loaded }
+
+@derive(Copy)
+priv enum Chore { Check(u64), Ask(u64), Clear(u64) }
+
+priv enum News {
+    Checked { generation: u64, found: Result<bool, str>, storage: Option<str> },
+    Cleared { generation: u64, why: Option<str>, storage: Option<str> },
+    SignedIn { round: u64, storage: Option<str> },
+    PageClosed(u64),
+}
+
+priv struct Porch { round: u64, generation: u64, door: Shared<app.SignIn> }
+
+priv struct Written { path: str, what: str, text: str }
+
+pub struct Setup {
+    pub slot: desk.Slot
+    pub bell: player.Bell
+    pub cache_dir: Option<str> = .None
+    pub status_file: Option<str> = .None
+    pub media_keys: bool = true
+    pub browser: bool = true
+    pub signed_out: bool = true
+    pub scale: f32 = 1.0
+    pub api: str = api.API_BASE
+    pub art_prefix: Option<str> = .None
+}
+
+pub struct Office {
+    setup: Setup
+    priv lock: Option<std.os.Fd>
+    priv listener: Option<std.os.Fd>
+    priv art: Vec<api.Store>
+    priv cache: Vec<api.Store>
+    bell: player.Bell
+    inbox: std.sync.Channel<desk.Envelope>
+    jobs: std.sync.Channel<api.Job>
+    answers: std.sync.Channel<api.Answer>
+    mail: std.sync.Channel<api.Answer>
+    search_art: std.sync.Channel<Asked>
+    recent_art: std.sync.Channel<Asked>
+    detail_art: std.sync.Channel<Asked>
+    library_art: std.sync.Channel<Asked>
+    painted: std.sync.Channel<Painted>
+    loads: std.sync.Channel<Load>
+    loaded: std.sync.Channel<Arrival>
+    chores: std.sync.Channel<Chore>
+    news: std.sync.Channel<News>
+    pages: std.sync.Channel<Porch>
+    files: std.sync.Channel<Written>
+    notes: std.sync.Channel<mpris.Note>
+    wishes: std.sync.Channel<mpris.Wish>
+    generation: std.sync.Atomic<u64>
+    round: std.sync.Atomic<u64>
+    requested: std.sync.Atomic<u64>
+    closing: std.sync.Atomic<bool>
+    tidy: std.sync.Atomic<bool>
+    empty: std.sync.Atomic<bool>
+}
+
+priv fn open_store(root: Option<str>, name: str, cap: u64) -> Vec<api.Store> needs { std.sys.Fs, std.sys.Stdio } {
+    let shelf = Vec.new_linear<api.Store>()
+    if root is .Some(dir) {
+        let store: Result<api.Store, std.sys.IoError> = try api.Store.open(dir, name, cap)
+        match move store {
+            .Ok(s) => shelf.push_linear(move s),
+            .Err(e) => std.sys.Stdio.eprintln("bramley: the $name cache could not be opened: ${e.kind}"),
+        }
+    }
+    shelf
+}
+
+priv fn door_of(move held: Option<desk.Held>) -> (Option<std.os.Fd>, Option<std.os.Fd>) {
+    match move held {
+        .Some(mine) => {
+            let (lock, listener) = desk.Held.lock_and_listener(move mine)
+            (.Some(move lock), .Some(move listener))
+        }
+        .None => (.None, .None),
+    }
+}
+
+pub fn Office.open(setup: Setup, move held: Option<desk.Held>) -> Office needs { std.sys.Fs, std.sys.Stdio } {
+    let (lock, listener) = door_of(move held)
+    Office {
+        setup: setup.clone(), lock: move lock, listener: move listener, bell: setup.bell
+        art: open_store(setup.cache_dir, "art", api.ART_CAP), cache: open_store(setup.cache_dir, "api", api.API_CAP)
+        inbox: std.sync.Channel.new(0)
+        jobs: std.sync.Channel.new(0)
+        answers: std.sync.Channel.new(0)
+        mail: std.sync.Channel.new(0)
+        search_art: std.sync.Channel.new(0)
+        recent_art: std.sync.Channel.new(0)
+        detail_art: std.sync.Channel.new(0)
+        library_art: std.sync.Channel.new(0)
+        painted: std.sync.Channel.new(0)
+        loads: std.sync.Channel.new(0)
+        loaded: std.sync.Channel.new(0)
+        chores: std.sync.Channel.new(0)
+        news: std.sync.Channel.new(0)
+        pages: std.sync.Channel.new(0)
+        files: std.sync.Channel.new(0)
+        notes: std.sync.Channel.new(0)
+        wishes: std.sync.Channel.new(0)
+        generation: std.sync.Atomic.new(0)
+        round: std.sync.Atomic.new(0)
+        requested: std.sync.Atomic.new(0)
+        closing: std.sync.Atomic.new(false)
+        tidy: std.sync.Atomic.new(false)
+        empty: std.sync.Atomic.new(false)
+    }
+}
+
+fn Office.guarded(o: Office) -> bool { o.listener.is_some() }
+fn Office.account(o: Office) -> u64 { o.generation.load(.SeqCst) }
+fn Office.next_account(o: Office) -> u64 { o.generation.fetch_add(1, .SeqCst) + 1 }
+fn Office.current_round(o: Office) -> u64 { o.round.load(.SeqCst) }
+fn Office.covers_requested(o: Office) -> u64 { o.requested.load(.SeqCst) }
+
+fn Office.next_round(o: Office) -> u64 {
+    o.requested.store(0, .SeqCst)
+    o.round.fetch_add(1, .SeqCst) + 1
+}
+
+fn Office.art_store(o: Office) -> Option<view api.Store> from { o } { if o.art.is_empty() { .None } else { .Some(o.art[0]) } }
+fn Office.api_store(o: Office) -> Option<view api.Store> from { o } { if o.cache.is_empty() { .None } else { .Some(o.cache[0]) } }
+
+fn Office.shut(o: Office) {
+    o.closing.store(true, .SeqCst)
+    o.round.fetch_add(1, .SeqCst)
+    std.sync.Channel.close(o.inbox)
+    std.sync.Channel.close(o.jobs)
+    std.sync.Channel.close(o.answers)
+    std.sync.Channel.close(o.search_art)
+    std.sync.Channel.close(o.recent_art)
+    std.sync.Channel.close(o.detail_art)
+    std.sync.Channel.close(o.library_art)
+    std.sync.Channel.close(o.painted)
+    std.sync.Channel.close(o.loads)
+    std.sync.Channel.close(o.chores)
+    std.sync.Channel.close(o.pages)
+    std.sync.Channel.close(o.files)
+    std.sync.Channel.close(o.notes)
+}
+
+pub fn Office.abandon(o: Office) -> bool needs { std.sys.Fs } { o.listener.is_some() && (try std.sys.Fs.remove(o.setup.slot.socket_path())).is_ok() }
+
+pub fn Office.close(move o: Office) needs { std.sys.Fs, std.sys.Net } {
+    let _ = o.abandon()
+    let Office { lock, listener, art, cache, inbox, jobs, answers, mail, search_art, recent_art, detail_art, library_art, painted, loads, loaded, chores, news, pages, files, notes, wishes, .. } = move o
+    desk.drain(move inbox)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move mail)
+    std.sync.Channel.release(move search_art)
+    std.sync.Channel.release(move recent_art)
+    std.sync.Channel.release(move detail_art)
+    std.sync.Channel.release(move library_art)
+    std.sync.Channel.release(move painted)
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.release(move loaded)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.close_drain(move pages) { move p => Porch.free(move p) }
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move wishes)
+    Vec.drain_with(move art) { move store => api.Store.close(move store) }
+    Vec.drain_with(move cache) { move store => api.Store.close(move store) }
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+fn Porch.free(move p: Porch) needs { std.sys.Net } {
+    let Porch { door, .. } = move p
+    Shared.release_with(move door) { move s => app.SignIn.close(move s) }
+}
+
+fn Office.tell(o: Office, move news: News) needs { player.Sys } {
+    let _ = o.news.send(move news)
+    o.bell.ring()
+}
+
+fn write_files(o: Office) needs { std.sys.Fs, std.sys.Stdio } {
+    while (try o.files.recv()) is .Ok(first) {
+        let latest: Vec<Written> = [first]
+        while o.files.try_recv() is .Ok(next) {
+            latest.retain({ w => w.path != next.path })
+            latest.push(next)
+        }
+        for w in latest {
+            if (try api.write_private(w.path, std.bytes.of_str(w.text))) is .Err(e) { std.sys.Stdio.eprintln("bramley: ${w.what} not written: ${e.kind}") }
+        }
+    }
+}
+
+fn keep_keys(o: Office, user: desk.Credentials) needs { desk.Keyring, player.Sys, std.sys.Fs } {
+    while (try o.chores.recv()) is .Ok(chore) {
+        match chore {
+            .Check(generation) => {
+                if o.closing.load(.SeqCst) { continue }
+                let found: Result<bool, str> = match try user.signed_in() {
+                    .Ok(there) => .Ok(there),
+                    .Err(e) => .Err("$e"),
+                }
+                o.tell(.Checked { generation, found, storage: user.storage() })
+            }
+            .Ask(generation) => {
+                let refused = user.request()
+                let found: Result<bool, str> = if refused is .Some(why) { .Err(why.clone()) } else { .Ok(true) }
+                o.tell(.Checked { generation, found, storage: user.storage() })
+            }
+            .Clear(generation) => {
+                let why: Option<str> = if (try user.clear()) is .Err(e) { .Some("$e") } else { .None }
+                o.tell(.Cleared { generation, why, storage: user.storage() })
+            }
+        }
+    }
+}
+
+priv fn Office.noticed(o: Office, developer: desk.DeveloperToken, told: Mutex<Option<str>>) -> bool needs { player.Sys } {
+    let now = developer.missing()
+    let fresh = told.with { mut was =>
+        let changed = was != now
+        was = now.clone()
+        changed
+    }
+    if fresh { o.bell.ring() }
+    o.closing.load(.SeqCst)
+}
+
+fn fetch_token(o: Office, developer: desk.DeveloperToken) needs { api.Http, desk.Keyring, player.Sys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if developer.native() { return }
+    let told: Mutex<Option<str>> = Mutex.new(.None)
+    if (try developer.wait({ => o.noticed(developer, told) })) is .Err(e) && !o.closing.load(.SeqCst) { std.sys.Stdio.eprintln("bramley: ${e.text}") }
+    let _ = Mutex.into_inner(move told)
+    o.bell.ring()
+}
+
+fn pass_on(o: Office) needs { player.Sys } {
+    while (try o.answers.recv()) is .Ok(answer) {
+        let _ = o.mail.send(answer)
+        o.bell.ring()
+    }
+}
+
+fn load_covers(o: Office, source: app.Source) needs { api.Http, api.Hooks, desk.Keyring, player.Sys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    while (try o.loads.recv()) is .Ok(load) { if load.round == o.current_round() { load_once(o, source, load) } }
+}
+
+priv fn load_once(o: Office, source: app.Source, load: Load) needs { api.Http, api.Hooks, desk.Keyring, player.Sys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let tally = app.Tally.new(o.art_store(), .None)
+    let out: std.sync.Channel<app.Loaded> = std.sync.Channel.new(0)
+    scope {
+        let work = fork { fetch_all(source, load.px, tally, out) }
+        loop {
+            let got = out.recv_timeout(LOAD_LOOK_NS)
+            let wanted = o.round.load(.SeqCst) == load.round
+            if !wanted { tally.cancel() }
+            if wanted { o.requested.store(tally.requested(), .SeqCst) }
+            if got is .Err(.Closed) { break }
+            if move got is .Ok(loaded) && wanted {
+                let _ = o.loaded.send(Arrival { round: load.round, loaded: move loaded })
+                o.bell.ring()
+            }
+        }
+        std.tasks.Task.join_ok(move work)
+    }
+    std.sync.Channel.release(move out)
+}
+
+priv fn fetch_all(source: app.Source, px: u32, tally: app.Tally, out: std.sync.Channel<app.Loaded>) needs { api.Http, api.Hooks, desk.Keyring, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    app.fetch(source, px, tally, out)
+    std.sync.Channel.close(out)
+}
+
+fn serve_pages(o: Office, user: desk.Credentials) needs { desk.Keyring, player.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    while (try o.pages.recv()) is .Ok(page) { serve_page(o, user, move page) }
+}
+
+priv fn serve_page(o: Office, user: desk.Credentials, move page: Porch) needs { desk.Keyring, player.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let (round, generation) = (page.round, page.generation)
+    page.door.with { s => s.serve({ token => o.keep(user, token, round, generation) }) }
+    Porch.free(move page)
+    o.tell(.PageClosed(round))
+}
+
+priv fn Office.keep(o: Office, user: desk.Credentials, token: std.Redacted<str>, round: u64, generation: u64) -> Option<str> needs { desk.Keyring, player.Sys, std.sys.Fs } {
+    if (try user.save(token, { => o.generation.load(.SeqCst) == generation })) is .Err(e) { return .Some("$e") }
+    o.tell(.SignedIn { round, storage: user.storage() })
+    .None
+}
+
+fn hear_wishes(o: Office, address: Option<str>, enabled: bool) needs { desk.BusPort, player.Sys, std.sys.Poll, std.sys.Stdio } {
+    if std.os.target() is .Linux { let _ = mpris.run(o.notes, address, enabled, { w => o.wished(w) }) } else { while (try o.notes.recv()) is .Ok(_) {} }
+}
+
+priv fn Office.wished(o: Office, wish: mpris.Wish) needs { player.Sys } {
+    let _ = o.wishes.send(wish.clone())
+    o.bell.ring()
+}
+
+fn answer_door(o: Office) needs { player.Sys, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if o.listener is .Some(fd) { o.setup.slot.serve(fd, { line => desk.answer(o.inbox, line, { => o.bell.ring() }) }) }
+}

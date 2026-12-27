@@ -1,0 +1,49 @@
+namespace core
+
+pub const STRIP_PT: f32 = 18.0
+priv const LETTER_MIN_PT: f32 = 11.0
+priv const LETTERS: u64 = 26
+
+@derive(Eq, Show)
+pub struct Span { pub shown: u32, pub letters: Vec<u32> }
+
+priv const FIRST_LETTER: u32 = 'A'
+
+priv fn letter_at(n: u64) -> u32 { FIRST_LETTER + n.to_u32() }
+
+priv fn Span.of(from: u64, end: u64) -> Span {
+    let letters: Vec<u32> = [letter_at(n) for n in from..end]
+    Span { shown: letter_at(from), letters }
+}
+
+pub fn strip(height: f32) -> Vec<Span> {
+    let fit = std.num.clamp(std.f32.to_u32_sat(height / LETTER_MIN_PT).to_u64(), 1, LETTERS)
+    let each = (LETTERS + fit - 1) / fit
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    while from < LETTERS {
+        let end = std.num.min(from + each, LETTERS)
+        if end == LETTERS {
+            if from < LETTERS - 1 { spans.push(Span.of(from, LETTERS - 1)) }
+            spans.push(Span.of(LETTERS - 1, LETTERS))
+        } else {
+            spans.push(Span.of(from, end))
+        }
+        from = end
+    }
+    spans
+}
+
+priv fn initial(item: api.Item) -> Option<u32> {
+    let .Some(name) = item.name else { return .None }
+    for c in name.chars() { return .Some(std.text.upper_char(c)) }
+    .None
+}
+
+pub fn Library.jump_span(mut l: Library, list: List, span: Span) {
+    let hit: Option<u32> = .None
+    for item in l.items(list) {
+        if initial(item) is .Some(c) && span.letters.contains(c) && (hit.is_none() || hit is .Some(best) && c < best) { hit = .Some(c) }
+    }
+    l.jump_letter(list, hit ?? span.shown)
+}

@@ -1,0 +1,646 @@
+namespace bramley
+
+pub const SEARCH_KEY: str = "search-field"
+priv const NAME_LIMIT: u64 = 300
+
+pub fn one_line(text: str) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in text.chars() {
+        if taken == NAME_LIMIT { break }
+        let code = c
+        let hidden = code < 32 || (code >= 127 && code < 160) || (code >= 8203 && code <= 8207) || (code >= 8232 && code <= 8238) || (code >= 8294 && code <= 8297) || code == 65279
+        if hidden { out.push(" ") } else { out.push_char(c) }
+        taken += 1
+    }
+    out
+}
+
+pub fn spot_id(key: str) -> ui.Id { ui.Id.root().child("root").child(key).child("b") }
+
+pub fn control_key(c: Control) -> str {
+    match c {
+        .Previous => "previous",
+        .Play => "play",
+        .Next => "next",
+        .Position => "position",
+        .Volume => "volume",
+        .VolumeMenu => "volume-menu",
+        .Shuffle => "shuffle",
+        .Repeat => "repeat",
+        .Queue => "queue-button",
+    }
+}
+
+pub fn side_key(side: Side) -> str {
+    match side {
+        .Go(route) => "side-${core.title(route)}",
+        .Fold => "side-fold",
+        .SignOut => "side-sign-out",
+    }
+}
+
+priv fn at(r: ui.Rect) -> ui.Box {
+    ui.Box { w: .Fixed { pt: r.right() }, h: .Fixed { pt: r.bottom() }, pad: ui.Insets { left: std.f32.max(r.x, 0.0), top: std.f32.max(r.y, 0.0), right: 0.0, bottom: 0.0 } }
+}
+
+fn font(pt: f32, strong: bool) -> ui.Font { ui.Font.sized(pt, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) }
+
+fn words(mut v: ui.View<Msg>, key: str, r: ui.Rect, text: str, ink: u32, size: f32, strong: bool, align: ui.TextAlign) {
+    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: font(size, strong), text_align: .Some(align), pad: ui.Insets.zero() })
+    v.stack(key, at(r)) { mut v => v.text_box("b", text, .Fill, .Fill, style) }
+}
+
+fn fill(mut v: ui.View<Msg>, key: str, r: ui.Rect, color: u32, radius: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(color)), radius })
+    v.stack(key, at(r)) { mut v => v.stack("b", ui.Box { w: .Fill, h: .Fill, style }) { mut _v => } }
+}
+
+@derive(Copy)
+struct Look { ink: u32, on: bool, enabled: bool, size: f32, align: ui.TextAlign }
+
+fn plain(p: Palette) -> Look { Look { ink: p.text, on: false, enabled: true, size: 13.0, align: .Center } }
+
+priv fn hide(c: u32, bare: bool) -> ui.Color { if bare { ui.Color.clear() } else { rgb(c) } }
+
+priv fn button_style(mut v: ui.View<Msg>, p: Palette, look: Look, bare: bool) -> ui.StyleId {
+    let k = p.inks()
+    let face = if look.on { rgb(k.active) } else { ui.Color.clear() }
+    let ink = if look.on { p.strong } else { look.ink }
+    let (over, over_ink) = if look.on { (k.active, p.strong) } else { (p.hover, k.hovered) }
+    v.style(ui.Style {
+        bg: .Some(face)
+        hover_bg: .Some(rgb(over))
+        pressed_bg: .Some(rgb(over))
+        color: .Some(hide(ink, bare))
+        hover_color: .Some(hide(over_ink, bare))
+        pressed_color: .Some(hide(over_ink, bare))
+        radius: 3.0
+        font: font(look.size, false)
+        text_align: .Some(look.align)
+        pad: ui.Insets.xy(if look.align is .Center { 4.0 } else { 8.0 }, 0.0)
+        transition: .Snap
+    })
+}
+
+fn word_button(mut v: ui.View<Msg>, p: Palette, key: str, r: ui.Rect, label: str, look: Look, move msg: Msg) {
+    let style = button_style(mut v, p, look, false)
+    v.stack(key, at(r)) { mut v =>
+        v.button_box("b", label, .Fill, .Fill, style, msg.clone())
+        if look.on { v.describe(ui.SELECTED, "") }
+    }
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, p: Palette, key: str, r: ui.Rect, label: str, icon: Icon, look: Look, move msg: Msg) {
+    let style = button_style(mut v, p, look, true)
+    let off = v.style(ui.Style { color: .Some(ui.Color.clear()), font: font(1.0, false) })
+    let ink = if look.on { p.strong } else if look.enabled { look.ink } else { lerp(p.panel, p.text, 0.45) }
+    v.stack(key, at(r)) { mut v =>
+        if look.enabled {
+            v.button_box("b", label, .Fill, .Fill, style, msg.clone())
+            if look.on { v.describe(ui.SELECTED, "") }
+        } else {
+            v.text_box("b", label, .Fill, .Fill, off)
+            v.describe(ui.DISABLED, "")
+        }
+        v.canvas_static("icon", ui.Size { w: r.w, h: r.h }) { mut c => paint(mut c, icon, r.w, r.h, rgb(ink)) }
+        v.decorative()
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, p: Palette, key: str, r: ui.Rect, label: str, value: str, ratio: f32, enabled: bool, send: |f32, bool| -> Msg) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), font: font(1.0, false), pad: ui.Insets.zero() })
+    let track = v.style(ui.Style { bg: .Some(rgb(p.inactive)), radius: 2.0 })
+    let done = v.style(ui.Style { bg: .Some(rgb(p.accent)), radius: 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(rgb(if enabled { p.text } else { p.border })), corners: .Circle })
+    let reach = std.f32.max(r.w - 14.0, 0.0)
+    let part = std.f32.min(std.f32.max(ratio, 0.0), 1.0)
+    v.stack(key, at(r)) { mut v =>
+        if enabled {
+            v.button_box("b", label, .Fill, .Fill, clear, send(part, true))
+            v.describe(0, value)
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                let span = ev.rect.w - 14.0
+                let to = if span > 0.0 { std.f32.min(std.f32.max((ev.x - ev.rect.x - 7.0) / span, 0.0), 1.0) } else { 0.0 }
+                .Some(send(to, ev.kind is .End || ev.kind is .Cancel))
+            })
+        } else {
+            v.text_box("b", label, .Fill, .Fill, clear)
+            v.describe(ui.DISABLED, value)
+        }
+        v.stack("look", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            v.stack("track", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0, r.h / 2.0 - 2.0) }) { mut v => v.stack("t", ui.Box { w: .Fill, h: .Fill, style: track }) { mut _v => } }
+            v.stack("done", ui.Box { w: .Fixed { pt: 7.0 + reach * part }, h: .Fill, pad: ui.Insets.xy(0.0, r.h / 2.0 - 2.0) }) { mut v => v.stack("t", ui.Box { w: .Fill, h: .Fill, style: done }) { mut _v => } }
+            v.stack("knob", ui.Box { w: .Fixed { pt: reach * part + 14.0 }, h: .Fixed { pt: r.h / 2.0 + 7.0 }, pad: ui.Insets { left: reach * part, top: r.h / 2.0 - 7.0, right: 0.0, bottom: 0.0 } }) { mut v => v.stack("t", ui.Box { w: .Fill, h: .Fill, style: knob }) { mut _v => } }
+        }
+    }
+}
+
+priv fn seek(ratio: f32, done: bool) -> Msg { .Seek { ratio, done } }
+
+priv fn volume(ratio: f32, done: bool) -> Msg { .Volume { ratio, done } }
+
+priv fn level(r: ui.Rect) -> ui.Rect { ui.Rect.new(r.x, r.y + (r.h - 17.0) / 2.0, r.w, 17.0) }
+
+priv fn draw_bar(a: App, mut v: ui.View<Msg>, f: Frame) {
+    let p = a.palette
+    let bar = Bar.of(f)
+    fill(mut v, "bar", f.bar, p.panel, 0.0)
+    fill(mut v, "bar-rule", ui.Rect.new(f.bar.x, f.bar.y, f.bar.w, 1.0), p.border, 0.0)
+    let shown = a.model.shown
+    let alone = ui.Rect.new(bar.title.x, bar.title.y, bar.title.w, bar.artist.bottom() - bar.title.y)
+    words(mut v, "bar-title", if (shown.artist ?? "").is_empty() { level(alone) } else { bar.title }, if shown.title is .Some(t) { one_line(t) } else { "Nothing playing" }, p.strong, 15.0, true, .Left)
+    words(mut v, "bar-artist", bar.artist, one_line(shown.artist ?? ""), p.weak, 13.0, false, .Left)
+    words(mut v, "bar-at", level(bar.at), clock(a.position()), p.text, 12.0, false, .Center)
+    words(mut v, "bar-end", level(bar.end), clock(a.length()), p.text, 12.0, false, .Center)
+    if bar.icon is .Some(r) {
+        v.stack("bar-volume-icon", at(r)) { mut v =>
+            v.canvas_static("icon", ui.Size { w: r.w, h: r.h }) { mut c => paint(mut c, .Volume, r.w, r.h, rgb(p.text)) }
+            v.decorative()
+        }
+    }
+    for s in bar.spots {
+        let key = control_key(s.control)
+        let label = a.label(s.control)
+        let look = Look { enabled: a.enabled(s.control), ..plain(p) }
+        match s.control {
+            .Position => {
+                let ratio = if a.length() > 0.0 { (a.position() / a.length()).to_f32() } else { 0.0 }
+                slider(mut v, p, key, s.rect, label, clock(a.position()), ratio, look.enabled, seek)
+            }
+            .Volume => slider(mut v, p, key, s.rect, label, "${a.volume_shown()}%", a.volume_shown().to_f32() / 100.0, true, volume),
+            .Queue => word_button(mut v, p, key, s.rect, label, Look { on: a.screens.shell.queue_open, ..look }, .Press(.Queue)),
+            _ => {
+                let (icon, on) = match s.control {
+                    .Previous => (Icon.Previous, false),
+                    .Next => (Icon.Next, false),
+                    .Play => (if label == "Pause" { Icon.Pause } else { Icon.Play }, false),
+                    .Shuffle => (Icon.Shuffle, shown.shuffle),
+                    .Repeat => (if shown.repeat is .One { Icon.RepeatOne } else { Icon.Repeat }, !(shown.repeat is .Off)),
+                    _ => (Icon.Volume, a.popup),
+                }
+                icon_button(mut v, p, key, s.rect, label, icon, Look { on, ..look }, .Press(s.control))
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(a: App, mut v: ui.View<Msg>, panel: ui.Rect) {
+    let p = a.palette
+    let side = Sidebar.of(panel, a.model.signed_in, a.keys.mac)
+    fill(mut v, "side", panel, p.sidebar, 0.0)
+    if side.name is .Some(r) { words(mut v, "side-name", r, "Bramley", p.strong, 18.0, true, .Left) }
+    fill(mut v, "side-rule", side.rule, p.border, 0.0)
+    words(mut v, "side-library", side.library, "Your Library", p.strong, 13.0, true, .Left)
+    for s in side.spots {
+        let key = side_key(s.side)
+        match s.side {
+            .Go(route) => word_button(mut v, p, key, s.rect, core.title(route), Look { on: a.screens.shell.route == route, align: .Left, ..plain(p) }, .Nav(.Go(route.clone()))),
+            .Fold => icon_button(mut v, p, key, s.rect, if a.folded { "Expand playlists" } else { "Collapse playlists" }, if a.folded { .Shut } else { .Open }, plain(p), .Fold),
+            .SignOut => {
+                fill(mut v, "side-sign-out-face", s.rect, p.inactive, 3.0)
+                word_button(mut v, p, key, s.rect, "Sign out", Look { ink: p.inks().inactive, ..plain(p) }, .Ask(.SignOut))
+            }
+        }
+    }
+    if a.model.signed_in { words(mut v, "side-account", side.account, "Signed in to Apple Music", p.weak, 12.0, false, .Left) }
+    if a.nest_view(a.frame()) is .Some(nest) { draw_nest(a, mut v, nest) } else if !a.folded && side.nest.h >= 40.0 { words(mut v, "side-nest", side.nest, "Your playlists will appear here.", p.weak, 12.0, false, .Left) }
+}
+
+priv fn queue_row(a: App, mut v: ui.View<Msg>, key: str, r: ui.Rect, row: u64) {
+    let p = a.palette
+    let item = a.model.shown.queue[row]
+    let name = one_line(item.title ?? "Untitled")
+    let current = row == 0 && a.model.first() == 1
+    let k = p.inks()
+    let ink = if current { k.selected } else { k.inactive }
+    let face = if current { p.accent } else { p.inactive }
+    let hover = if current { p.accent } else { p.hover }
+    let over = if current { k.selected } else { k.hovered }
+    let press = v.style(ui.Style { bg: .Some(rgb(face)), hover_bg: .Some(rgb(hover)), pressed_bg: .Some(rgb(hover)), color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), radius: 3.0, font: font(1.0, false), transition: .Snap })
+    let text = v.style(ui.Style { color: .Some(rgb(ink)), hover_color: .Some(rgb(over)), inherit_hover: true, font: font(13.0, false), pad: ui.Insets.zero() })
+    let length = v.style(ui.Style { color: .Some(rgb(ink)), hover_color: .Some(rgb(over)), inherit_hover: true, font: font(12.0, false), text_align: .Some(.Right), pad: ui.Insets.zero() })
+    v.stack(key, at(r)) { mut v =>
+        v.button_box("b", "Play $name", .Fill, .Fill, press, .Row(row))
+        if current { v.describe(ui.SELECTED, "") }
+        v.row("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.text_box("title", name, .Fill, .Fixed { pt: 18.0 }, text)
+            v.text_box("length", if item.duration is .Some(s) { clock(s) } else { "" }, .Fixed { pt: 44.0 }, .Fixed { pt: 18.0 }, length)
+        }
+    }
+}
+
+priv fn draw_queue(a: App, mut v: ui.View<Msg>, panel: ui.Rect, docked: bool) {
+    let p = a.palette
+    let view = a.queue_panel(panel)
+    fill(mut v, "queue", panel, p.panel, 0.0)
+    if docked { fill(mut v, "queue-rule", ui.Rect.new(panel.x, panel.y, 1.0, panel.h), p.border, 0.0) }
+    words(mut v, "queue-name", view.head, "Queue", p.strong, 18.0, true, .Left)
+    icon_button(mut v, p, "queue-close", view.close, "Close queue", .Close, plain(p), .Nav(.ToggleQueue))
+    if !a.model.has_queue() {
+        words(mut v, "queue-empty", view.next, "Nothing queued.", p.weak, 13.0, false, .Left)
+        return
+    }
+    if view.now is .Some(r) { words(mut v, "queue-now", r, "Now playing", p.weak, 13.0, false, .Left) }
+    if view.current is .Some(r) { queue_row(a, mut v, "queue-current", r, 0) }
+    let rows = a.queue_rows()
+    if rows == 0 { return }
+    words(mut v, "queue-next", view.next, "Up next · ${a.model.ahead()}", p.weak, 13.0, false, .Left)
+    let (first, end) = a.queue.rows(RING_MARGIN_PT, QUEUE_STEP_PT, rows)
+    let clip = v.style(ui.Style { clip_children: true })
+    let list = ui.ListAt { first, end, anchor: first, top: RING_MARGIN_PT + first.to_f32() * QUEUE_STEP_PT - a.on_pixels(a.queue.offset), sticky: .None, count: rows }
+    v.stack("queue-rows", at(view.list)) { mut v =>
+        v.list("b", ui.Box { w: .Fill, h: .Fill, style: clip }, list) { mut v =>
+            for n in first..end {
+                v.stack_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: QUEUE_STEP_PT } }) { mut v =>
+                    queue_row(a, mut v, "row", ui.Rect.new(MARGIN_PT, 0.0, view.next.w, QUEUE_ROW_PT), n + a.model.first())
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_home(a: App, mut v: ui.View<Msg>, body: ui.Rect) {
+    let p = a.palette
+    let .Some(view) = a.home_view(body) else { return }
+    let notes = a.home_notes()
+    for n in 0..notes.len() { words(mut v, "home-note-$n", view.notes[n], one_line(notes[n]), p.weak, 13.0, false, .Left) }
+    if view.rows == 0 { return }
+    let (first, end) = a.home.rows(view.head, view.step(), view.rows)
+    let clip = v.style(ui.Style { clip_children: true })
+    let press = v.style(ui.Style { bg: .Some(rgb(p.placeholder())), hover_bg: .Some(rgb(p.placeholder())), pressed_bg: .Some(rgb(p.placeholder())), color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), font: font(1.0, false), transition: .Snap })
+    let head = v.style(ui.Style { color: .Some(rgb(p.strong)), font: font(16.0, true), pad: ui.Insets.zero() })
+    let caption = v.style(ui.Style { color: .Some(rgb(p.weak)), font: font(12.0, false), pad: ui.Insets.zero() })
+    let offset = a.on_pixels(a.home.offset)
+    let list = ui.ListAt { first: 0, end: end + 1, anchor: 0, top: -offset, sticky: .None, count: view.rows + 1 }
+    let from = if offset < view.head { 0u64 } else { first + 1 }
+    let top = if from == 0 { -offset } else { view.head + first.to_f32() * view.step() - offset }
+    v.stack("home", at(view.list)) { mut v =>
+        v.list("b", ui.Box { w: .Fill, h: .Fill, style: clip }, ui.ListAt { first: from, anchor: from, top, ..list }) { mut v =>
+            if from == 0 {
+                v.col_ix(0, ui.Box { w: .Fill, h: .Fixed { pt: view.head }, pad: ui.Insets { left: RING_MARGIN_PT, top: RING_MARGIN_PT, right: RING_MARGIN_PT, bottom: 0.0 } }) { mut v =>
+                    if a.screens.covers.heading(body.w) is .Some(text) {
+                        v.text_box("heading", text, .Fill, .Fixed { pt: 20.0 }, head)
+                        v.text_box("caption", app.HOME_CAPTION, .Fill, .Fixed { pt: 18.0 }, caption)
+                    }
+                }
+            }
+            for row in first..end {
+                v.stack_ix(row + 1, ui.Box { w: .Fill, h: .Fixed { pt: view.step() } }) { mut v =>
+                    for n in row * view.grid.columns..std.num.min((row + 1) * view.grid.columns, view.grid.shown) {
+                        let x = RING_MARGIN_PT + (n % view.grid.columns).to_f32() * view.step()
+                        v.stack("cover-$n", at(ui.Rect.new(x, 0.0, view.grid.cell, view.grid.cell))) { mut v =>
+                            v.button_box("b", "Open album ${n + 1}", .Fill, .Fill, press, .Cover(n))
+                            if a.art.id(n) != 0 {
+                                v.image("art", ui.Size { w: view.grid.cell, h: view.grid.cell }, ui.ImageId { raw: a.art.id(n) })
+                                v.decorative()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push_char(std.text.lower_char(c)) }
+    out
+}
+
+pub fn soon(route: desk.Route) -> str { "Your ${lower(core.title(route))} will appear here." }
+
+priv fn tone(p: Palette, t: Tone) -> u32 {
+    match t {
+        .Strong => p.strong,
+        .Plain => p.text,
+        .Weak => p.weak,
+        .Alert => p.notice(),
+    }
+}
+
+priv fn draw_page(a: App, mut v: ui.View<Msg>, body: ui.Rect) {
+    if a.screens.shell.route is .Home { return draw_home(a, mut v, body) }
+    let p = a.palette
+    if a.screens.shell.route is .Search { draw_field(a, mut v, body) }
+    if !a.model.signed_in {
+        let (top, text) = if a.screens.shell.route is .Search { (42.0f32, "Your search results will appear here.") } else { (0.0f32, soon(a.screens.shell.route)) }
+        words(mut v, "page-soon", ui.Rect.new(body.x, body.y + top, body.w, 20.0), text, p.weak, 13.0, false, .Left)
+        return
+    }
+    if a.page.header is .Some(h) { draw_header(a, mut v, h) }
+    for c in a.page.captions { words(mut v, c.key, c.rect, c.text, tone(p, c.tone), c.size, c.tone is .Strong, .Left) }
+    if a.page.rule is .Some(r) { fill(mut v, "page-rule", r, p.border, 0.0) }
+    for n in 0..a.page.panes.len() { draw_pane(a, mut v, a.page.panes[n], n) }
+}
+
+priv fn draw_field(a: App, mut v: ui.View<Msg>, body: ui.Rect) {
+    let p = a.palette
+    let style = v.style(ui.Style { bg: .Some(rgb(p.extreme)), border: .Some(rgb(p.border)), border_w: 1.0, radius: 3.0, color: .Some(rgb(p.text)), font: font(14.0, false) })
+    v.stack(SEARCH_KEY, at(ui.Rect.new(body.x, body.y, body.w, 32.0))) { mut v =>
+        v.field("b", "Search Apple Music", a.screens.shell.query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style }) { move text => .Query(move text) }
+    }
+}
+
+priv fn draw_header(a: App, mut v: ui.View<Msg>, h: Header) {
+    let p = a.palette
+    if h.raw == 0 { fill(mut v, "page-art", h.art, p.placeholder(), 3.0) } else {
+        v.stack("page-art", at(h.art)) { mut v =>
+            v.image("b", ui.Size { w: h.art.w, h: h.art.h }, ui.ImageId { raw: h.raw })
+            v.decorative()
+        }
+    }
+    let look = Look { ink: p.inks().inactive, ..plain(p) }
+    fill(mut v, "play-all-face", h.play, p.inactive, 3.0)
+    word_button(mut v, p, "play-all", h.play, "Play all", look, .PlayAll)
+    fill(mut v, "shuffle-all-face", h.shuffle, p.inactive, 3.0)
+    word_button(mut v, p, "shuffle-all", h.shuffle, "Shuffle", look, .ShuffleAll)
+}
+
+@derive(Copy)
+priv struct RowLook { press: ui.StyleId, off: ui.StyleId, blank: ui.StyleId, text: ui.StyleId, dim: ui.StyleId, small: ui.StyleId, length: ui.StyleId, spent: ui.StyleId, group: ui.StyleId }
+
+priv fn RowLook.of(mut v: ui.View<Msg>, p: Palette, art: bool) -> RowLook {
+    let clear = ui.Color.clear()
+    let face = if art { rgb(p.placeholder()) } else { clear }
+    let over = if art { rgb(p.placeholder()) } else { rgb(p.hover) }
+    let hovered = rgb(p.inks().hovered)
+    let words = ui.Style { color: .Some(rgb(p.text)), hover_color: .Some(hovered), inherit_hover: true, font: font(13.0, false), pad: ui.Insets.zero() }
+    RowLook {
+        press: v.style(ui.Style { bg: .Some(face), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(clear), hover_color: .Some(clear), pressed_color: .Some(clear), radius: 3.0, font: font(1.0, false), transition: .Snap })
+        off: v.style(ui.Style { color: .Some(clear), font: font(1.0, false) })
+        blank: v.style(ui.Style { bg: .Some(rgb(p.placeholder())), radius: 2.0 })
+        text: v.style(words)
+        dim: v.style(ui.Style { color: .Some(rgb(p.weak)), font: font(13.0, false), pad: ui.Insets.zero() })
+        small: v.style(ui.Style { color: .Some(rgb(p.text)), font: font(12.0, false), pad: ui.Insets.zero() })
+        length: v.style(ui.Style { text_align: .Some(.Right), ..words })
+        spent: v.style(ui.Style { text_align: .Some(.Right), color: .Some(rgb(p.weak)), font: font(13.0, false), pad: ui.Insets.zero() })
+        group: v.style(ui.Style { color: .Some(rgb(p.strong)), font: font(15.0, true), pad: ui.Insets.zero() })
+    }
+}
+
+priv fn verb(a: App, source: Source, item: api.Item) -> str {
+    match source {
+        .Found => match item.kind {
+            .Songs => "Play",
+            .Albums => "Open album",
+            .Playlists => "Open playlist",
+            .Artists => "Open artist",
+            _ => "",
+        },
+        .Recent => "Open album",
+        .Album => "Play",
+        .List(list) => match list {
+            .Playlists => "Open playlist",
+            .Artists | .ArtistName => "Open artist",
+            .Albums => "Play album",
+            .ArtistAlbums => if a.screens.shell.route is .Artist(id) && core.from_catalog(id) { "Open album" } else { "Play album" },
+            .Songs | .Tracks | .ArtistSongs => "Play",
+        },
+    }
+}
+
+priv fn draw_item(a: App, mut v: ui.View<Msg>, p: Pane, n: u64, look: RowLook) {
+    let .Some(item) = a.item(p.source, n) else { return }
+    let name = one_line(item.name ?? "Untitled")
+    let text = if p.face is .Row && item.artist is .Some(artist) { "$name · ${one_line(artist)}" } else { name.clone() }
+    let (from, _) = p.items()
+    let raw = if n - from < p.raws.len() { p.raws[n - from] } else { 0u32 }
+    let shut = !p.closed.is_empty() && p.closed[n]
+    let label = "${verb(a, p.source, item)} $text"
+    let art = p.art()
+    let tile = p.face is .Cell || p.face is .Cover
+    let high: ui.Sizing = if tile { .Fixed { pt: art } } else { .Fill }
+    if shut {
+        v.text_box("b", label, .Fill, high, look.off)
+        v.describe(ui.DISABLED, "")
+    } else { v.button_box("b", label, .Fill, high, look.press, .Item(p.source, n)) }
+    if tile {
+        v.col("look", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            v.decorative()
+            if raw != 0 { v.image("art", ui.Size { w: art, h: art }, ui.ImageId { raw }) } else { v.stack("art", ui.Box { w: .Fixed { pt: art }, h: .Fixed { pt: art } }) { mut _v => } }
+            if p.face is .Cell { v.text_box("name", name, .Fill, .Fixed { pt: 16.0 }, look.small) }
+        }
+        return
+    }
+    v.row("look", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(if art > 0.0 { 2.0 } else { 8.0 }, 0.0) }) { mut v =>
+        v.decorative()
+        if art > 0.0 {
+            if raw != 0 { v.image("art", ui.Size { w: art, h: art }, ui.ImageId { raw }) } else { v.stack("art", ui.Box { w: .Fixed { pt: art }, h: .Fixed { pt: art }, style: look.blank }) { mut _v => } }
+        }
+        let ink = if shut { look.dim } else { look.text }
+        if p.face is .Track { v.text_box("number", "${n + 1}", .Fixed { pt: 32.0 }, .Fixed { pt: 18.0 }, look.dim) }
+        v.text_box("name", text, .Fill, .Fixed { pt: 18.0 }, ink)
+        if p.face is .Track && item.duration_ms is .Some(ms) { v.text_box("length", clock(ms.to_f64() / 1000.0), .Fixed { pt: 52.0 }, .Fixed { pt: 18.0 }, if shut { look.spent } else { look.length }) }
+    }
+}
+
+priv fn group_name(g: core.Group) -> str {
+    match g {
+        .Artists => "Artists",
+        .Songs => "Songs",
+        .Albums => "Albums",
+        .Playlists => "Playlists",
+    }
+}
+
+priv fn draw_pane(a: App, mut v: ui.View<Msg>, p: Pane, index: u64) {
+    if p.strip is .Some(strip) { draw_strip(a, mut v, p, strip, index) }
+    if p.first >= p.end { return }
+    let look = RowLook.of(mut v, a.palette, p.face is .Cell || p.face is .Cover)
+    let clip = v.style(ui.Style { clip_children: true })
+    let list = ui.ListAt { first: p.first, end: p.end, anchor: p.first, top: p.line(p.first).top - a.offset(p.slot), sticky: .None, count: p.rows() }
+    v.stack(p.name, at(p.rect)) { mut v =>
+        v.list("b", ui.Box { w: .Fill, h: .Fill, style: clip }, list) { mut v =>
+            for row in p.first..p.end {
+                let line = p.line(row)
+                v.stack_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: line.h } }) { mut v =>
+                    if line.group is .Some(group) {
+                        v.stack("group", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: RING_MARGIN_PT, top: 2.0, right: 0.0, bottom: 4.0 } }) { mut v => v.text_box("t", group_name(group), .Fill, .Fill, look.group) }
+                    }
+                    for n in line.from..line.to {
+                        let x = RING_MARGIN_PT + (n - line.from).to_f32() * (p.cell.w + CELL_GAP_PT)
+                        v.stack("item-$n", at(ui.Rect.new(x, 0.0, p.cell.w, p.cell.h))) { mut v => draw_item(a, mut v, p, n, look) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn letters_in(items: [api.Item]) -> [bool; 26] {
+    let seen: [bool; 26] = [false; 26]
+    for item in items {
+        let .Some(name) = item.name else { continue }
+        for c in name.chars() {
+            let up = std.text.upper_char(c)
+            if up >= 'A' && up <= 'Z' { seen[(up - 'A').to_u64()] = true }
+            break
+        }
+    }
+    seen
+}
+
+priv fn draw_strip(a: App, mut v: ui.View<Msg>, p: Pane, strip: Strip, index: u64) {
+    let .List(list) = p.source else { return }
+    let seen = letters_in(a.screens.library.items(list))
+    for n in 0..strip.spans.len() {
+        let span = strip.spans[n]
+        let any = false
+        for l in span.letters { if seen[(l - 'A').to_u64()] { any = true } }
+        let r = strip.spot(n)
+        let clear = button_style(mut v, a.palette, plain(a.palette), true)
+        let ink = v.style(ui.Style { color: .Some(rgb(if any { a.palette.strong } else { a.palette.weak })), font: font(10.0, any), text_align: .Some(.Center), pad: ui.Insets.zero() })
+        v.stack("${p.name}-strip-$n", at(r)) { mut v =>
+            v.button_box("b", "Jump to ${std.text.from_scalar(span.shown)}", .Fill, .Fill, clear, .Letter(index, n))
+            v.text_box("letter", std.text.from_scalar(span.shown), .Fill, .Fill, ink)
+            v.decorative()
+        }
+    }
+}
+
+priv fn draw_nest(a: App, mut v: ui.View<Msg>, nest: ui.Rect) {
+    let items = a.screens.library.items(.Playlists)
+    let (first, end) = a.nest.rows(0.0, NEST_ROW_PT, items.len())
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("side-list", at(nest)) { mut v =>
+        v.list("b", ui.Box { w: .Fill, h: .Fill, style: clip }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * NEST_ROW_PT - a.on_pixels(a.nest.offset), sticky: .None, count: items.len() }) { mut v =>
+            for n in first..end {
+                v.stack_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: NEST_ROW_PT } }) { mut v =>
+                    let on = a.screens.shell.route is .Playlist(id) && id == items[n].id
+                    word_button(mut v, a.palette, "row", ui.Rect.new(0.0, 0.0, nest.w, NEST_ROW_PT), one_line(items[n].name ?? "Untitled"), Look { on, ink: a.palette.weak, align: .Left, ..plain(a.palette) }, .Playlist(n))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_content(a: App, mut v: ui.View<Msg>, f: Frame) {
+    let p = a.palette
+    let c = a.content(f)
+    if c.banner is .Some(r) && a.model.banner_text() is .Some(b) {
+        fill(mut v, "banner", r, p.banner(), 0.0)
+        let room = if c.sign_in is .Some(s) { s.x - 8.0 } else { r.right() - 10.0 }
+        let style = v.style(ui.Style { color: .Some(rgb(ON_BANNER)), font: font(14.0, true), text_align: .Some(.Left), pad: ui.Insets.zero() })
+        let middle = ui.Box { justify: .Center, ..at(ui.Rect.new(r.x + 10.0, r.y + 10.0, std.f32.max(room - r.x - 10.0, 0.0), r.h - 20.0)) }
+        v.col("banner-text", middle) { mut v => v.text_box("b", one_line(b.text), .Fill, .Hug, style) }
+        if c.sign_in is .Some(s) {
+            fill(mut v, "sign-in-face", s, p.inactive, 3.0)
+            word_button(mut v, p, "sign-in", s, "Sign in", Look { ink: p.inks().inactive, ..plain(p) }, .Ask(.SignIn))
+        }
+    }
+    let notes = a.notes()
+    for n in 0..notes.len() { words(mut v, "note-$n", c.notes[n], one_line(notes[n]), p.notice(), 13.0, true, .Left) }
+    if c.agent is .Some(g) {
+        let ink = p.inks().inactive
+        fill(mut v, "agent-face", g.rect, p.inactive, 4.0)
+        words(mut v, "agent-title", g.title, "An agent is connected to Bramley", ink, 14.0, true, .Left)
+        for n in 0..mcp.NOTICE.len() { words(mut v, "agent-$n", g.lines[n], mcp.NOTICE[n], ink, 13.0, false, .Left) }
+        fill(mut v, "agent-ok-face", g.ok, p.panel, 3.0)
+        word_button(mut v, p, "agent-ok", g.ok, "Got it", plain(p), .Ask(.Dismiss))
+    }
+    if c.menu is .Some(r) { icon_button(mut v, p, "menu", r, "Menu", .Menu, plain(p), .Nav(.ToggleDrawer)) }
+    icon_button(mut v, p, "back", c.back, "Back", .Back, Look { enabled: a.screens.shell.can_go_back(), ..plain(p) }, .Nav(.Back))
+    words(mut v, "title", c.title, core.title(a.screens.shell.route), p.strong, 18.0, true, .Left)
+    draw_page(a, mut v, c.body)
+}
+
+priv fn draw_help(a: App, mut v: ui.View<Msg>, free: ui.Rect) {
+    let p = a.palette
+    fill(mut v, "help", free, p.panel, 0.0)
+    words(mut v, "help-name", ui.Rect.new(free.x + 16.0, free.y + 9.0, std.f32.max(free.w - 32.0, 0.0), 26.0), HELP_TITLE, p.strong, 18.0, true, .Left)
+    let list = help_list(free)
+    let step = help_step(free)
+    let all = bindings(a.keys.mac)
+    let (first, end) = a.help.rows(0.0, step, all.len())
+    let clip = v.style(ui.Style { clip_children: true })
+    let what = v.style(ui.Style { color: .Some(rgb(p.text)), font: font(13.0, false), pad: ui.Insets.zero() })
+    let keys = v.style(ui.Style { color: .Some(rgb(p.strong)), font: font(13.0, true), pad: ui.Insets.zero() })
+    let narrow = free.w < 560.0
+    v.stack("help-rows", at(list)) { mut v =>
+        v.list("b", ui.Box { w: .Fill, h: .Fill, style: clip }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * step - a.on_pixels(a.help.offset), sticky: .None, count: all.len() }) { mut v =>
+            for n in first..end {
+                if narrow {
+                    v.col_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: step } }) { mut v =>
+                        v.text_box("keys", chords(all[n], a.keys.mac), .Fill, .Fixed { pt: 19.0 }, keys)
+                        v.text_box("what", shown(all[n]), .Fill, .Fixed { pt: 19.0 }, what)
+                    }
+                } else {
+                    v.row_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: step }, gap: 16.0 }) { mut v =>
+                        v.text_box("keys", chords(all[n], a.keys.mac), .Fixed { pt: std.f32.min(list.w * 0.55, 420.0) }, .Fixed { pt: 20.0 }, keys)
+                        v.text_box("what", shown(all[n]), .Fill, .Fixed { pt: 20.0 }, what)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ring(a: App, mut v: ui.View<Msg>, r: ui.Rect) {
+    let out = ring(r)
+    let (x, y, w, h) = (out.x + RING_PT / 2.0, out.y + RING_PT / 2.0, out.w - RING_PT, out.h - RING_PT)
+    let pen = ui.canvas.StrokeStyle { width: RING_PT, ink: rgb(a.palette.focus()) }
+    v.canvas_static("ring", ui.Size { w: a.w, h: a.h }) { mut c =>
+        c.set_overlay(true)
+        let half = RING_PT / 2.0
+        c.line(p(x - half, y), p(x + w + half, y), pen)
+        c.line(p(x - half, y + h), p(x + w + half, y + h), pen)
+        c.line(p(x, y), p(x, y + h), pen)
+        c.line(p(x + w, y), p(x + w, y + h), pen)
+    }
+    v.decorative()
+}
+
+priv fn over_page(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { overlay: true, blocks_input: false, transition: .Snap }) }
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let _ = v.width()
+    let f = a.frame()
+    let page = v.style(ui.Style { bg: .Some(rgb(a.palette.panel)), clip_children: true })
+    let over = v.style(ui.Style { overlay: true, transition: .Snap })
+    let scrim = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), font: font(1.0, false) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        draw_content(a, mut v, f)
+        if f.sidebar is .Some(panel) { draw_sidebar(a, mut v, panel) }
+        draw_bar(a, mut v, f)
+        if f.queue is .Some(panel) {
+            if f.docked { draw_queue(a, mut v, panel, true) } else {
+                v.stack("sheet", ui.Box { w: .Fixed { pt: panel.right() }, h: .Fixed { pt: panel.bottom() }, style: over_page(mut v) }) { mut v => draw_queue(a, mut v, panel, false) }
+            }
+        }
+        if f.drawer is .Some(panel) {
+            v.stack("drawer", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+                v.button_box("outside", "Close menu", .Fill, .Fill, scrim, .Nav(.ToggleDrawer))
+                draw_sidebar(a, mut v, panel)
+            }
+        }
+        if a.popup {
+            let r = Bar.of(f).popup()
+            v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+                v.button_box("outside", "Close volume", .Fill, .Fill, scrim, .ClosePopup)
+                fill(mut v, "popup-edge", r, a.palette.border, 4.0)
+                fill(mut v, "popup-face", ui.Rect.new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), a.palette.panel, 3.0)
+                slider(mut v, a.palette, "volume", popup_slider(r), "Volume", "${a.volume_shown()}%", a.volume_shown().to_f32() / 100.0, true, volume)
+            }
+        }
+        if a.screens.shell.help_open {
+            v.stack("help-sheet", ui.Box { w: .Fixed { pt: f.free.right() }, h: .Fixed { pt: f.free.bottom() }, style: over }) { mut v => draw_help(a, mut v, f.free) }
+        }
+        if a.ringed is .Some(r) { draw_ring(a, mut v, r) }
+        if a.menu is .Some(m) {
+            let r = a.menu_rect(m)
+            v.stack("song-menu", ui.Box { w: .Fixed { pt: r.right() }, h: .Fixed { pt: r.bottom() }, style: over_page(mut v) }) { mut v => draw_menu(a, mut v, m) }
+        }
+        if a.hint is .Some(h) {
+            v.stack("tip", ui.Box { w: .Fixed { pt: a.w }, h: .Fixed { pt: a.h }, style: over_page(mut v) }) { mut v => draw_hint(a, mut v, h) }
+        }
+    }
+}
+
+pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(move msg)
+    cmds
+}

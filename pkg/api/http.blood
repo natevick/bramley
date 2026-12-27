@@ -1,0 +1,47 @@
+namespace api
+
+pub struct Header { pub name: str, pub value: str }
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub connect_ms: u64 = 5_000
+    pub receive_ms: u64 = 10_000
+    pub total_ms: u64 = 15_000
+    pub max_body: u64 = 2_097_152
+}
+
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub fresh: bool = false
+    pub limits: Limits = Limits {}
+}
+
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+@derive(Eq)
+pub enum HttpError {
+    TooLarge,
+    Transport(str),
+}
+
+pub shareable service Http {
+    fn send(request: Request) -> Response fails { HttpError };
+}
+
+pub struct Tokens { pub developer: str, pub user: Option<str> }
+
+@derive(Eq)
+pub struct NoTokens { pub why: str }
+
+pub shareable service Hooks {
+    fn tokens() -> Tokens fails { NoTokens };
+    fn renew(_rejected: str) -> bool { false }
+    fn halted() -> bool { false }
+}

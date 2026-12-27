@@ -1,0 +1,120 @@
+namespace drm
+
+extern service Callbacks {
+    fn resolve(state: u64, promise: u32) = "bdrm_on_resolve"
+    fn key(state: u64, sid: [u8], kid: [u8], status: u32) = "bdrm_on_key"
+    fn keys_done(state: u64, sid: [u8]) = "bdrm_on_keys_done"
+    fn closed(state: u64, sid: [u8]) = "bdrm_on_closed"
+}
+
+priv const CDM: str = "/cdm/libwidevinecdm.so"
+
+priv const WIDEVINE_PSSH: [u8; 50] = [
+    0x00, 0x00, 0x00, 0x32, 0x70, 0x73, 0x73, 0x68, 0x00, 0x00, 0x00, 0x00, 0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a,
+    0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed, 0x00, 0x00, 0x00, 0x12, 0x12, 0x10, 0x67, 0xb3, 0x0c, 0x86,
+    0x75, 0x6f, 0x57, 0xc5, 0xa0, 0xa3, 0x8a, 0x23, 0xac, 0x8c, 0x91, 0x78,
+]
+
+priv fn wait_for(mut w: Widevine, mut seen: Vec<CdmEvent>, done: CdmEvent -> bool from { done }) -> bool needs { Cdm, std.sys.Clock } {
+    for _ in 0..500 {
+        let hit = false
+        for e in w.poll() {
+            if done(e) { hit = true }
+            seen.push(e.clone())
+        }
+        if hit { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a library without the CDM's exports fails cleanly every time" {
+    provide { Cdm } {
+        for _ in 0..3 {
+            let got: Result<Widevine, CdmError> = try Widevine.create("libm.so.6", false)
+            match move got {
+                .Err(e) => { assert e.text.contains("missing entry points") }
+                .Ok(w) => {
+                    Widevine.close(move w)
+                    std.r#test.fail_msg("libm is not a CDM")
+                }
+            }
+        }
+    }
+}
+
+test "the real CDM starts, writes a license request and refuses a bad license, with and without stored state" {
+    provide { Cdm, std.sys.Host } {
+        for persistent in [false, true] {
+            let w = Widevine.create(CDM, persistent)?
+            defer Widevine.close(move w)
+            let seen: Vec<CdmEvent> = []
+            assert wait_for(mut w, mut seen, { e => e is .Initialized(_) })
+            assert seen[0] == .Initialized(true)
+            w.create_session(1, 0, WIDEVINE_PSSH)
+            assert wait_for(mut w, mut seen, { e => e is .Message { .. } })
+            let sid = ""
+            let asked = false
+            for e in seen {
+                if e is .NewSession { promise, sid: s } && promise == 1 { sid = s.clone() }
+                if e is .Message { kind, body, .. } && kind == 0 && body.len() > 100 { asked = true }
+            }
+            assert asked && !sid.is_empty()
+            w.update_session(2, sid, [1, 2, 3])
+            assert wait_for(mut w, mut seen, { e => e is .Reject { promise: 2, .. } })
+            let out: Vec<u8> = []
+            let sample = EncryptedSample { cbcs: true, crypt: 1, skip: 9, data: Vec.filled(32, 7), kid: Vec.filled(16, 1), iv: Vec.filled(16, 0), subsamples: [], pts_us: 0 }
+            assert w.decrypt(sample, mut out) == .NoKey
+            assert out.is_empty()
+            w.close_session(3, sid)
+            assert wait_for(mut w, mut seen, { e => e is .Closed(_) })
+            assert w.version().starts_with("4.")
+        }
+    }
+}
+
+test "keys are grouped by session and other events keep their order" {
+    let state = std.hot.box_new<Inbox>(Inbox.new())
+    defer std.hot.box_drop<Inbox>(state)
+    provide { Callbacks } {
+        Callbacks.key(state, std.bytes.of_str("a"), [1], 0)
+        Callbacks.key(state, std.bytes.of_str("a"), [2], 5)
+        Callbacks.keys_done(state, std.bytes.of_str("a"))
+        Callbacks.resolve(state, 9)
+        Callbacks.closed(state, std.bytes.of_str("a"))
+    }
+    let events = std.hot.with_box_mut<Inbox, Vec<CdmEvent>>(state) { mut b => std.mem.take(mut b.events) }
+    assert events == [
+        .Keys { sid: "a", keys: [KeyState { kid: [1], status: 0 }, KeyState { kid: [2], status: 5 }] },
+        .Resolve(9),
+        .Closed("a"),
+    ]
+}
+
+extern service Threads {
+    fn create(mut thread: u64, attributes: u64, run: std.ffi.CFn<fn(u64) -> u64>, state: u64) -> i32 = "pthread_create"
+    fn join(thread: u64, result: u64) -> i32 = "pthread_join"
+    @c_symbol("bdrm_test_resolve") fn resolver() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+@target(os: "linux")
+@c_fn("bdrm_test_resolve")
+pub fn resolve_there(state: u64) -> u64 {
+    provide { Callbacks } { Callbacks.resolve(state, 1) }
+    0
+}
+
+test "a CDM callback on a foreign thread stops the process" {
+    provide { Callbacks, Threads, std.r#test.TrapChild } {
+        std.r#test.expect_clean() {
+            let state = std.hot.box_new<Inbox>(Inbox.new())
+            Callbacks.resolve(state, 1)
+        }
+        std.r#test.expect_trap_msg("drm.on_owning_thread") {
+            let state = std.hot.box_new<Inbox>(Inbox.new())
+            let thread: u64 = 0
+            assert Threads.create(mut thread, 0, Threads.resolver(), state) == 0
+            assert Threads.join(thread, 0) == 0
+        }
+    }
+}

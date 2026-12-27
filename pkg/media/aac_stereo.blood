@@ -1,0 +1,60 @@
+namespace media
+
+priv fn read_pair(mut d: Decoder, data: [u8], mut b: Bits, c: u64) fails { AacError } {
+    let shared: Option<Info> = .None
+    for i in 0..128 { d.stereo.together[i] = false }
+    if read_flag(mut b, data)? {
+        let info = read_info(mut b, data, d.long_bands.len() - 1, d.short_bands.len() - 1)?
+        shared = .Some(info)
+        let mode = read_bits(mut b, data, 2)?
+        if mode == 3 { fail .Malformed }
+        for g in 0..info.groups {
+            for sfb in 0..info.max_sfb {
+                d.stereo.together[g * 16 + sfb] = mode == 2 || (mode == 1 && read_flag(mut b, data)?)
+            }
+        }
+        d.stereo.inverts = mode == 1
+    }
+    read_channel(mut d, data, mut b, c, shared, false)?
+    read_channel(mut d, data, mut b, c + 1, shared, true)?
+    let info = d.channels[c + 1].info
+    let left = d.channels[c].info
+    let same_layout = left.sequence == info.sequence && left.group_len == info.group_len
+    let window: u64 = 0
+    for g in 0..info.groups {
+        for sfb in 0..info.max_sfb {
+            let band = g * 16 + sfb
+            let book = d.channels[c + 1].books[band]
+            let together = d.stereo.together[band]
+            let intensity = book > NOISE_BOOK
+            if intensity && !same_layout { fail .Malformed }
+            let joined = together && book < NOISE_BOOK && d.channels[c].books[band] < NOISE_BOOK
+            if !intensity && !joined { continue }
+            d.tools |= if intensity { 1u32 << 16 } else { 1u32 << 15 }
+            let gain = d.gains[d.channels[c + 1].gains[band].to_u64()]
+            if (book == OUT_OF_PHASE_BOOK) != (together && d.stereo.inverts) { gain = -gain }
+            for w in window..window + info.group_len[g].to_u64() {
+                let (from, to) = band_range(
+                    if info.sequence == EIGHT_SHORT { d.short_bands.view_of() } else { d.long_bands.view_of() }, w, sfb,
+                )
+                let at = c * FRAME + from
+                let pair = d.spec.items.slice_mut(at, at + FRAME + to - from)
+                if intensity { copy_scaled(mut pair, to - from, gain) } else { unmix(mut pair, to - from) }
+            }
+        }
+        window += info.group_len[g].to_u64()
+    }
+}
+
+priv fn unmix(mut pair: [f32], n: u64) {
+    for i in 0..n {
+        let mid = pair[i]
+        let side = pair[FRAME + i]
+        pair[i] = mid + side
+        pair[FRAME + i] = mid - side
+    }
+}
+
+priv fn copy_scaled(mut pair: [f32], n: u64, gain: f32) {
+    for i in 0..n { pair[FRAME + i] = limit(pair[i] * gain) }
+}

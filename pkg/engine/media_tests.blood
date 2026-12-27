@@ -1,0 +1,627 @@
+namespace engine
+
+priv const BUFFER: u32 = 1
+priv const SOURCE: u32 = 2
+priv const KEYS: u32 = 3
+priv const STEP_NS: u64 = 10_000_000
+
+struct Rig { m: Media, sinks: u64, cdm: u64, buffers: Vec<SourceBuffer>, sources: Vec<MediaSource>, keys: Vec<Keys>, now: u64 }
+
+priv fn new_rig(parts: u64, ended: bool) -> Rig needs { std.sys.Fs } fails { std.sys.IoError, AppendError } {
+    let s = segments()?
+    let sb = unlimited()
+    let _ = sb.append(s.init, 0)?
+    for i in 0..parts { let _ = sb.append(s.media[i], 0)? }
+    let sinks = std.hot.box_new<FakeSinks>(FakeSinks {})
+    let cdm = std.hot.box_new<FakeCdm>(FakeCdm {})
+    let duration = if ended { secs_of(sb.end_us() ?? 0) } else { std.f64.NAN }
+    let r = Rig {
+        m: Media.new(9, .Fake(sinks)), sinks, cdm, buffers: [], sources: [], keys: [], now: 1_000_000_000
+    }
+    r.buffers.push(move sb)
+    r.sources.push(MediaSource { id: SOURCE, duration, ended, buffers: [BUFFER] })
+    r.keys.push(Keys { id: KEYS, cdm: .Fake(cdm) })
+    r.m.attach(SOURCE)
+    r
+}
+
+priv fn Rig.free(move r: Rig) {
+    let ids = std.hot.with_box<FakeSinks, Vec<u64>>(r.sinks) { x => x.ids.clone() }
+    for id in ids { std.hot.box_drop<FakeSink>(id) }
+    std.hot.box_drop<FakeSinks>(r.sinks)
+    std.hot.box_drop<FakeCdm>(r.cdm)
+}
+
+priv fn Rig.sink_count(r: Rig) -> u64 { std.hot.with_box<FakeSinks, u64>(r.sinks) { x => x.ids.len() } }
+
+priv fn Rig.sink_id(r: Rig, at: u64) -> u64 { std.hot.with_box<FakeSinks, u64>(r.sinks) { x => x.ids[at] } }
+
+priv fn Rig.sink(r: Rig, at: u64) -> FakeSink {
+    std.hot.with_box<FakeSink, FakeSink>(r.sink_id(at)) { x => x.clone() }
+}
+
+priv fn Rig.last(r: Rig) -> FakeSink { r.sink(r.sink_count() - 1) }
+
+priv fn Rig.write_count(r: Rig) -> u64 { if r.sink_count() == 0 { 0 } else { r.last().writes.len() } }
+
+priv fn Rig.advance(r: Rig, frames: u64) {
+    if r.sink_count() == 0 { return }
+    std.hot.with_box_mut<FakeSink, ()>(r.sink_id(r.sink_count() - 1)) { mut x => x.advance(frames) }
+}
+
+priv fn Rig.take(mut r: Rig) -> str {
+    let events = std.mem.take(mut r.m.events)
+    joined(events)
+}
+
+priv fn Rig.pump(mut r: Rig) -> str needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    r.now += STEP_NS
+    r.m.pump(r.now, r.sources, r.buffers, r.keys)
+    r.take()
+}
+
+priv fn Rig.play_for(mut r: Rig, steps: u64) -> str needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    let all: Vec<str> = []
+    for _ in 0..steps {
+        let e = r.pump()
+        if !e.is_empty() { all.push(move e) }
+        r.advance(480)
+    }
+    let e = r.pump()
+    if !e.is_empty() { all.push(move e) }
+    joined(all)
+}
+
+priv fn joined(events: Vec<str>) -> str {
+    let out = ""
+    for e in events { out = if out.is_empty() { e.clone() } else { "$out,$e" } }
+    out
+}
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { std.f64.abs(a - b) <= tolerance }
+
+priv fn close_us(a: i64, b: i64, tolerance: i64) -> bool { std.i64.abs(a - b) <= tolerance }
+
+priv fn times_seen(events: str, name: str) -> u64 {
+    let n: u64 = 0
+    for e in events.split(",") { if e == name { n += 1 } }
+    n
+}
+
+priv fn Rig.time(r: Rig) -> f64 { secs_of(r.m.time_us()) }
+
+test "readiness events follow spec order while paused" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        assert r.pump() == "loadedmetadata,loadeddata,canplay,canplaythrough"
+        assert r.m.ready_state == HAVE_ENOUGH_DATA
+        assert r.pump() == "" && r.sink_count() == 0
+        r.free()
+    }
+}
+
+test "play before data waits then fires playing" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(0, false)?
+        assert r.pump() == "loadedmetadata"
+        r.m.play()
+        assert r.take() == "play,waiting"
+        for seg in segments()?.media { let _ = r.buffers[0].append(seg, 0)? }
+        assert r.pump() == "loadeddata,canplay,playing,canplaythrough,timeupdate"
+        r.free()
+    }
+}
+
+test "current time follows rendered audio" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(100)
+        assert near(r.time(), 1.0, 0.03)
+        assert near(r.time(), secs_of(r.m.output_position_us() ?? 0), 0.001)
+        r.free()
+    }
+}
+
+test "pause freezes time, corks output and resumes without discarding" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(100)
+        r.m.pause()
+        assert r.take() == "timeupdate,pause"
+        let frozen = r.time()
+        let writes = r.write_count()
+        std.hot.with_box_mut<FakeSink, ()>(r.sink_id(0)) { mut x => x.played += 2048 }
+        assert r.last().paused
+        assert r.play_for(50) == "" && r.time() == frozen && r.write_count() == writes
+        r.m.play()
+        assert r.take() == "play,playing"
+        assert !r.last().paused && r.last().flushes == 0 && r.time() == frozen
+        let _ = r.play_for(50)
+        assert near(r.time(), frozen + 0.5, 0.03)
+        r.free()
+    }
+}
+
+test "a seek within the buffer while paused lands exactly and discards queued audio" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(50)
+        r.m.pause()
+        let _ = r.take()
+        r.m.seek(2_500_000)
+        assert r.take() == "seeking"
+        assert r.m.seeking && r.last().queue.is_empty() && r.last().flushes == 1 && r.time() == 2.5
+        assert r.pump() == "timeupdate,seeked,canplay" && r.time() == 2.5
+        let writes = r.write_count()
+        r.m.play()
+        assert r.take() == "play,playing"
+        let _ = r.play_for(20)
+        assert r.last().writes[writes].0 == 2_500_000
+        assert near(r.time(), 2.7, 0.03)
+        r.free()
+    }
+}
+
+test "a seek while playing reports waiting then playing" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(50)
+        r.m.seek(1_000_000)
+        assert r.take() == "seeking,timeupdate,waiting"
+        assert r.pump().starts_with("timeupdate,seeked,canplay,playing")
+        r.free()
+    }
+}
+
+test "a seek outside the buffer waits for appended data" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(2, false)?
+        r.m.play()
+        let _ = r.play_for(20)
+        r.m.seek(3_500_000)
+        let _ = r.take()
+        assert times_seen(r.play_for(30), "seeked") == 0
+        assert r.m.seeking && r.time() == 3.5
+        let s = segments()?
+        for i in 2..5 { let _ = r.buffers[0].append(s.media[i], 0)? }
+        let writes = r.write_count()
+        assert times_seen(r.pump(), "seeked") == 1
+        let _ = r.pump()
+        assert r.last().writes[writes].0 == 3_500_000
+        r.free()
+    }
+}
+
+test "the end of the stream fires timeupdate, pause, ended, and play restarts" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        r.m.play()
+        assert r.play_for(500).ends_with("timeupdate,pause,ended")
+        assert r.m.ended && r.m.paused && r.last().paused
+        assert near(r.time(), secs_of(r.buffers[0].end_us() ?? 0), 0.03)
+        assert r.play_for(20) == ""
+        r.m.play()
+        assert r.take() == "play,seeking,timeupdate,waiting"
+        assert times_seen(r.pump(), "seeked") == 1
+        assert !r.m.ended && !r.last().paused && r.time() == 0.0
+        r.free()
+    }
+}
+
+test "looping seeks to the start instead of ending" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        r.m.looping = true
+        r.m.play()
+        let events = r.play_for(500)
+        assert times_seen(events, "ended") == 0 && times_seen(events, "seeked") == 1
+        assert r.m.counters.loops == 1 && r.time() < 2.0
+        r.free()
+    }
+}
+
+test "running out of data mid stream fires timeupdate then waiting" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(2, false)?
+        r.m.play()
+        assert r.play_for(250).contains("timeupdate,waiting")
+        assert r.m.counters.underruns == 1 && r.m.time_us() <= (r.buffers[0].end_us() ?? 0)
+        r.free()
+    }
+}
+
+test "a dip records how much was left and when the last seek landed" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(2, false)?
+        r.m.play()
+        let _ = r.play_for(250)
+        assert r.m.dips.len() == 1 && r.m.dips[0].since_seek_ns.is_none()
+        assert r.m.dips[0].ahead_us > 80_000 && r.m.dips[0].ahead_us <= FUTURE_AHEAD_US
+        r.m.seek((r.buffers[0].end_us() ?? 0) - 500_000)
+        let _ = r.play_for(250)
+        assert r.m.dips.len() == 2 && r.m.counters.underruns == 2
+        let since = (r.m.dips[1].since_seek_ns ?? 0) / 1_000_000
+        assert since >= 380 && since <= 450
+        assert r.m.dips[1].ahead_us > 80_000 && r.m.dips[1].ahead_us <= FUTURE_AHEAD_US
+        r.free()
+    }
+}
+
+test "a dip reads as one line with no names in it" {
+    let d = Dip { since_seek_ns: .Some(620_000_000), ahead_us: 98_400 }
+    assert d.line(.Some(634_900_000)) == "bramley: playback dipped 0.62 s after the last seek, 98 ms of data ahead, segment request in flight for 634 ms"
+    let first = Dip { since_seek_ns: .None, ahead_us: 0 }
+    assert first.line(.None) == "bramley: playback dipped with no seek before it, 0 ms of data ahead, no segment request in flight"
+}
+
+test "removing the range under the playhead is not an underrun while queued output covers it" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(3, false)?
+        r.m.play()
+        let _ = r.play_for(50)
+        let t = r.time()
+        r.buffers[0].remove(0.0, t + 0.3)
+        assert times_seen(r.play_for(20), "waiting") == 0 && r.m.counters.underruns == 0
+        r.free()
+    }
+}
+
+test "timeupdate fires at most every 250 ms while playing" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        let _ = r.pump()
+        r.m.play()
+        let _ = r.take()
+        assert times_seen(r.pump(), "timeupdate") == 1
+        assert times_seen(r.play_for(20), "timeupdate") == 0
+        assert times_seen(r.play_for(10), "timeupdate") == 1
+        r.free()
+    }
+}
+
+test "gain reaches the sink before and after it exists" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.set_gain(0.25)
+        r.m.play()
+        let _ = r.play_for(10)
+        assert r.last().gain == 0.25
+        r.m.set_gain(0.0)
+        assert r.last().gain == 0.0
+        r.free()
+    }
+}
+
+priv fn protect(mut sb: SourceBuffer) {
+    for i in 0..sb.inits.len() {
+        sb.inits[i].track.protection = .Some(media.Protection {
+            scheme: "cenc", kid: FAKE_KID.to_vec(), iv_size: 8, constant_iv: [], crypt: 0, skip: 0,
+        })
+    }
+    for i in 0..sb.frames.len() {
+        sb.frames[i].data = [b ^ FAKE_KEY for b in sb.frames[i].data]
+        sb.frames[i].enc = .Some(media.SampleEnc { iv: Vec.filled(8, 1), subsamples: [] })
+    }
+}
+
+priv fn Rig.give_key(r: Rig) { std.hot.with_box_mut<FakeCdm, ()>(r.cdm) { mut x => x.has_key = true } }
+
+priv fn add_init(mut sb: SourceBuffer, kid: u8) -> u64 {
+    let track = sb.inits[0].track.clone()
+    track.protection = .Some(media.Protection {
+        scheme: "cenc", kid: Vec.filled(16, kid), iv_size: 8, constant_iv: [], crypt: 0, skip: 0,
+    })
+    sb.inits.push(Init { id: 77, track: move track })
+    77
+}
+
+test "encrypted frames wait for a key without skipping audio" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        protect(mut r.buffers[0])
+        let first = r.buffers[0].frames[0].pts_us
+        r.m.set_keys(.Some(KEYS))
+        r.m.play()
+        assert times_seen(r.play_for(30), "waitingforkey") == 1
+        assert r.write_count() == 0 && r.m.counters.decrypt_fail.is_empty() && r.m.waiting_for_key
+        r.give_key()
+        let _ = r.play_for(30)
+        assert r.last().writes[0].0 == first
+        assert !r.m.waiting_for_key && r.m.counters.decode_err == 0 && r.m.counters.decoded_decrypted_frames > 0
+        assert std.hot.with_box<FakeCdm, u64>(r.cdm) { x => x.decrypts } > 0
+        r.free()
+    }
+}
+
+test "buffered frames decrypt with the init they were appended under" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        protect(mut r.buffers[0])
+        r.buffers[0].init = .Some(add_init(mut r.buffers[0], 9))
+        r.give_key()
+        r.m.set_keys(.Some(KEYS))
+        r.m.play()
+        let _ = r.play_for(30)
+        assert !r.m.waiting_for_key && r.m.counters.decoded_decrypted_frames > 0
+        r.free()
+    }
+}
+
+test "seeking to a new init never prerolls a frame of the old one" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        protect(mut r.buffers[0])
+        let half = r.buffers[0].frames.len() / 2
+        let old = add_init(mut r.buffers[0], 8)
+        for i in 0..half { r.buffers[0].frames[i].init = old }
+        let split = r.buffers[0].frames[half].pts_us
+        r.give_key()
+        r.m.set_keys(.Some(KEYS))
+        r.m.play()
+        let _ = r.play_for(10)
+        assert r.m.waiting_for_key
+        r.m.seek(split)
+        let _ = r.play_for(30)
+        assert !r.m.waiting_for_key && r.m.counters.decoded_decrypted_frames > 0
+        r.free()
+    }
+}
+
+test "seeking before metadata sets the start position without events" {
+    provide { drm.Pulse } {
+        let sinks = std.hot.box_new<FakeSinks>(FakeSinks {})
+        let m = Media.new(1, .Fake(sinks))
+        m.attach(SOURCE)
+        m.seek(1_500_000)
+        assert m.events.is_empty() && !m.seeking && m.counters.seeks == 0 && m.time_us() == 1_500_000
+        std.hot.box_drop<FakeSinks>(sinks)
+    }
+}
+
+test "ended waits until the output has drained the last frame" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        std.hot.with_box_mut<FakeSinks, ()>(r.sinks) { mut x => x.latency = 9_600 }
+        r.m.play()
+        assert times_seen(r.play_for(600), "ended") == 1
+        let corks = r.last().cork_positions
+        let corked_at = corks[corks.len() - 1] ?? 0
+        assert close_us(corked_at, r.buffers[0].end_us() ?? 0, 1_000)
+        assert r.m.counters.drains_acked == 1 && r.m.counters.drain_timeouts == 0
+        r.free()
+    }
+}
+
+test "an output that never acknowledges its drain times out after two seconds" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        std.hot.with_box_mut<FakeSinks, ()>(r.sinks) { mut x => x.latency = std.u32.MAX.to_u64() }
+        r.m.play()
+        let steps: u64 = 0
+        let ended = false
+        while !ended && steps < 1_000 {
+            ended = times_seen(r.pump(), "ended") == 1
+            steps += 1
+        }
+        assert ended && steps > 200 && r.m.counters.drains_acked == 0 && r.m.counters.drain_timeouts == 1
+        r.free()
+    }
+}
+
+priv fn shorten(mut sb: SourceBuffer, at: u64, overlap_us: i64) -> Vec<i64> {
+    sb.frames[at].dur_us = 272
+    if at + 1 < sb.frames.len() {
+        let shift = sb.frames[at].end_us() - overlap_us - sb.frames[at + 1].pts_us
+        for i in at + 1..sb.frames.len() { sb.frames[i].pts_us += shift }
+    }
+    sb.find_spans()
+    [f.pts_us for f in sb.frames]
+}
+
+test "a last frame shorter than the lookup slack is written once and the track ends" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        let last = r.buffers[0].frames.len() - 1
+        let pts = shorten(mut r.buffers[0], last, 0)[last]
+        r.m.play()
+        assert times_seen(r.play_for(600), "ended") == 1
+        let s = r.last()
+        let at_last: Vec<u64> = []
+        for (at, frames) in s.writes { if at == pts { at_last.push(frames) } }
+        assert at_last == [(272 * s.rate.to_u64() + 500_000) / 1_000_000]
+        r.free()
+    }
+}
+
+test "a gapless append starting inside the short frame plays every frame once" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        let middle = r.buffers[0].frames.len() / 2
+        let pts = shorten(mut r.buffers[0], middle, 1)
+        r.m.play()
+        assert times_seen(r.play_for(800), "ended") == 1
+        let written: Vec<i64> = []
+        for (at, _) in r.last().writes { written.push(at) }
+        written.sort()
+        pts.sort()
+        assert written == pts
+        r.free()
+    }
+}
+
+test "media time that never reaches the output is counted as skipped" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        let total = (r.buffers[0].end_us() ?? 0) - r.buffers[0].frames[0].pts_us
+        let middle = r.buffers[0].frames.len() / 2
+        let lost = r.buffers[0].frames[middle].dur_us
+        let _ = r.buffers[0].frames.try_remove(middle)
+        r.buffers[0].find_spans()
+        r.m.play()
+        let _ = r.play_for(800)
+        assert close_us(r.m.counters.skipped_us.to_i64(), lost, 1_000)
+        assert close_us(r.m.counters.sent_us.to_i64(), total - lost, 1_000)
+        r.free()
+        let q = new_rig(5, true)?
+        q.m.play()
+        let _ = q.play_for(100)
+        assert q.m.counters.skipped_us == 0
+        q.m.seek(0)
+        let flushed = q.m.counters.skipped_us
+        assert flushed > 0 && flushed <= 1_600_000
+        let _ = q.play_for(300)
+        q.m.detach()
+        let detached = q.m.counters.skipped_us - flushed
+        assert detached > 0 && detached <= 1_600_000
+        q.free()
+    }
+}
+
+priv fn at_44k(init: Vec<u8>) -> Vec<u8> fails { media.Mp4Error } {
+    let tops = media.boxes(init, 0, init.len())
+    let moov = tops.find_index({ b => b.is_type("moov") }) ?? 0
+    let asc = media.parse_init(init, tops[moov])?.asc
+    let at = std.bytes.find(init, 0, init.len(), asc)
+    let out = init.clone()
+    let v = ((asc[0].to_u32() << 8) | asc[1].to_u32()) & ~(0xfu32 << 7) | (4u32 << 7)
+    out[at] = (v >> 8).to_u8()
+    out[at + 1] = (v & 0xff).to_u8()
+    out
+}
+
+test "a rate change mid stream drains the old output then opens one at the new rate" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let s = segments()?
+        let r = new_rig(3, false)?
+        r.m.play()
+        let times: Vec<i64> = []
+        for i in 0..1200 {
+            if i == 50 {
+                let _ = r.buffers[0].append(at_44k(s.init)?, 0)?
+                for k in 3..5 { let _ = r.buffers[0].append(s.media[k], 0)? }
+            }
+            let _ = r.pump()
+            r.advance(480)
+            times.push(r.m.time_us())
+        }
+        assert r.sink_count() == 2
+        let (old, new) = (r.sink(0), r.sink(1))
+        assert old.rate == 48_000 && new.rate == 44_100
+        assert old.drain_requested && old.queue.is_empty() && old.closed && !new.closed
+        assert close_us(old.position ?? 0, new.writes[0].0, 1)
+        for i in 1..times.len() { assert times[i] >= times[i - 1] && times[i] - times[i - 1] <= 25_000 }
+        r.free()
+    }
+}
+
+priv fn Rig.reload(mut r: Rig, init: Vec<u8>) needs { std.sys.Fs, drm.Pulse } fails { std.sys.IoError, AppendError } {
+    let sb = unlimited()
+    let _ = sb.append(init, 0)?
+    for seg in segments()?.media { let _ = sb.append(seg, 0)? }
+    r.buffers = []
+    r.buffers.push(move sb)
+    r.m.detach()
+    r.m.attach(SOURCE)
+    r.m.play()
+}
+
+test "a new load at another rate gets its own output, and late underflows still count" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let s = segments()?
+        let r = new_rig(0, false)?
+        r.reload(s.init)?
+        let _ = r.play_for(30)
+        assert r.sink_count() == 1
+        std.hot.with_box_mut<FakeSink, ()>(r.sink_id(0)) { mut x => x.late_underflows = 2 }
+        r.reload(at_44k(s.init)?)?
+        let _ = r.play_for(30)
+        assert r.sink_count() == 2 && r.sink(0).rate == 48_000 && r.sink(1).rate == 44_100
+        assert r.m.counters.output_underflows == 2
+        r.free()
+    }
+}
+
+test "a failed output reopens where it left off and a dead one is an error" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(100)
+        let at = r.m.time_us()
+        std.hot.with_box_mut<FakeSink, ()>(r.sink_id(0)) {
+            mut x => {
+                x.failed = true
+                x.late_underflows = 2
+            }
+        }
+        let _ = r.play_for(50)
+        assert r.sink_count() == 2 && r.sink(0).closed && r.m.counters.output_underflows == 2
+        assert close_us(r.sink(1).writes[0].0, at, 25_000)
+        assert close_us(r.m.time_us(), at + 500_000, 30_000)
+        std.hot.with_box_mut<FakeSink, ()>(r.sink_id(1)) { mut x => x.failed = true }
+        assert times_seen(r.pump(), "error") == 0 && r.sink_count() == 3
+        std.hot.with_box_mut<FakeSink, ()>(r.sink_id(2)) { mut x => x.failed = true }
+        assert times_seen(r.play_for(20), "error") == 1
+        assert r.sink_count() == 3 && r.m.output_failed
+        r.free()
+    }
+}
+
+test "decrypted time counts only decrypted frames at their rate" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let clear = new_rig(5, false)?
+        clear.m.play()
+        let _ = clear.play_for(30)
+        assert clear.m.counters.decoded_clear_frames > 0 && clear.m.counters.decrypted_us == 0
+        clear.free()
+        let r = new_rig(5, false)?
+        protect(mut r.buffers[0])
+        r.give_key()
+        r.m.set_keys(.Some(KEYS))
+        r.m.play()
+        let _ = r.play_for(30)
+        let frames = r.m.counters.decoded_decrypted_frames
+        assert frames > 0
+        assert close_us(r.m.counters.decrypted_us.to_i64(), frames_to_us(frames, r.m.rate), 1_000)
+        r.free()
+    }
+}
+
+test "output counts keep each counter in its own slot" {
+    let c = Counters {
+        drains_acked: 1, drain_timeouts: 2, sent_us: 3, skipped_us: 4, decrypted_us: 5, underruns: 6,
+        decrypt_fail: [(7, 3), (9, 4)], output_underflows: 8,
+    }
+    assert c.output() == [1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+test "every server underflow the sink reports is counted once" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, false)?
+        r.m.play()
+        let _ = r.play_for(10)
+        for n in [2u64, 1, 0] {
+            std.hot.with_box_mut<FakeSink, ()>(r.sink_id(0)) { mut x => x.underflows += n }
+            let _ = r.pump()
+        }
+        assert r.m.counters.output_underflows == 3 && r.m.counters.underruns == 0
+        r.free()
+    }
+}
+
+test "samples that do not decode are counted and never trap" {
+    provide { std.sys.SystemFs, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let r = new_rig(5, true)?
+        for i in 0..r.buffers[0].frames.len() {
+            if i % 3 == 0 { r.buffers[0].frames[i].data = Vec.filled(i % 7, 0xff) }
+            if i % 50 == 1 { r.buffers[0].frames[i].dur_us = FARTHEST_US }
+        }
+        r.m.play()
+        let _ = r.play_for(200)
+        assert r.m.counters.decode_err > 0 && r.m.counters.decoded_clear_frames > 0
+        r.free()
+    }
+}

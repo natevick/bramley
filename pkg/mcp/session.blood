@@ -1,0 +1,233 @@
+namespace mcp
+
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+priv const VERSIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+priv const NEWEST_HANDSHAKE: str = "2025-11-25"
+priv const INLINE: str = "2026-07-28"
+priv const INVALID_PARAMS: i64 = -32602
+priv const INVALID_REQUEST: i64 = -32600
+priv const NO_METHOD: i64 = -32601
+priv const BAD_VERSION: i64 = -32022
+priv const REQUESTS: [str; 18] = [
+    "initialize", "ping", "server/discover", "prompts/get", "prompts/list", "resources/list", "resources/read", "resources/subscribe", "resources/unsubscribe",
+    "resources/templates/list", "subscriptions/listen", "tools/call", "tools/list", "completion/complete", "elicitation/create", "logging/setLevel", "roots/list", "sampling/createMessage",
+]
+priv const NOTIFICATIONS: [str; 10] = [
+    "notifications/cancelled", "notifications/initialized", "notifications/message", "notifications/progress", "notifications/prompts/list_changed", "notifications/resources/list_changed",
+    "notifications/resources/updated", "notifications/roots/list_changed", "notifications/subscriptions/acknowledged", "notifications/tools/list_changed",
+]
+
+@derive(Copy, Eq, Show)
+priv enum Life { Opening, Handshake, Inline }
+
+@derive(Eq, Show)
+pub struct Asked { pub id: str, pub name: str, pub args: std.json.Value, pub inline: bool }
+
+@derive(Eq, Show)
+pub enum Step { Silent, Say(str), Call(Asked), Cancel(str), Stop(str) }
+
+pub struct Session { priv version: str, priv life: Life = .Opening }
+
+pub fn Session.new(version: str) -> Session { Session { version: version.clone() } }
+
+pub fn Session.opened(s: Session) -> bool { s.life != .Opening }
+
+priv struct Wire { id: Option<str>, method: str, params: std.json.Value }
+
+priv enum Heard { Request(Wire), Notice(Wire), Reply, Ignored, Malformed, Garbage }
+
+priv fn line_of(fields: [(str, std.json.Value)]) -> str { std.json.encode(object(fields)) }
+
+priv fn said(id: str, body: str, content: std.json.Value) -> Step {
+    .Say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"$body\":${std.json.encode(content)}}")
+}
+
+priv fn failed(id: str, code: i64, message: str) -> Step {
+    said(id, "error", object([("code", std.json.Value.from_i64(code)), ("message", text(message))]))
+}
+
+pub fn malformed() -> str {
+    line_of([("jsonrpc", text("2.0")), ("error", object([("code", std.json.Value.from_i64(INVALID_REQUEST)), ("message", text("Invalid request"))]))])
+}
+
+priv fn is_object(v: std.json.Value) -> bool { v is .Object { .. } }
+
+priv fn is_text(v: std.json.Value) -> bool { v is .Str { .. } }
+
+priv fn absent_or_object(v: std.json.Value) -> bool { v.is_null() || is_object(v) }
+
+priv fn id_of(v: std.json.Value) -> Option<str> {
+    let ids: u64 = 0
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys.get(i) == "id" { ids += 1 } }
+    }
+    let id = field(v, "id")
+    if ids == 1 && (is_text(id) || id.as_i64().is_some()) { .Some(std.json.encode(id)) } else { .None }
+}
+
+priv fn hear(line: [u8]) -> Heard {
+    let bare = if line.starts_with(b"\xEF\xBB\xBF") { line[3..] } else { line }
+    let .Ok(words) = (try std.text.from_utf8_slice(bare)) else { return .Garbage }
+    let .Ok(v) = (try std.json.decode<std.json.Value>(words)) else { return .Garbage }
+    let versioned = field(v, "jsonrpc").as_str() == .Some("2.0")
+    let id = id_of(v)
+    let params = field(v, "params")
+    let shaped = absent_or_object(params) && (params.get_view("_meta").is_none() || is_object(field(params, "_meta")))
+    if field(v, "method").as_str() is .Some(method) {
+        let wire = Wire { id: id.clone(), method: method.clone(), params: params.clone() }
+        if versioned && shaped { return if id.is_some() { .Request(wire) } else { .Notice(wire) } }
+        let notice = NOTIFICATIONS.any({ n => n == method })
+        let known = notice || REQUESTS.any({ r => r == method })
+        if v.get_view("id").is_none() && !known || method.starts_with("notifications/") && !notice { return .Ignored }
+    }
+    let error = field(v, "error")
+    let answered = id.is_some() && v.get_view("result").is_some() || field(error, "code").as_i64().is_some() && is_text(field(error, "message"))
+    if versioned && answered { .Reply } else { .Malformed }
+}
+
+priv fn meta_version(w: Wire) -> Option<str> { field(field(w.params, "_meta"), VERSION_KEY).as_str() }
+
+priv fn missing(w: Wire) -> Vec<str> {
+    let absent: Vec<str> = []
+    if meta_version(w).is_none() { absent.push(VERSION_KEY.clone()) }
+    if !is_object(field(field(w.params, "_meta"), CAPABILITIES_KEY)) { absent.push(CAPABILITIES_KEY.clone()) }
+    absent
+}
+
+priv fn lacks_meta(id: str, absent: [str]) -> Step {
+    failed(id, INVALID_PARAMS, "request _meta is missing or has malformed required fields: ${std.text.join([a.clone() for a in absent], ", ")}")
+}
+
+priv fn unsupported(id: str, asked: str) -> Step {
+    said(id, "error", object([
+        ("code", std.json.Value.from_i64(BAD_VERSION)),
+        ("message", text("Unsupported protocol version")),
+        ("data", object([("supported", texts(VERSIONS)), ("requested", text(asked))])),
+    ]))
+}
+
+priv fn opens(w: Wire) -> bool {
+    let who = field(w.params, "clientInfo")
+    w.method == "initialize" && is_text(field(w.params, "protocolVersion")) && is_object(field(w.params, "capabilities")) && is_text(field(who, "name")) && is_text(field(who, "version"))
+}
+
+priv fn completes(params: std.json.Value) -> bool {
+    let of = field(params, "ref")
+    let argument = field(params, "argument")
+    let named = match field(of, "type").as_str() {
+        .Some("ref/prompt") => is_text(field(of, "name")),
+        .Some("ref/resource") => is_text(field(of, "uri")),
+        _ => false,
+    }
+    named && is_text(field(argument, "name")) && is_text(field(argument, "value"))
+}
+
+priv fn Session.server(s: Session) -> std.json.Value { object([("name", text("bramley")), ("version", text(s.version))]) }
+
+priv fn instructions() -> std.json.Value { text("$DISCLOSURE $UNTRUSTED") }
+
+priv fn abilities() -> std.json.Value { object([("tools", object([]))]) }
+
+priv fn Session.initialize(s: Session, id: str, w: Wire) -> Step {
+    let asked = field(w.params, "protocolVersion").as_str() ?? ""
+    let agreed = if asked != INLINE && VERSIONS.any({ v => v == asked }) { asked } else { NEWEST_HANDSHAKE.clone() }
+    said(id, "result", object([("protocolVersion", text(agreed)), ("capabilities", abilities()), ("serverInfo", s.server()), ("instructions", instructions())]))
+}
+
+priv fn Session.discover(s: Session, id: str) -> Step {
+    said(id, "result", object([
+        ("resultType", text("complete")),
+        ("supportedVersions", texts(VERSIONS)),
+        ("capabilities", abilities()),
+        ("instructions", instructions()),
+        ("ttlMs", std.json.Value.from_u64(0)),
+        ("cacheScope", text("private")),
+        ("_meta", object([(SERVER_KEY, s.server())])),
+    ]))
+}
+
+priv fn listed(id: str, key: str, found: std.json.Value, inline: bool) -> Step {
+    if !inline { return said(id, "result", object([(key.clone(), found.clone())])) }
+    said(id, "result", object([("resultType", text("complete")), (key.clone(), found.clone()), ("ttlMs", std.json.Value.from_u64(0)), ("cacheScope", text("private"))]))
+}
+
+pub fn result(asked: Asked, answer: Answer) -> str {
+    let (content, shown, bad): (str, Option<std.json.Value>, bool) = match answer {
+        .NoSuchTool(why) => {
+            let .Say(line) = failed(asked.id, INVALID_PARAMS, why) else { return "" }
+            return line
+        }
+        .Found(v) => (std.json.encode(v), .Some(v.clone()), false),
+        .Refused(why) => (why.clone(), .None, true),
+    }
+    let o = std.json.object()
+    if asked.inline { o.push("resultType", text("complete")) }
+    let parts: Vec<std.json.Value> = [object([("type", text("text")), ("text", text(content))])]
+    o.push("content", list(parts))
+    if shown is .Some(v) { o.push("structuredContent", v) }
+    o.push("isError", flag(bad))
+    let .Say(line) = said(asked.id, "result", std.json.ObjectBuilder.finish(move o)) else { return "" }
+    line
+}
+
+priv fn Session.dispatch(s: Session, id: str, w: Wire) -> Step {
+    let asked = meta_version(w)
+    if asked is .Some(v) && !VERSIONS.any({ known => known == v }) { return unsupported(id, v) }
+    let discover = w.method == "server/discover" && is_object(w.params)
+    let inline = asked == .Some(INLINE)
+    let strict = discover || s.life == .Inline || inline
+    let absent = missing(w)
+    if strict && !absent.is_empty() { return lacks_meta(id, absent) }
+    if discover { return s.discover(id) }
+    let none = list([])
+    match w.method {
+        "ping" if !strict => said(id, "result", object([])),
+        "tools/list" => listed(id, "tools", tools(), inline),
+        "prompts/list" => listed(id, "prompts", none, inline),
+        "resources/list" => listed(id, "resources", none, inline),
+        "resources/templates/list" => listed(id, "resourceTemplates", none, inline),
+        "completion/complete" if completes(w.params) => {
+            let found = object([("completion", object([("values", none)]))])
+            if inline { said(id, "result", object([("resultType", text("complete")), ("completion", field(found, "completion"))])) } else { said(id, "result", found) }
+        }
+        "tools/call" => {
+            let args = field(w.params, "arguments")
+            if field(w.params, "name").as_str() is .Some(name) && absent_or_object(args) {
+                .Call(Asked { id: id.clone(), name: name, args: args, inline: inline })
+            } else {
+                failed(id, NO_METHOD, w.method)
+            }
+        }
+        _ => failed(id, NO_METHOD, w.method),
+    }
+}
+
+priv fn Session.first(mut s: Session, id: str, w: Wire) -> Step {
+    if w.method == "ping" { return said(id, "result", object([])) }
+    let absent = missing(w)
+    if !absent.is_empty() { return lacks_meta(id, absent) }
+    let asked = meta_version(w) ?? ""
+    if !VERSIONS.any({ v => v == asked }) { return unsupported(id, asked) }
+    if w.method != "server/discover" { s.life = .Inline }
+    s.dispatch(id, w)
+}
+
+pub fn Session.take(mut s: Session, line: [u8]) -> Step {
+    match hear(line) {
+        .Garbage | .Ignored => .Silent,
+        .Malformed => .Say(malformed()),
+        .Request(w) => {
+            let id = w.id.clone() ?? "null"
+            if opens(w) {
+                if s.life == .Opening { s.life = .Handshake }
+                return s.initialize(id, w)
+            }
+            if s.life == .Opening { s.first(id, w) } else { s.dispatch(id, w) }
+        }
+        .Reply | .Notice(_) if s.life == .Opening => .Stop("expect initialized request"),
+        .Notice(w) if w.method == "notifications/cancelled" => .Cancel(std.json.encode(field(w.params, "requestId"))),
+        .Reply | .Notice(_) => .Silent,
+    }
+}

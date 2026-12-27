@@ -1,0 +1,54 @@
+namespace api
+
+priv const MASK: str = "<redacted>"
+priv const MIN_PREFIX: u64 = 16
+
+pub fn redact(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for secret in secrets {
+        if secret.is_empty() { continue }
+        let encoded = secret.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+        out = mask_known(out, secret, encoded)
+    }
+    mask_jwts(out)
+}
+
+priv fn mask_known(text: str, plain: str, encoded: str) -> str {
+    let src = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let at: u64 = 0
+    while at < src.len() {
+        let rest = src.view_of()[at..]
+        let shared = std.num.max(std.bytes.common_prefix_len(rest, plain), std.bytes.common_prefix_len(rest, encoded))
+        if shared >= std.num.min(plain.len(), MIN_PREFIX) {
+            out.push_str(MASK)
+            at += shared
+        } else {
+            out.push_byte(src[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn jwt_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+}
+
+priv fn mask_jwts(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from("eyJ", at)) is .Ok(start) {
+        let end = start
+        let dots: u64 = 0
+        while end < text.len() && jwt_byte(text.byte(end)) {
+            if text.byte(end) == '.' { dots += 1 }
+            end += 1
+        }
+        out.push(text[at..start])
+        out.push(if dots >= 2 { "<jwt>" } else { text[start..end] })
+        at = end
+    }
+    out.push(text[at..])
+    out
+}

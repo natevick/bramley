@@ -1,0 +1,493 @@
+namespace app
+
+pub struct Home { dir: str, developer: desk.DeveloperToken, user: desk.Credentials }
+
+pub fn Home.at(dir: std.r#test.TempDir) -> Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = dir.path()
+    std.sys.write_text("$root/developer-token", DEVELOPER)?
+    std.sys.write_text("$root/music-user-token", USER)?
+    Home { dir: root, developer: desk.DeveloperToken.new(.None, "$root/cache", root), user: desk.Credentials.new(.Some(.File), "bramley-test", root) }
+}
+
+@derive(Copy)
+priv struct Open { prefix: bool = true, art: Option<view api.Store> = .None, cache: Option<view api.Store> = .None }
+
+pub fn Home.close(move h: Home) {
+    let Home { dir: _, developer, user } = move h
+    desk.DeveloperToken.close(move developer)
+    desk.Credentials.close(move user)
+}
+
+pub fn Home.source(h: Home, open: Open) -> Source from { h, open } {
+    let art_prefix: Option<str> = if open.prefix { .Some(SHOP) } else { .None }
+    Source { api: SHOP, art_prefix, developer: h.developer, user: h.user, cache: open.cache }
+}
+
+priv fn follow(mut g: Grid, h: Home, open: Open, step: Step, now: u64) needs { api.Http, api.Hooks, desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Load(px) = step else { return }
+    let out: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+    let tally = Tally.new(move open.art, .None)
+    fetch(h.source(open), px, tally, out)
+    while out.try_recv() is .Ok(loaded) { g.receive(move loaded, now) }
+    std.sync.Channel.release(move out)
+}
+
+priv fn opened_home(h: Home, how: Serve, open: Open) -> Grid needs { Shop, api.Http, api.Hooks, desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    Shop.serve(how)
+    let g = Grid {}
+    let step = g.follow(true, home_px(1.0))
+    follow(mut g, h, open, step, 0)
+    g
+}
+
+priv fn order(g: Grid) -> Vec<str> { [c.id.clone() for c in g.cells] }
+
+test "fifty covers become pixels, and the art host sees no token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve {}, Open {})
+        assert g.failed.is_none() && g.cells.len() == 50 && g.settled()
+        assert g.cells[0].image.w == 200 && g.cells[0].image.pixels.len() == 160_000
+        assert order(g) == ["l.${1000 + n}" for n in 0..50]
+        let seen = Shop.seen()
+        assert seen.len() == 56
+        assert seen[0] == Seen { path: STOREFRONT, auth: "Bearer $DEVELOPER", user: USER }
+        assert asks("/v1/me/library/albums?limit=100&offset=0") == 1
+        for s in seen {
+            if s.path.starts_with("/v1/me/") { assert s.auth == "Bearer $DEVELOPER" && s.user == USER } else { assert s.path.ends_with("/200x200bb.jpg") && s.auth == "" && s.user == "" }
+        }
+        assert g.follow(false, 200) == .Stop && g.cells.is_empty()
+        assert g.follow(false, 200) == .Keep
+    }
+}
+
+test "editions of one title share a key, and other brackets stay part of the title" {
+    assert edition("A  B", "Title (Super Deluxe Edition) [2019 Remaster]") == edition("a b", "title")
+    assert edition("A", "Title (2019 Mix)") == edition("A", "Title")
+    assert edition("A", "Live (Vol. 1)") != edition("A", "Live (Vol. 2)")
+    assert edition("A", "Title") != edition("A", "Title (Live)") && edition("A", "Title") != edition("B", "Title")
+    assert edition("A", "(Deluxe Edition)").is_none() && edition("A", ")(").is_some() && edition("\u{e9}", "(\u{e9}) [").is_some()
+}
+
+priv fn numbered(id: u64) -> Album { Album { id: "l.$id", art: .Some("art-$id"), edition: "edition-$id" } }
+
+test "home ranks library albums by listening, then fills with the rest without repeats" {
+    provide { std.sys.Host } {
+        let library: Vec<Album> = [numbered(n) for n in 1u64..10]
+        library.push(Album { id: "l.10", edition: "other", ..numbered(6) })
+        library.push(Album { id: "l.11", art: .Some("other"), ..numbered(9) })
+        let found: std.SecureMap<str, Album> = std.SecureMap.new()?
+        for n in [1u64, 3, 5, 7] { found.insert("c$n", numbered(n)) }
+        let sources: Vec<Vec<Pick>> = [
+            [.Catalog("c5"), .Catalog("c3"), .Catalog("c404")],
+            [.Catalog("c3"), .Catalog("c7")],
+            [.Library(numbered(2)), .Catalog("c5"), .Catalog("c4"), .Library(numbered(404))],
+            [.Catalog("c1")],
+            [.Library(numbered(8))],
+        ]
+        let ranked = [a.id.clone() for a in rank(sources, found, library)?]
+        assert ranked == ["l.$n" for n in [5u64, 3, 7, 2, 404, 1, 8, 4, 6, 9]]
+    }
+}
+
+test "home asks replay, heavy rotation, recent and added with the user's storefront" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { listening: true }, Open {})
+        assert g.cells.len() == 50
+        assert order(g)[..8] == ["l.1005", "l.1003", "l.1001", "l.1002", "l.1049", "l.1000", "l.1004", "l.1006"]
+        assert rankings() == 9
+        for path in [REPLAY, "/v1/catalog/zz/songs?include=albums&ids=7,8", "/v1/catalog/zz/albums?include=library&ids=c1005,c1003,c1009,c1002", "/v1/catalog/zz/albums?include=library&ids=c1005"] {
+            assert paths().contains(path)
+        }
+        for s in Shop.seen() {
+            assert !s.path.contains("/us/")
+            if s.path.contains("/songs?") { assert s.user == "" }
+        }
+    }
+}
+
+test "an empty library says so and neither retries nor shows a chart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { albums: 0 }, Open {})
+        assert g.empty && g.cells.is_empty() && g.failed.is_none() && g.failures == 0
+        assert g.retry(3_600 * NS_PER_S, true) == .Keep && g.heading(800.0).is_none()
+        for path in paths() { assert !path.contains("charts") && !path.starts_with("/art/") }
+    }
+}
+
+priv fn flat() -> image.Image { image.Image { w: 1, h: 1, pixels: [0u8, 0, 0, 255] } }
+priv fn covered(round: u8, index: u64, id: str) -> Loaded { .Cover { round, index, id: id.clone(), image: flat() } }
+
+test "the heading waits for a settled grid" {
+    for (count, total, heading) in [(50u64, 50u64, "Top 50 albums"), (12, 12, "Top 12 albums"), (20, 21, "")] {
+        let g = Grid {}
+        for n in 0..count { g.receive(covered(SHOWN, n, "l.$n"), 0) }
+        g.receive(.Total(total), 0)
+        assert (g.heading(800.0) ?? "") == heading
+    }
+}
+
+test "skipped covers do not settle the home grid before the emitted ones arrive" {
+    let g = Grid {}
+    g.receive(.Total(48), 0)
+    g.receive(.Failed { why: "2 had no artwork", covers: 2 }, 0)
+    for n in 0..46 { g.receive(covered(SHOWN, n, "l.$n"), 0) }
+    assert home_layout(800.0, 46).shown != 46 && g.layout(800.0).shown == 46
+    for n in 46..48 { g.receive(covered(SHOWN, n, "l.$n"), 0) }
+    assert g.layout(800.0) == home_layout(800.0, 48)
+}
+
+test "a stale cover cannot land after the fresh grid took over" {
+    let g = Grid {}
+    g.receive(covered(SHOWN, 0, "stale-0"), 0)
+    assert order(g) == ["stale-0"]
+    g.receive(.Missed { round: SHOWN, why: "old miss" }, 0)
+    g.receive(.Live(2), 0)
+    g.receive(covered(FRESH, 0, "fresh-0"), 0)
+    assert order(g) == ["stale-0"]
+    g.receive(.Missed { round: FRESH, why: "no art" }, 0)
+    g.receive(covered(SHOWN, 1, "stale-1"), 0)
+    assert order(g) == ["fresh-0"] && g.failures == 1
+    g.receive(covered(SHOWN, 0, "stale-0"), 0)
+    assert order(g) == ["fresh-0"]
+}
+
+test "covers need a storefront 200, and a refusal reads as sign-in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        for (me, rejected, blamed, why, tries) in [(401u16, false, true, "", 1u64), (403, true, false, "", 3), (0, false, false, "sign-in check: reset", 2)] {
+            let began = std.sys.Clock.now()
+            let g = opened_home(h, Serve { me }, Open {})
+            assert g.rejected == rejected && g.developer_rejected.is_some() == blamed && g.cells.is_empty()
+            assert (g.failed ?? "") == why
+            assert paths() == [STOREFRONT.clone() for _ in 0..tries]
+            assert std.sys.Clock.now() - began < STOREFRONT_DEADLINE_NS
+            if me == 403 { assert std.sys.Clock.now() - began >= 1_000_000_000 }
+        }
+        let g = opened_home(h, Serve { blips: 1 }, Open {})
+        assert !g.rejected && g.cells.len() == 50 && asks(STOREFRONT) == 2
+    }
+}
+
+test "a refused library shows Apple's reason without the token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { chart: 500 }, Open {})
+        let why = g.failed ?? ""
+        let clean = !why.contains(DEVELOPER)
+        assert clean && why.contains("library albums: HTTP 500: rejected")
+        assert g.cells.is_empty() && g.failures == 50
+    }
+}
+
+test "bad or off-host albums are skipped without their urls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let bad = opened_home(h, Serve { bad_albums: true }, Open {})
+        assert bad.cells.len() == 48 && bad.failures == 2 && bad.settled()
+        let off_host = opened_home(h, Serve {}, Open { prefix: false })
+        assert off_host.cells.is_empty() && off_host.failures == 50 && Shop.seen().len() == 6
+        let refilled = opened_home(h, Serve { bad_albums: true, albums: 52 }, Open {})
+        assert refilled.cells.len() == 50 && refilled.failures == 2
+        assert bad.failed == .Some("2 library albums had no usable artwork") && off_host.failed == .Some("50 library albums had no usable artwork")
+    }
+}
+
+test "an oversized or redirected cover fails alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let big = opened_home(h, Serve { big: true }, Open {})
+        assert big.cells.len() == 49 && big.failures == 1 && (big.failed ?? "").starts_with("cover 7:")
+        let moved = opened_home(h, Serve { redirect: true }, Open {})
+        assert moved.cells.len() == 49 && moved.failures == 1
+        assert moved.failed == .Some("cover 9: redirected (HTTP 302); redirects are not followed")
+        assert asks("/elsewhere") == 0
+    }
+}
+
+test "losing sign-in mid-load cancels every later request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        Shop.serve(Serve {})
+        Shop.hold()
+        let out: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+        let tally = Tally.new(.None, .None)
+        let source = h.source(Open {})
+        scope {
+            let load = fork { fetch(source, 200, tally, out) }
+            Shop.await_library()
+            tally.cancel()
+            Shop.release()
+            std.tasks.Task.join_ok(move load)
+        }
+        std.sync.Channel.release(move out)
+        assert asks("/art/") == 0 && asks("/v1/me/library/albums") == 1
+    }
+}
+
+test "a failed library is retried after 5, then 30, then 60 s, only while home shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { chart: 503, chart_fails: 4 }, Open {})
+        let now: u64 = 0
+        for (tries, wait) in [(1u64, 5u64), (2, 30), (3, 60), (4, 60)] {
+            assert g.cells.is_empty() && asks("/v1/me/library/albums") == tries
+            assert g.retry(now + (wait - 1) * NS_PER_S, true) == .Keep
+            now += wait * NS_PER_S
+            assert g.retry(now, false) == .Keep && g.retry_due(false).is_none() && g.retry_due(true) == .Some(now)
+            let step = g.retry(now, true)
+            assert step == .Load(200)
+            follow(mut g, h, Open {}, step, now)
+        }
+        assert g.cells.len() == 50 && g.failed.is_none()
+        assert g.retry(now + 3_600 * NS_PER_S, true) == .Keep && asks("/v1/me/library/albums") == 5
+    }
+}
+
+test "a retry waits out retry-after, and a 403, a sign-out or a rejected token ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let limited = opened_home(h, Serve { chart: 429 }, Open {})
+        assert limited.retry(44 * NS_PER_S, true) == .Keep && limited.retry(45 * NS_PER_S, true) == .Load(200)
+        for (me, chart, sign_out, requests) in [(200u16, 403u16, false, 6u64), (403, 200, false, 3), (200, 503, true, 6), (200, 401, false, 6)] {
+            let g = opened_home(h, Serve { me, chart }, Open {})
+            if sign_out { assert g.follow(false, 200) == .Stop }
+            assert g.retry(3_600 * NS_PER_S, true) == .Keep && Shop.seen().len() == requests
+        }
+    }
+}
+
+test "a zoom change fetches the covers again at the new size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve {}, Open {})
+        assert g.follow(true, home_px(1.0)) == .Keep
+        let step = g.follow(true, home_px(2.0))
+        assert step == .Load(256)
+        follow(mut g, h, Open {}, step, 0)
+        let zoomed: u64 = 0
+        for path in paths() { if path.ends_with("/256x256bb.jpg") { zoomed += 1 } }
+        assert g.cells.len() == 50 && zoomed == 50
+    }
+}
+
+test "a developer token 401 on covers refetches once, and only a new token is retried" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/music-user-token", USER)?
+        std.sys.Fs.create_dir_mode("$root/cache", 0o700)?
+        for (published, loads) in [(1u64, true), (0, false)] {
+            std.sys.write_text("$root/cache/developer-token.json", published_as(DEVELOPER, 100))?
+            let h = Home { dir: root.clone(), developer: desk.DeveloperToken.new(.Some("$SHOP/developer-token.json"), "$root/cache", root), user: desk.Credentials.new(.Some(.File), "bramley-test", root) }
+            defer Home.close(move h)
+            let g = opened_home(h, Serve { me: 401, renewed: true, published }, Open {})
+            assert (g.cells.len() == 50) == loads && g.developer_rejected.is_some() == !loads && !g.rejected
+            assert asks("/developer-token.json") == 1
+            assert asks(STOREFRONT) == (if loads { 2 } else { 1 })
+        }
+    }
+}
+
+test "covers wait for a developer token that arrives after a failed fetch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/music-user-token", USER)?
+        let h = Home { dir: root.clone(), developer: desk.DeveloperToken.new(.Some("$SHOP/developer-token.json"), "$root/cache", root), user: desk.Credentials.new(.Some(.File), "bramley-test", root) }
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { token_fails: 1 }, Open {})
+        assert g.cells.len() == 50 && g.failed.is_none() && asks("/developer-token.json") == 2
+    }
+}
+
+test "an art cache hit makes no request, survives a restart, and a corrupt entry is fetched again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let url = "$SHOP/art/3/96x96bb.jpg"
+        let first = api.Store.open("${dir.path()}/stores", "art", 1_048_576)?
+        defer api.Store.close(move first)
+        let fetched = cover(Tally.new(.Some(first), .None), url, 96)?
+        let hit = cover(Tally.new(.Some(first), .None), url, 96)?
+        let restarted = api.Store.open("${dir.path()}/stores", "art", 1_048_576)?
+        defer api.Store.close(move restarted)
+        let again = cover(Tally.new(.Some(restarted), .None), url, 96)?
+        assert asks("/art/") == 1 && hit.pixels == fetched.pixels && again.pixels == fetched.pixels
+        assert first.counts().hits == 1 && first.counts().misses == 1
+        restarted.put(["art", url], std.bytes.of_str("not a jpeg"), restarted.epoch())
+        assert cover(Tally.new(.Some(restarted), .None), url, 96)?.pixels == fetched.pixels && asks("/art/") == 2
+    }
+}
+
+test "the home grid fills from the art cache on a second open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let art = api.Store.open("${dir.path()}/stores", "art", 16_777_216)?
+        defer api.Store.close(move art)
+        let kept = api.Store.open("${dir.path()}/stores", "api", 16_777_216)?
+        defer api.Store.close(move kept)
+        assert opened_home(h, Serve {}, Open { art: .Some(art) }).cells.len() == 50 && asks("/art/") == 50
+        assert opened_home(h, Serve {}, Open { art: .Some(art) }).cells.len() == 50 && asks("/art/") == 0
+    }
+}
+
+test "a cached grid shows before the ranking answers, and one swap replaces it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let art = api.Store.open("${dir.path()}/stores", "art", 16_777_216)?
+        defer api.Store.close(move art)
+        let kept = api.Store.open("${dir.path()}/stores", "api", 16_777_216)?
+        defer api.Store.close(move kept)
+        let live = order(opened_home(h, Serve {}, Open { art: .Some(art), cache: .Some(kept) }))
+        let before = rankings()
+        let cells = kept.home(USER) ?? []
+        cells.reverse()
+        kept.remember_home(USER, cells, kept.epoch())
+        let stale = [c.id.clone() for c in cells]
+        assert stale.len() == 50 && stale != live
+        Shop.serve(Serve {})
+        Shop.hold()
+        let g = Grid {}
+        assert g.follow(true, 200) == .Load(200)
+        let out: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+        let tally = Tally.new(.Some(art), .None)
+        let source = h.source(Open { cache: .Some(kept) })
+        let torn: u64 = 0
+        scope {
+            let load = fork { fetch(source, 200, tally, out) }
+            while g.cells.len() < 50 { if (try out.recv()) is .Ok(loaded) { g.receive(move loaded, 0) } }
+            let first = order(g)
+            Shop.release()
+            std.tasks.Task.join_ok(move load)
+            assert first == stale
+        }
+        while out.try_recv() is .Ok(loaded) {
+            g.receive(move loaded, 0)
+            let now = order(g)
+            if now != stale && now != live { torn += 1 }
+        }
+        std.sync.Channel.release(move out)
+        assert torn == 0 && order(g) == live && g.settled()
+        assert rankings() == before
+        assert [c.id.clone() for c in kept.home(USER) ?? []] == live
+    }
+}
+
+test "an unchanged live grid sends no second round and asks for nothing extra" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let art = api.Store.open("${dir.path()}/stores", "art", 16_777_216)?
+        defer api.Store.close(move art)
+        let kept = api.Store.open("${dir.path()}/stores", "api", 16_777_216)?
+        defer api.Store.close(move kept)
+        let _ = opened_home(h, Serve {}, Open { art: .Some(art), cache: .Some(kept) })
+        let before = rankings()
+        let g = opened_home(h, Serve {}, Open { art: .Some(art), cache: .Some(kept) })
+        assert g.cells.len() == 50 && g.generation == SHOWN && g.expecting.is_none()
+        assert rankings() == before && asks("/art/") == 0
+    }
+}
+
+test "another account's cached grid is never shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let art = api.Store.open("${dir.path()}/stores", "art", 16_777_216)?
+        defer api.Store.close(move art)
+        let kept = api.Store.open("${dir.path()}/stores", "api", 16_777_216)?
+        defer api.Store.close(move kept)
+        let seed: Vec<api.HomeCell> = [api.HomeCell { id: "l.9", art: "$SHOP/art/seed/{w}x{h}bb.jpg" }]
+        kept.remember_home("someone else", seed, kept.epoch())
+        let _ = opened_home(h, Serve {}, Open { art: .Some(art), cache: .Some(kept) })
+        assert asks("/art/seed") == 0 && kept.home("someone else") == .Some(seed)
+        assert (kept.home(USER) ?? []).len() == 50
+    }
+}
+
+test "home sends its independent ranking requests at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let g = opened_home(h, Serve { listening: true, together: 5 }, Open {})
+        assert g.cells.len() == 50 && Shop.peak() == 5
+    }
+}
+
+test "a home load in flight across a sign-out saves nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home.at(dir)?
+        defer Home.close(move h)
+        let kept = api.Store.open("${dir.path()}/stores", "api", 16_777_216)?
+        defer api.Store.close(move kept)
+        for signs_out in [true, false] {
+            Shop.serve(Serve {})
+            Shop.hold()
+            let out: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+            let tally = Tally.new(.None, .None)
+            let source = h.source(Open { cache: .Some(kept) })
+            scope {
+                let load = fork { fetch(source, 200, tally, out) }
+                Shop.await_library()
+                let wiped = if signs_out { (try kept.wipe()).is_ok() } else { true }
+                Shop.release()
+                std.tasks.Task.join_ok(move load)
+                assert wiped
+            }
+            std.sync.Channel.release(move out)
+            assert kept.home(USER).is_none() == signs_out
+        }
+    }
+}

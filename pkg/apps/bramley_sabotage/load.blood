@@ -1,0 +1,67 @@
+namespace bramley_sabotage
+
+priv const LOOK_NS: u64 = 1_000_000_000
+
+extern service Weight { fn hold(mib: u64, leak: i32) -> i32 = "bramley_gate_hold" }
+
+@derive(Eq, Show)
+pub struct BadSize { pub why: str }
+
+pub fn leak_size(said: Option<str>) -> u64 fails { BadSize } {
+    let .Some(text) = said else { return 0 }
+    let parsed = (try std.num.parse_u64(text)).ok()
+    let .Some(mib) = parsed else { fail BadSize { why: "BRAMLEY_GATE_LEAK_MIB is not a whole number" } }
+    mib
+}
+
+pub struct Load {
+    priv trigger: Option<str>
+    priv leak: u64
+    priv item: Option<str> = .None
+    priv leaked: u64 = 0
+    priv ballast: u64 = 0
+}
+
+pub fn Load.new(trigger: Option<str>, leak: u64) -> Load { Load { trigger: trigger.clone(), leak } }
+
+pub fn Load.waiting(l: Load) -> bool { l.trigger.is_some() }
+
+pub fn Load.asked(mut l: Load) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(path) = l.trigger else { return .None }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let mib = (try std.num.parse_u64((read ?? "").trim())).ok()
+    if mib.is_some() { l.trigger = .None }
+    mib
+}
+
+pub fn Load.leaks(mut l: Load, item: Option<str>) -> bool {
+    if l.leak == 0 || item.is_none() || item == l.item { return false }
+    l.item = item.clone()
+    true
+}
+
+fn Load.follow(mut l: Load, item: Option<str>) needs { std.sys.Fs, std.sys.Stdio, Weight } {
+    if l.asked() is .Some(mib) && Weight.hold(mib, 0) == 1 {
+        l.ballast = mib
+        std.sys.Stdio.eprintln("bramley: gate-sabotage ballast $mib MiB touched")
+    }
+    if l.leaks(item) && Weight.hold(l.leak, 1) == 1 {
+        l.leaked += l.leak
+        std.sys.Stdio.eprintln("bramley: gate-sabotage leaked ${l.leaked} MiB")
+    }
+}
+
+priv fn let_go(move hub: Shared<Mutex<Load>>) { Shared.release_with(move hub) { move m => let _ = Mutex.into_inner(move m) } }
+
+priv fn hold(trigger: Option<str>, leak: u64) -> Shared<Mutex<Load>> { Shared.new_mutex<Load>(Load.new(trigger, leak)) }
+
+pub layer Loaded(trigger: Option<str>, leak: u64): bramley.Extra needs { std.sys.Fs, std.sys.Stdio, Weight } {
+    let hub: Shared<Mutex<Load>> = hold(trigger, leak)
+    defer let_go(move hub)
+    fn after_pass(mut a: bramley.App, at: bramley.Moment) -> bramley.Wish {
+        Shared.with_mutex(hub, { mut l =>
+            l.follow(a.model.shown.item_id)
+            bramley.Wish { say: [("ballastMiB", "${l.ballast}")], due: if l.waiting() { .Some(at.now + LOOK_NS) } else { .None } }
+        })
+    }
+}

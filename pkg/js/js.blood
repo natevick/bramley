@@ -1,0 +1,237 @@
+namespace js
+
+pub extern service Quick {
+    priv fn engine_new(max_stack: std.ffi.CSize, state: u64) -> Option<std.ffi.MutPtr<u8>> = "bjs_engine_new"
+    priv fn engine_free(e: std.ffi.MutPtr<u8>) = "bjs_engine_free"
+    priv fn run_gc(e: std.ffi.MutPtr<u8>) = "bjs_run_gc"
+    priv fn heap_bytes(e: std.ffi.MutPtr<u8>) -> u64 = "bjs_heap_bytes"
+    priv fn held_bytes(e: std.ffi.MutPtr<u8>) -> u64 = "bjs_held_bytes"
+    priv fn rejection_count(e: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "bjs_rejection_count"
+    priv fn rejections_clear(e: std.ffi.MutPtr<u8>) = "bjs_rejections_clear"
+    priv fn frame_new(e: std.ffi.MutPtr<u8>, count: u32) -> std.ffi.MutPtr<u8> = "bjs_frame_new"
+    priv fn frame_free(f: std.ffi.MutPtr<u8>) = "bjs_frame_free"
+    priv fn frame_count(f: std.ffi.MutPtr<u8>) -> u32 = "bjs_frame_count"
+    priv fn frame_state(f: std.ffi.MutPtr<u8>) -> u64 = "bjs_frame_state"
+    priv fn frame_name(f: std.ffi.MutPtr<u8>) -> std.ffi.CStr = "bjs_frame_name"
+    priv fn set_undefined(f: std.ffi.MutPtr<u8>, at: u32) -> i32 = "bjs_set_undefined"
+    priv fn set_null(f: std.ffi.MutPtr<u8>, at: u32) -> i32 = "bjs_set_null"
+    priv fn set_bool(f: std.ffi.MutPtr<u8>, at: u32, v: u32) -> i32 = "bjs_set_bool"
+    priv fn set_number(f: std.ffi.MutPtr<u8>, at: u32, v: f64) -> i32 = "bjs_set_number"
+    priv fn set_text(f: std.ffi.MutPtr<u8>, at: u32, v: [u8]) -> i32 = "bjs_set_text"
+    priv fn set_buffer(f: std.ffi.MutPtr<u8>, at: u32, v: [u8]) -> i32 = "bjs_set_buffer"
+    priv fn set_error(f: std.ffi.MutPtr<u8>, at: u32, message: [u8]) -> i32 = "bjs_set_error"
+    priv fn kind(f: std.ffi.MutPtr<u8>, at: u32) -> u32 = "bjs_kind"
+    priv fn number(f: std.ffi.MutPtr<u8>, at: u32) -> f64 = "bjs_number"
+    priv fn truth(f: std.ffi.MutPtr<u8>, at: u32) -> u32 = "bjs_bool"
+    priv fn bytes_size(f: std.ffi.MutPtr<u8>, at: u32, mut n: std.ffi.CSize) -> i32 = "bjs_bytes_size"
+    priv fn bytes_copy(f: std.ffi.MutPtr<u8>, at: u32, mut out: [u8]) = "bjs_bytes_copy"
+    priv fn global(f: std.ffi.MutPtr<u8>, to: u32) -> i32 = "bjs_global"
+    priv fn get(f: std.ffi.MutPtr<u8>, from: u32, key: [u8], to: u32) -> i32 = "bjs_get"
+    priv fn call(f: std.ffi.MutPtr<u8>, callee: u32, this_at: u32, first: u32, argc: u32, to: u32) -> i32 = "bjs_call"
+    priv fn eval(f: std.ffi.MutPtr<u8>, source: [u8], name: std.ffi.CStr, to: u32) -> i32 = "bjs_eval"
+    priv fn run_job(f: std.ffi.MutPtr<u8>, to: u32) -> i32 = "bjs_run_job"
+    priv fn rejection(f: std.ffi.MutPtr<u8>, at: std.ffi.CSize, to: u32) = "bjs_rejection"
+    priv fn bind(f: std.ffi.MutPtr<u8>, name: std.ffi.CStr, host: std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>, to: u32) -> i32 = "bjs_bind"
+    priv fn platform_size() -> std.ffi.CSize = "bjs_platform_size"
+    priv fn platform_copy(mut out: [u8]) = "bjs_platform_copy"
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    Buffer(Vec<u8>)
+    Function
+    Object
+    Other
+}
+
+@derive(Eq, Show)
+pub struct Error { pub text: str, pub stack: str }
+
+pub linear struct Engine { priv raw: std.ffi.MutPtr<u8> }
+
+priv const MAX_STACK: u64 = 4 * 1024 * 1024
+priv const MAX_JOBS: u64 = 100_000
+priv const NO_TEXT: str = "an exception that has no text"
+
+pub fn Engine.new(state: u64) -> Engine needs { Quick } fails { Error } {
+    let .Some(raw) = Quick.engine_new(std.ffi.CSize.from_u64(MAX_STACK), state) else {
+        fail Error { text: "QuickJS could not start", stack: "" }
+    }
+    Engine { raw }
+}
+
+pub fn Engine.free(move e: Engine) needs { Quick } {
+    let Engine { raw } = move e
+    Quick.engine_free(raw)
+}
+
+pub fn Engine.run_gc(e: Engine) needs { Quick } { Quick.run_gc(e.raw) }
+
+pub fn Engine.held_bytes(e: Engine) -> u64 needs { Quick } { Quick.held_bytes(e.raw) }
+
+pub fn Engine.heap_bytes(e: Engine) -> u64 needs { Quick } { Quick.heap_bytes(e.raw) }
+
+pub fn Engine.eval(e: Engine, name: str, source: [u8]) -> Value needs { Quick } fails { Error } {
+    let f = Quick.frame_new(e.raw, 2)
+    defer Quick.frame_free(f)
+    provide { std.mem.Arena } {
+        let rc = Quick.eval(f, source, c_name(name)?, 0)
+        checked(f, rc)?
+    }
+    read(f, 0)?
+}
+
+pub fn Engine.global(e: Engine, name: str) -> Value needs { Quick } fails { Error } {
+    let f = Quick.frame_new(e.raw, 2)
+    defer Quick.frame_free(f)
+    provide { std.mem.Arena } {
+        checked(f, Quick.global(f, 0))?
+        checked(f, Quick.get(f, 0, std.bytes.of_str(name), 0))?
+    }
+    read(f, 0)?
+}
+
+pub fn Engine.call(e: Engine, object: str, name: str, args: [Value]) -> Value needs { Quick } fails { Error } {
+    let first: u32 = 3
+    let argc = args.len().to_u32()
+    let f = Quick.frame_new(e.raw, first + argc)
+    defer Quick.frame_free(f)
+    checked(f, Quick.global(f, 0))?
+    checked(f, Quick.get(f, 0, std.bytes.of_str(object), 0))?
+    checked_at(f, Quick.get(f, 0, std.bytes.of_str(name), 2), 2)?
+    for i in 0..args.len() {
+        let at = first + i.to_u32()
+        checked_at(f, write(f, at, args[i]), at)?
+    }
+    checked(f, Quick.call(f, 2, 0, first, argc, 0))?
+    read(f, 0)?
+}
+
+pub fn Engine.bind(e: Engine, name: str, host: std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>) needs { Quick } fails { Error } {
+    let f = Quick.frame_new(e.raw, 2)
+    defer Quick.frame_free(f)
+    provide { std.mem.Arena } { checked(f, Quick.bind(f, c_name(name)?, host, 0))? }
+}
+
+pub fn Engine.drain(e: Engine) -> Vec<Error> needs { Quick } {
+    let errors: Vec<Error> = []
+    let f = Quick.frame_new(e.raw, 2)
+    defer Quick.frame_free(f)
+    for _ in 0..MAX_JOBS {
+        let rc = Quick.run_job(f, 0)
+        if rc == 0 { break }
+        if rc < 0 { errors.push(error_at(f, 0)) }
+    }
+    errors
+}
+
+pub fn Engine.rejections(e: Engine) -> Vec<Error> needs { Quick } {
+    let errors: Vec<Error> = []
+    let f = Quick.frame_new(e.raw, 2)
+    defer Quick.frame_free(f)
+    for i in 0..Quick.rejection_count(e.raw).to_u64() {
+        Quick.rejection(f, std.ffi.CSize.from_u64(i), 0)
+        errors.push(error_at(f, 0))
+    }
+    Quick.rejections_clear(e.raw)
+    errors
+}
+
+pub fn platform_source() -> Vec<u8> needs { Quick } {
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(Quick.platform_size().to_u64(), 0)
+        Quick.platform_copy(mut out)
+        owned(out)
+    }
+}
+
+pub fn frame_state(f: std.ffi.MutPtr<u8>) -> u64 needs { Quick } { Quick.frame_state(f) }
+
+pub fn frame_name(f: std.ffi.MutPtr<u8>) -> str needs { Quick } { Quick.frame_name(f).to_str() ?? "" }
+
+pub fn frame_args(f: std.ffi.MutPtr<u8>) -> Vec<Value> needs { Quick } {
+    let args: Vec<Value> = []
+    for i in 0..Quick.frame_count(f) - 1 {
+        args.push(read(f, i) ?? .Other)
+    }
+    args
+}
+
+pub fn answer(f: std.ffi.MutPtr<u8>, v: Value) -> i32 needs { Quick } {
+    write(f, Quick.frame_count(f) - 1, v)
+}
+
+pub fn throw(f: std.ffi.MutPtr<u8>, message: str) -> i32 needs { Quick } {
+    let _ = Quick.set_error(f, Quick.frame_count(f) - 1, std.bytes.of_str(message))
+    -1
+}
+
+priv fn c_name(name: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try { std.ffi.CStr.from_str(name)? } catch {
+        std.Malformed { .. } => fail Error { text: "a name cannot hold a NUL byte", stack: "" }
+    }
+}
+
+priv fn owned(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn checked(f: std.ffi.MutPtr<u8>, rc: i32) needs { Quick } fails { Error } { checked_at(f, rc, 0)? }
+
+priv fn checked_at(f: std.ffi.MutPtr<u8>, rc: i32, at: u32) needs { Quick } fails { Error } {
+    if rc < 0 { fail error_at(f, at) }
+}
+
+priv fn write(f: std.ffi.MutPtr<u8>, at: u32, v: Value) -> i32 needs { Quick } {
+    match v {
+        .Null => Quick.set_null(f, at)
+        .Bool(b) => Quick.set_bool(f, at, if b { 1 } else { 0 })
+        .Number(n) => Quick.set_number(f, at, n)
+        .Text(s) => Quick.set_text(f, at, std.bytes.of_str(s))
+        .Buffer(b) => Quick.set_buffer(f, at, b)
+        .Undefined | .Function | .Object | .Other => Quick.set_undefined(f, at)
+    }
+}
+
+priv fn read(f: std.ffi.MutPtr<u8>, at: u32) -> Value needs { Quick } fails { Error } {
+    match Quick.kind(f, at) {
+        0 => .Undefined
+        1 => .Null
+        2 => .Bool(Quick.truth(f, at) == 1)
+        3 => .Number(Quick.number(f, at))
+        4 => .Text(text_at(f, at)?)
+        5 => .Buffer(bytes_at(f, at)?)
+        6 => .Function
+        7 => .Object
+        _ => .Other
+    }
+}
+
+priv fn bytes_at(f: std.ffi.MutPtr<u8>, at: u32) -> Vec<u8> needs { Quick } fails { Error } {
+    let n = std.ffi.CSize.from_u64(0)
+    if Quick.bytes_size(f, at, mut n) < 0 { fail Error { text: NO_TEXT, stack: "" } }
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(n.to_u64(), 0)
+        Quick.bytes_copy(f, at, mut out)
+        owned(out)
+    }
+}
+
+priv fn text_at(f: std.ffi.MutPtr<u8>, at: u32) -> str needs { Quick } fails { Error } {
+    std.text.from_utf8_lossy(bytes_at(f, at)?)
+}
+
+priv fn error_at(f: std.ffi.MutPtr<u8>, at: u32) -> Error needs { Quick } {
+    let spare: u32 = 1
+    let stack = if Quick.kind(f, at) == 7 && Quick.get(f, at, std.bytes.of_str("stack"), spare) == 0 && Quick.kind(f, spare) == 4 {
+        text_at(f, spare) ?? ""
+    } else { "" }
+    Error { text: text_at(f, at) ?? NO_TEXT, stack }
+}

@@ -1,0 +1,234 @@
+namespace media
+
+priv const FIXTURE_PATH: str = "pkg/media/testdata/clear-aac.mp4"
+
+priv fn cat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+priv fn be(width: u64, x: u64) -> Vec<u8> {
+    [(x >> ((width - 1 - i) * 8)).to_u8() for i in 0..width]
+}
+
+priv fn bx(typ: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = cat(parts)
+    cat([be(4, body.len() + 8), std.bytes.of_str(typ), body])
+}
+
+priv fn repeat(part: Vec<u8>, times: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(part.len() * times)
+    for _ in 0..times { out.append_copy(part) }
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+
+priv fn init_segment(entry_type: str, trex_size: u64, extra_entry: Vec<u8>, pssh: Vec<u8>) -> Vec<u8> {
+    let asc: Vec<u8> = [0x12, 0x10]
+    let esds = bx("esds", [
+        zeros(4),
+        [0x03, 3 + 2 + 13 + 2 + 2, 0, 1, 0],
+        [0x04, 13],
+        zeros(13),
+        [0x05, 2],
+        asc,
+    ])
+    let entry = bx(entry_type, [
+        zeros(6), be(2, 1), zeros(8), be(2, 2), be(2, 16), zeros(4), be(4, 48000 << 16),
+        esds, extra_entry.clone(),
+    ])
+    let stsd = bx("stsd", [zeros(4), be(4, 1), entry])
+    let mdhd = bx("mdhd", [zeros(12), be(4, 48000), zeros(8)])
+    let trak = bx("trak", [bx("mdia", [mdhd, bx("minf", [bx("stbl", [stsd])])])])
+    let trex = bx("trex", [zeros(12), be(4, 1024), be(4, trex_size), zeros(4)])
+    bx("moov", [trak, pssh.clone(), bx("mvex", [trex])])
+}
+
+priv fn protected_init(kid: Vec<u8>) -> Vec<u8> {
+    init_with_tenc(cat([[1, 0, 0, 0, 0, 0x19, 1, 8], kid.clone()]))
+}
+
+priv fn init_with_tenc(tenc_body: Vec<u8>) -> Vec<u8> {
+    let tenc = bx("tenc", [tenc_body.clone()])
+    let sinf = bx("sinf", [
+        bx("frma", [std.bytes.of_str("mp4a")]),
+        bx("schm", [zeros(4), std.bytes.of_str("cbcs"), [0, 1, 0, 0]]),
+        bx("schi", [tenc]),
+    ])
+    let pssh = bx("pssh", [zeros(4), Vec.filled(16, 0xedu8), zeros(4)])
+    init_segment("enca", 0, sinf, pssh)
+}
+
+priv fn protected_moof(samples: Vec<Vec<u8>>, data_offset: u64) -> Vec<u8> {
+    let trun_entries: Vec<u8> = []
+    let senc_entries: Vec<u8> = []
+    for i in 0..samples.len() {
+        let len = samples[i].len()
+        trun_entries.append_copy(cat([be(4, 1024), be(4, len)]))
+        senc_entries.append_copy(cat([Vec.filled(8, i.to_u8()), [0, 1, 0, 2], be(4, len - 2)]))
+    }
+    let count = be(4, samples.len())
+    bx("moof", [bx("traf", [
+        bx("tfhd", [[0, 2, 0, 0], be(4, 1)]),
+        bx("tfdt", [[1, 0, 0, 0], be(8, 96000)]),
+        bx("trun", [[0, 0, 3, 1], count.clone(), be(4, data_offset), trun_entries]),
+        bx("senc", [[0, 0, 0, 2], count, senc_entries]),
+    ])])
+}
+
+priv fn protected_fragment(samples: Vec<Vec<u8>>) -> Vec<u8> {
+    let moof_len = protected_moof(samples, 0).len()
+    cat([protected_moof(samples, moof_len + 8), bx("mdat", [cat(samples)])])
+}
+
+priv fn find_bytes(d: [u8], needle: str) -> u64 { std.bytes.find(d, 0, d.len(), std.bytes.of_str(needle)) }
+
+priv fn append_result(mut sb: SourceBuffer, d: [u8]) -> Result<bool, Mp4Error> {
+    try sb.append(d, 0)
+}
+
+test "parses the clear fixture init segment" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read(FIXTURE_PATH)?
+        let .Some(moov) = find(file, 0, file.len(), ["moov"]) else { assert false; return }
+        let t = parse_init(file, moov)?
+        assert t.timescale == 48000 && t.channels == 1 && t.sample_rate == 48000
+        assert t.codec == "mp4a.40.2"
+        assert t.asc[0] >> 3 == 2
+        assert t.protection.is_none() && t.pssh.is_empty()
+    }
+}
+
+test "demuxes contiguous AAC frames from every fragment" {
+    provide { std.sys.SystemFs } {
+        let sb = SourceBuffer.new()
+        assert sb.append(std.sys.Fs.read(FIXTURE_PATH)?, 0)?
+        let n = sb.frames.len()
+        assert n > 180
+        for i in 0..n - 1 {
+            let f = sb.frames[i]
+            assert f.dur_us == 21333 && f.data.len() > 0 && f.enc.is_none()
+            assert sb.frames[i + 1].pts_us - f.end_us() <= 1
+        }
+        assert sb.frames[0].pts_us < 50_000 && sb.frames[n - 1].end_us() > 3_900_000
+    }
+}
+
+test "byte by byte appends produce the same frames as one append" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read(FIXTURE_PATH)?
+        let whole = SourceBuffer.new()
+        let _ = whole.append(file, 0)?
+        let split = SourceBuffer.new()
+        let at: u64 = 0
+        while at < file.len() {
+            let end = std.num.min(at + 7, file.len())
+            let _ = split.append(file.view_of()[at..end], 0)?
+            at = end
+        }
+        assert whole.frames.len() == split.frames.len()
+        for i in 0..whole.frames.len() {
+            assert whole.frames[i].pts_us == split.frames[i].pts_us
+            assert whole.frames[i].data == split.frames[i].data
+        }
+    }
+}
+
+test "timestamp offset shifts frames" {
+    provide { std.sys.SystemFs } {
+        let sb = SourceBuffer.new()
+        let _ = sb.append(std.sys.Fs.read(FIXTURE_PATH)?, 10_000_000)?
+        assert sb.frames[0].pts_us >= 10_000_000
+    }
+}
+
+test "media segment before init is an error" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read(FIXTURE_PATH)?
+        let .Some(moof) = find(file, 0, file.len(), ["moof"]) else { assert false; return }
+        let sb = SourceBuffer.new()
+        assert append_result(mut sb, file.view_of()[moof.start..]) is .Err(.Missing(_))
+    }
+}
+
+test "corrupt bytes return errors instead of trapping" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read(FIXTURE_PATH)?
+        let rejected: u64 = 0
+        for pos in 0..std.num.min(file.len(), 2000) {
+            let was = file[pos]
+            for value in [0u8, 0xff, 0x7f] {
+                file[pos] = value
+                let sb = SourceBuffer.new()
+                if append_result(mut sb, file).is_err() { rejected += 1 }
+            }
+            file[pos] = was
+        }
+        assert rejected > 0
+        let cut: u64 = 0
+        while cut < file.len() {
+            let sb = SourceBuffer.new()
+            let _ = append_result(mut sb, file.view_of()[..cut])
+            cut += 13
+        }
+    }
+}
+
+test "huge sample counts are rejected" {
+    let frag = protected_fragment([std.bytes.of_str("abcdef")])
+    let trun = find_bytes(frag, "trun")
+    for i in 0..4 { frag[trun + 8 + i] = 0xff }
+    let sb = SourceBuffer.new()
+    let _ = sb.append(protected_init(Vec.filled(16, 1u8)), 0)?
+    assert append_result(mut sb, frag) is .Err(.TooManySamples)
+}
+
+test "parses cbcs protection, pssh and per sample subsamples" {
+    let kid = Vec.filled(16, 0xabu8)
+    let sb = SourceBuffer.new()
+    let samples: Vec<Vec<u8>> = [std.bytes.of_str("0123456789"), std.bytes.of_str("abcdefgh")]
+    let _ = sb.append(cat([protected_init(kid), protected_fragment(samples)]), 0)?
+    let .Some(init) = sb.init.clone() else { assert false; return }
+    assert init.protection == .Some(Protection {
+        scheme: "cbcs", kid, iv_size: 8, constant_iv: [], crypt: 1, skip: 9,
+    })
+    assert init.channels == 2 && init.default_duration == 1024
+    assert sb.init_data.view_of()[4..8].to_vec() == std.bytes.of_str("pssh")
+    assert sb.frames.len() == 2
+    assert sb.frames[0].pts_us == 2_000_000 && sb.frames[1].pts_us == 2_021_333
+    assert sb.frames[0].data == samples[0]
+    assert sb.frames[1].enc == .Some(SampleEnc {
+        iv: Vec.filled(8, 1u8), subsamples: [Subsample { clear: 2, encrypted: 6 }],
+    })
+}
+
+test "a constant IV is used when samples carry none" {
+    let kid = Vec.filled(16, 0xabu8)
+    let iv: Vec<u8> = [i.to_u8() for i in 0..16]
+    let init = init_with_tenc(cat([[1, 0, 0, 0, 0, 0x19, 1, 0], kid.clone(), [16], iv.clone()]))
+    let .Some(moov) = find(init, 0, init.len(), ["moov"]) else { assert false; return }
+    let track = parse_init(init, moov)?
+    assert track.protection == .Some(Protection {
+        scheme: "cbcs", kid, iv_size: 0, constant_iv: iv.clone(), crypt: 1, skip: 9,
+    })
+    let moof = bx("moof", [bx("traf", [
+        bx("trun", [[0, 0, 2, 0], be(4, 1), be(4, 8)]),
+        bx("senc", [[0, 0, 0, 2], be(4, 1), be(2, 1), be(2, 3), be(4, 5)]),
+    ])])
+    let .Some(b) = find(moof, 0, moof.len(), ["moof"]) else { assert false; return }
+    let budget = moof.len()
+    let samples = parse_fragment(moof, b, track, mut budget)?
+    assert samples.len() == 1 && budget == moof.len() - 8
+    assert samples[0].enc == .Some(SampleEnc { iv, subsamples: [Subsample { clear: 3, encrypted: 5 }] })
+}
+
+test "ticks convert like exact integer arithmetic" {
+    assert ticks_to_us(96000, 48000) == 2_000_000
+    assert ticks_to_us(1024, 48000) == 21_333
+    assert ticks_to_us(-1024, 48000) == -21_333
+    assert ticks_to_us(5, 0) == 5_000_000
+    assert ticks_to_us(std.i64.MAX, 1_000_000) == std.i64.MAX
+    let _ = ticks_to_us(std.i64.MIN, 1)
+}

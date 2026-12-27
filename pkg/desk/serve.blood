@@ -1,0 +1,237 @@
+namespace desk
+
+pub shareable extern service BusPort {
+    priv fn port_open(address: std.ffi.CStr, timeout_ms: i32, mut late: i32) -> Option<std.ffi.MutPtr<u8>> = "desk_bus_open"
+    priv fn port_close(b: std.ffi.MutPtr<u8>) = "desk_bus_close"
+    priv fn port_claim(b: std.ffi.MutPtr<u8>, name: std.ffi.CStr, timeout_ms: i32) -> i32 = "desk_bus_claim"
+    priv fn port_fd(b: std.ffi.MutPtr<u8>) -> i32 = "desk_bus_fd"
+    priv fn port_turn(b: std.ffi.MutPtr<u8>) -> i32 = "desk_bus_turn"
+    priv fn port_finish(b: std.ffi.MutPtr<u8>, timeout_ms: i32) -> i32 = "desk_bus_finish"
+    priv fn port_next(b: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "desk_bus_next"
+    priv fn port_post(b: std.ffi.MutPtr<u8>, m: std.ffi.MutPtr<u8>) -> i32 = "desk_bus_post"
+    priv fn note_type(m: std.ffi.MutPtr<u8>) -> i32 = "desk_msg_type"
+    priv fn note_silent(m: std.ffi.MutPtr<u8>) -> i32 = "desk_msg_silent"
+    priv fn note_part(m: std.ffi.MutPtr<u8>, part: i32, mut out: [u8]) -> std.ffi.CSize = "desk_msg_part"
+    priv fn note_reply(m: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "desk_msg_reply"
+    priv fn note_refuse(m: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "desk_msg_refuse"
+    priv fn note_announce(path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "desk_msg_announce"
+    priv fn note_free(m: std.ffi.MutPtr<u8>) = "desk_msg_free"
+    priv fn note_text(m: std.ffi.MutPtr<u8>, kind: i32, v: [u8]) = "desk_put_text"
+    priv fn note_bool(m: std.ffi.MutPtr<u8>, v: i32) = "desk_put_bool"
+    priv fn note_whole(m: std.ffi.MutPtr<u8>, v: i64) = "desk_put_whole"
+    priv fn note_real(m: std.ffi.MutPtr<u8>, v: f64) = "desk_put_real"
+    priv fn note_open(m: std.ffi.MutPtr<u8>, kind: i32, signature: std.ffi.CStr) = "desk_put_open"
+    priv fn note_shut(m: std.ffi.MutPtr<u8>) = "desk_put_close"
+    priv fn read_kind(m: std.ffi.MutPtr<u8>) -> i32 = "desk_kind"
+    priv fn read_skip(m: std.ffi.MutPtr<u8>) = "desk_skip"
+    priv fn read_enter(m: std.ffi.MutPtr<u8>) -> i32 = "desk_enter"
+    priv fn read_leave(m: std.ffi.MutPtr<u8>) = "desk_leave"
+    priv fn read_size(m: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "desk_size"
+    priv fn read_copy(m: std.ffi.MutPtr<u8>, mut out: [u8]) = "desk_copy"
+    priv fn read_truth(m: std.ffi.MutPtr<u8>) -> i32 = "desk_truth"
+    priv fn read_whole(m: std.ffi.MutPtr<u8>) -> i64 = "desk_whole"
+    priv fn read_real(m: std.ffi.MutPtr<u8>) -> f64 = "desk_real"
+}
+
+priv const INT64: i32 = 120
+priv const DOUBLE: i32 = 100
+priv const BOOLEAN: i32 = 98
+priv const METHOD_CALL: i32 = 1
+priv const MAX_PART: u64 = 256
+priv const MAX_ARGS: u64 = 4
+
+@derive(Eq, Show)
+pub enum BusValue {
+    Text(str),
+    Path(str),
+    Flag(bool),
+    Whole(i64),
+    Real(f64),
+    Texts(Vec<str>),
+    Dict(Vec<(str, BusValue)>),
+    Variant(Vec<BusValue>),
+    Unread,
+}
+
+@derive(Eq, Show)
+pub struct BusCall {
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub signature: str
+    pub args: Vec<BusValue>
+}
+
+@derive(Eq, Show)
+pub enum BusAnswer { Done(Vec<BusValue>), Refused(str, str) }
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Idle, Unsent, Gone }
+
+pub linear struct BusLink { priv raw: std.ffi.MutPtr<u8> }
+
+pub linear struct BusRequest { pub call: BusCall, priv raw: std.ffi.MutPtr<u8> }
+
+pub fn BusLink.open(address: str, timeout_ms: i32) -> Option<BusLink> needs { BusPort } {
+    provide { std.mem.Arena } {
+        let .Ok(at) = (try std.ffi.CStr.from_str(address)) else { return .None }
+        let late: i32 = 0
+        let .Some(raw) = BusPort.port_open(at, timeout_ms, mut late) else { return .None }
+        .Some(BusLink { raw })
+    }
+}
+
+pub fn BusLink.close(move b: BusLink) needs { BusPort } {
+    let BusLink { raw } = move b
+    BusPort.port_close(raw)
+}
+
+pub fn BusLink.claim(b: BusLink, name: std.ffi.CStr, timeout_ms: i32) -> bool needs { BusPort } { BusPort.port_claim(b.raw, name, timeout_ms) == 1 }
+
+pub fn BusLink.fd(b: BusLink) -> i32 needs { BusPort } { BusPort.port_fd(b.raw) }
+
+pub fn BusLink.turn(b: BusLink) -> Turn needs { BusPort } {
+    match BusPort.port_turn(b.raw) {
+        0 => .Idle,
+        1 => .Unsent,
+        _ => .Gone,
+    }
+}
+
+pub fn BusLink.finish(b: BusLink, timeout_ms: i32) -> bool needs { BusPort } { BusPort.port_finish(b.raw, timeout_ms) == 1 }
+
+pub fn BusLink.next(b: BusLink) -> Option<BusRequest> needs { BusPort } {
+    loop {
+        let .Some(raw) = BusPort.port_next(b.raw) else { break .None }
+        if BusPort.note_type(raw) == METHOD_CALL { break .Some(BusRequest { call: called(raw), raw }) }
+        BusPort.note_free(raw)
+    }
+}
+
+pub fn BusLink.answer(b: BusLink, move r: BusRequest, given: BusAnswer) needs { BusPort } {
+    let BusRequest { call: _, raw } = move r
+    if BusPort.note_silent(raw) == 0 && !posted(b.raw, reply_to(raw, given)) { let _ = posted(b.raw, reply_to(raw, .Refused("org.freedesktop.DBus.Error.Failed", "the answer could not be written"))) }
+    BusPort.note_free(raw)
+}
+
+pub fn BusLink.announce(b: BusLink, path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr, values: [BusValue]) -> bool needs { BusPort } {
+    let note = BusPort.note_announce(path, iface, member)
+    if note is .Some(raw) { put_all(raw, values) }
+    posted(b.raw, note)
+}
+
+priv fn reply_to(raw: std.ffi.MutPtr<u8>, given: BusAnswer) -> Option<std.ffi.MutPtr<u8>> needs { BusPort } {
+    match given {
+        .Done(values) => {
+            let note = BusPort.note_reply(raw)
+            if note is .Some(m) { put_all(m, values) }
+            note
+        }
+        .Refused(name, why) => provide { std.mem.Arena } {
+            let .Ok(c_name) = (try std.ffi.CStr.from_str(name)) else { return .None }
+            let note = BusPort.note_refuse(raw, c_name)
+            if note is .Some(m) { put(m, .Text(why.clone())) }
+            note
+        },
+    }
+}
+
+priv fn posted(bus: std.ffi.MutPtr<u8>, note: Option<std.ffi.MutPtr<u8>>) -> bool needs { BusPort } {
+    let .Some(raw) = note else { return false }
+    let done = BusPort.port_post(bus, raw) == 1
+    BusPort.note_free(raw)
+    done
+}
+
+priv fn signature_of(v: BusValue) -> std.ffi.CStr {
+    match v {
+        .Text(_) => c"s",
+        .Path(_) => c"o",
+        .Flag(_) => c"b",
+        .Whole(_) => c"x",
+        .Real(_) => c"d",
+        .Texts(_) => c"as",
+        .Dict(_) => c"a{sv}",
+        .Variant(_) => c"v",
+        .Unread => c"",
+    }
+}
+
+priv fn put_all(m: std.ffi.MutPtr<u8>, values: [BusValue]) needs { BusPort } {
+    for v in values { put(m, v) }
+}
+
+priv fn put_variant(m: std.ffi.MutPtr<u8>, v: BusValue) needs { BusPort } {
+    BusPort.note_open(m, VARIANT, signature_of(v))
+    put(m, v)
+    BusPort.note_shut(m)
+}
+
+priv fn put(m: std.ffi.MutPtr<u8>, v: BusValue) needs { BusPort } {
+    match v {
+        .Text(s) => BusPort.note_text(m, STRING, std.bytes.of_str(s)),
+        .Path(s) => BusPort.note_text(m, OBJECT, std.bytes.of_str(s)),
+        .Flag(on) => BusPort.note_bool(m, if on { 1 } else { 0 }),
+        .Whole(n) => BusPort.note_whole(m, n),
+        .Real(n) => BusPort.note_real(m, n),
+        .Texts(items) => {
+            BusPort.note_open(m, ARRAY, c"s")
+            for s in items { BusPort.note_text(m, STRING, std.bytes.of_str(s)) }
+            BusPort.note_shut(m)
+        }
+        .Dict(rows) => {
+            BusPort.note_open(m, ARRAY, c"{sv}")
+            for (key, value) in rows {
+                BusPort.note_open(m, ENTRY, c"")
+                BusPort.note_text(m, STRING, std.bytes.of_str(key))
+                put_variant(m, value)
+                BusPort.note_shut(m)
+            }
+            BusPort.note_shut(m)
+        }
+        .Variant(held) => { for one in held { put_variant(m, one) } }
+        .Unread => {}
+    }
+}
+
+priv fn part(m: std.ffi.MutPtr<u8>, which: i32) -> str needs { BusPort } {
+    let room: Vec<u8> = zeros(MAX_PART)
+    let n = BusPort.note_part(m, which, mut room).to_u64()
+    if n > MAX_PART { "" } else { std.text.from_utf8_lossy(room[..n]) }
+}
+
+priv fn called(m: std.ffi.MutPtr<u8>) -> BusCall needs { BusPort } {
+    let args: Vec<BusValue> = []
+    while args.len() < MAX_ARGS && BusPort.read_kind(m) != 0 {
+        args.push(argument(m))
+        BusPort.read_skip(m)
+    }
+    BusCall { path: part(m, 0), iface: part(m, 1), member: part(m, 2), signature: part(m, 3), args: args }
+}
+
+priv fn argument(m: std.ffi.MutPtr<u8>) -> BusValue needs { BusPort } {
+    if BusPort.read_kind(m) != VARIANT { return plain_argument(m) }
+    if BusPort.read_enter(m) == 0 { return .Unread }
+    let held = plain_argument(m)
+    BusPort.read_leave(m)
+    .Variant([held])
+}
+
+priv fn plain_argument(m: std.ffi.MutPtr<u8>) -> BusValue needs { BusPort } {
+    match BusPort.read_kind(m) {
+        STRING => read_text(m, { s => .Text(s.clone()) }),
+        OBJECT => read_text(m, { s => .Path(s.clone()) }),
+        BOOLEAN => .Flag(BusPort.read_truth(m) == 1),
+        INT64 => .Whole(BusPort.read_whole(m)),
+        DOUBLE => .Real(BusPort.read_real(m)),
+        _ => .Unread,
+    }
+}
+
+priv fn read_text(m: std.ffi.MutPtr<u8>, made: (str) -> BusValue) -> BusValue needs { BusPort } {
+    let n = BusPort.read_size(m).to_u64()
+    if n > MAX_PART { return .Unread }
+    let room: Vec<u8> = zeros(n)
+    BusPort.read_copy(m, mut room)
+    made(std.text.from_utf8_lossy(room))
+}

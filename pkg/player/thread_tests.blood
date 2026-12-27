@@ -1,0 +1,158 @@
+namespace player
+
+priv const FAKE_DEVELOPER: str = "x.eyJpc3MiOiJGQUtFVEVBTSJ9.not-a-real-signature"
+priv const FAKE_USER: str = "fake-user-token-0123456789"
+
+priv const SERVED: str = r#"
+const handlers = {};
+const m = { isAuthorized: AUTHORIZED, previewOnly: false, playbackState: 0, nowPlayingItem: null, api: { music: async path => { m.asked = path; return {}; } },
+  addEventListener(ev, f) { (handlers[ev] = handlers[ev] || []).push(f); },
+  queue: { position: -1, length: 0, items: [] },
+  async setQueue(o) { m.queue = { position: o.startWith, length: o.songs.length, items: o.songs.map(id => ({ id, title: "T" + id })) }; },
+  async play() { m.playbackState = 2; const it = m.queue.items[m.queue.position]; m.nowPlayingItem = { id: it.id, title: it.title + " " + m.build, artistName: localStorage.getItem("music.faketeam.media-user-token") }; },
+  async pause() { m.playbackState = 3; }, async stop() { m.playbackState = 0; },
+};
+globalThis.MusicKit = { PlaybackBitrate: { HIGH: 256 }, getInstance: () => m, configure: async o => { if (o.developerToken !== "DEVELOPER") throw new Error("bad token"); m.build = o.app.name + "/" + o.app.build; } };
+setTimeout(() => document.dispatchEvent(new Event("musickitloaded")), 0);
+"#
+
+priv fn fakes() -> Tokens { Tokens { developer: std.Redacted.new<str>(FAKE_DEVELOPER.clone()), user: std.Redacted.new<str>(FAKE_USER.clone()) } }
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn serve_once(listener: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move sock)
+    let rx = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(sock, mut rx, 65536)? == 0 { break }
+    }
+    std.sys.Net.send(sock, "HTTP/1.1 $status\r\nContent-Type: text/javascript\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    std.text.from_utf8_lossy(rx)
+}
+
+priv fn local(port: u16) -> Config { Config { musickit_url: "http://127.0.0.1:$port/fake.js", https_only: false, snapshot_every_ns: 5 * MS } }
+
+priv fn next_report(link: Link) -> Option<Report> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while std.sys.Clock.now() < end {
+        match link.poll() {
+            .Ok(r) => return .Some(r.clone())
+            .Err(.Closed) => return .None
+            .Err(.Empty) => nap(2)
+        }
+    }
+    .Some(.Refused(.Failed("no report in ten seconds")))
+}
+
+priv fn seen(link: Link, wanted: Snapshot -> bool) -> Snapshot needs { std.sys.Clock } {
+    while next_report(link) is .Some(r) {
+        if r is .Shown(snap) && wanted(snap) { return snap.clone() }
+        if r is .Refused { break }
+    }
+    Snapshot { title: .Some("no matching snapshot") }
+}
+
+test "the player thread loads MusicKit by a script tag, signs it in and applies commands in order" {
+    provide { std.sys.Host, Sys, Threads } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let bell = Bell.new()
+        defer bell.close()
+        let link = start(.Given(fakes()), local(std.sys.Net.local_port(listener) ?? 0), bell)
+        for c in [Command.SetQueue { queue: .Songs(["7", "8"]), start: 1 }, .Play] { assert link.send(c.clone()) }
+        let request = serve_once(listener, "200 OK", SERVED.replace("DEVELOPER", FAKE_DEVELOPER).replace("AUTHORIZED", "true"))?
+        assert request.starts_with("GET /fake.js HTTP/1.1\r\n") && request.contains("User-Agent: ${net.user_agent()}\r\n")
+        assert !request.contains(FAKE_USER) && !request.contains(FAKE_DEVELOPER)
+        assert next_report(link) == .Some(.Started)
+        let playing = seen(link) { x => x.applied == 2 }
+        assert playing.state == .Playing && playing.item_id == .Some("8") && playing.title == .Some("T8 Bramley/${net.VERSION}")
+        assert playing.artist == .Some("<redacted>")
+        assert playing.queue == [QueueItem { id: "8", title: .Some("T8") }] && playing.queue_position == .Some(1) && playing.queue_length == 2
+        assert link.send(.Pause)
+        assert seen(link, { x => x.applied == 3 }).state == .Paused
+        assert bell.answer() > 0
+        assert link.send(.Shutdown)
+        assert seen(link, { _ => false }).title == .Some("no matching snapshot")
+        assert !link.send(.Play)
+        link.hang_up()
+    }
+}
+
+test "a script that does not load, or an account that is not authorized, ends in a named error" {
+    let cases: Vec<(str, str, Error)> = [
+        ("404 Not Found", "true", .LoadFailed("musickit-load-failed")),
+        ("200 OK", "false", .SignInNeeded("engine-unauthorized")),
+    ]
+    provide { std.sys.Host, Sys, Threads } {
+        for (status, authorized, wanted) in cases {
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let link = start(.Given(fakes()), local(std.sys.Net.local_port(listener) ?? 0), Bell.none())
+            let _ = serve_once(listener, status, SERVED.replace("DEVELOPER", FAKE_DEVELOPER).replace("AUTHORIZED", authorized))?
+            assert seen(link, { x => x.error.is_some() }).error == .Some(wanted.clone())
+            let _ = link.send(.Shutdown)
+            link.hang_up()
+        }
+    }
+}
+
+priv fn pressed_play(keys: Keys) -> Playback needs { Sys, Threads, std.sys.Clock, std.sys.Env } {
+    provide { Spawner.System(keys, Config { https_only: false, musickit_url: "http://127.0.0.1:9/none.js" }, Bell.none()) } {
+        let p = Playback.new(false)
+        assert p.apply(.PlaySong("1"))
+        for _ in 0..1000 {
+            if p.banner().is_some() { break }
+            nap(5)
+            let _ = p.receive()
+        }
+        p
+    }
+}
+
+test "PULSE_SINK alone decides the output device and changes nothing else" {
+    provide { std.sys.Env.Test } {
+        assert pinned(Config { output_device: .Some("speakers") }).output_device.is_none()
+        std.sys.Env.Test.set("PULSE_SINK", "")
+        assert pinned(Config {}).output_device.is_none()
+        std.sys.Env.Test.set("PULSE_SINK", "bramley_null")
+        let shipped = pinned(Config {})
+        assert shipped.output_device == .Some("bramley_null") && shipped.https_only
+        assert shipped.musickit_url == "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
+        let dev = pinned(Config { https_only: false, musickit_url: "http://127.0.0.1:9/fake.js", cdm_path: "/cdm.so" })
+        assert dev.output_device == .Some("bramley_null") && !dev.https_only
+        assert dev.musickit_url == "http://127.0.0.1:9/fake.js" && dev.cdm_path == "/cdm.so"
+    }
+}
+
+test "the spawner reads the stored tokens on the player's own thread" {
+    provide { std.sys.Host, Sys, Threads } {
+        let dir = std.r#test.TempDir.with_prefix("player-spawn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let keys = stored(dir.path())
+        defer Keys.free(move keys)
+        let out = pressed_play(keys)
+        assert out.banner() == .Some(.SignInNeeded) && out.sign_in_reason() == .Some("boot-noentry") && !out.started()
+        std.sys.write_text("${dir.path()}/developer-token", FAKE_DEVELOPER)?
+        std.sys.write_text("${dir.path()}/music-user-token", FAKE_USER)?
+        let unreachable = pressed_play(keys)
+        assert unreachable.banner() == .Some(.Error("musickit-load-failed")) && !unreachable.started()
+    }
+}
+
+test "settling waits until every player thread has ended and gives up on one that has not" {
+    provide { std.sys.Host, Sys, Threads } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let first = start(.Given(fakes()), local(std.sys.Net.local_port(listener) ?? 0), Bell.none())
+        let second = start(.Given(fakes()), local(std.sys.Net.local_port(listener) ?? 0), Bell.none())
+        let _ = first.send(.Shutdown)
+        first.hang_up()
+        assert !settle(100)
+        let _ = second.send(.Shutdown)
+        second.hang_up()
+        assert settle(10_000) && settle(0)
+    }
+}

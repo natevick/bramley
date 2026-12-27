@@ -1,0 +1,108 @@
+namespace window
+
+pub const ROWS: u64 = 1000
+pub const ART_PX: u64 = 256
+pub const ART_BYTES: u64 = 262144
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111ebu64
+    b ^ (b >> 31)
+}
+
+@overflow(wrap)
+priv fn seed_of(row: u64) -> u64 { mix((row + 1) * 0x9e3779b97f4a7c15u64) }
+
+priv fn ramp(base: u64, step: u64) -> u8 { ((base * 3 + step) / 4).to_u8() }
+
+pub fn paint_art(row: u64, mut px: Vec<u8>) {
+    let seed = seed_of(row)
+    let r = seed & 255
+    let g = (seed >> 8) & 255
+    let b = (seed >> 16) & 255
+    let tiles = mix(seed)
+    if px.len() != ART_BYTES {
+        px.clear()
+        for _ in 0..ART_BYTES { px.push(255u8) }
+    }
+    let out = px.items.slice_mut(0, ART_BYTES)
+    let at: u64 = 0
+    for y in 0..ART_PX {
+        for x in 0..ART_PX {
+            let col = x / 32
+            let across = if col < 4 { col } else { 7 - col }
+            let lit = (tiles >> ((y / 32) * 4 + across)) & 1 == 1
+            let (cr, cg, cb) = if lit { (255 - r, 255 - g, 255 - b) } else { (r, g, b) }
+            out[at] = ramp(cr, x)
+            out[at + 1] = ramp(cg, y)
+            out[at + 2] = ramp(cb, (x + y) / 2)
+            out[at + 3] = 255u8
+            at += 4
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn digest(px: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in px { h = (h ^ b.to_u64()) * 1099511628211u64 }
+    h
+}
+
+pub struct Art {
+    ids: Vec<u32>
+    used: Vec<u64>
+    cap: u64
+    held: u64
+    clock: u64
+}
+
+pub fn Art.new(cap: u64) -> Art {
+    let ids: Vec<u32> = []
+    let used: Vec<u64> = []
+    for _ in 0..ROWS {
+        ids.push(0u32)
+        used.push(0u64)
+    }
+    Art { ids, used, cap, held: 0, clock: 0 }
+}
+
+pub fn Art.live(a: Art) -> u64 { a.held }
+
+pub fn Art.id(a: Art, row: u64) -> u32 { a.ids[row] }
+
+pub fn Art.touch(mut a: Art, row: u64) -> u32 {
+    a.clock += 1
+    if a.ids[row] != 0u32 { a.used[row] = a.clock }
+    a.ids[row]
+}
+
+pub fn Art.claim(mut a: Art, row: u64) -> Option<u32> {
+    if a.held < a.cap { return .None }
+    let oldest = row
+    let when = std.u64.MAX
+    for i in 0..ROWS {
+        if a.ids[i] != 0u32 && a.used[i] < when {
+            oldest = i
+            when = a.used[i]
+        }
+    }
+    let id = a.ids[oldest]
+    a.ids[oldest] = 0u32
+    a.held -= 1
+    .Some(id)
+}
+
+pub fn Art.put(mut a: Art, row: u64, id: u32) {
+    a.clock += 1
+    a.ids[row] = id
+    a.used[row] = a.clock
+    a.held += 1
+}
+
+pub fn scroll_at(t: u64, leg: u64, far: f32) -> f32 {
+    let into = t % (leg * 2)
+    let part = if into <= leg { into } else { leg * 2 - into }
+    (part.to_f64() / leg.to_f64() * far.to_f64()).to_f32()
+}

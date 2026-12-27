@@ -1,0 +1,158 @@
+namespace app
+
+priv const WARM_BUDGET: u64 = 60
+priv const WARM_PACE_NS: u64 = 1_000_000_000
+priv const CELL_PT: f32 = 140.0
+priv const ROW_PT: f32 = 40.0
+priv const SCALE_FILE: str = "scale"
+priv const LOCK_FILE: str = "warm.lock"
+priv const STATE_FILE: str = "warm.state"
+priv const BACKOFF_FIRST_MS: u64 = 300_000
+priv const BACKOFF_MAX_MS: u64 = 3_600_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+pub const WARM_USAGE: str = "usage: bramley warm"
+
+@derive(Eq)
+pub struct WarmError { pub why: str }
+
+impl std.Show for WarmError { fn show(e: Self, mut s: str) { s.push(e.why) } }
+
+pub fn remember_scale(root: str, scale: f32, mut last: Option<f32>) needs { std.sys.Fs } {
+    if last == .Some(scale) { return }
+    last = .Some(scale)
+    best_effort(try api.write_private(std.path.join(root, SCALE_FILE), std.bytes.of_str("$scale")))
+}
+
+priv fn recorded_scale(root: str) -> Option<f32> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(root, SCALE_FILE))
+    let .Ok(scale) = (try std.num.parse_f32((read ?? "").trim())) else { return .None }
+    if std.f32.is_finite(scale) && scale > 0.0 { .Some(scale) } else { .None }
+}
+
+priv fn best_effort<T, E>(_done: Result<T, E>) {}
+
+priv fn warm_sizes(scale: f32) -> api.Sizes { api.Sizes { cell: px(CELL_PT, scale), row: px(ROW_PT, scale), home: home_px(scale) } }
+
+priv fn warm_lock(root: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { WarmError } {
+    let path = std.path.OsPath.from_str(std.path.join(root, LOCK_FILE))
+    let fd = try { std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)? } catch { std.sys.IoError { kind, .. } => fail WarmError { why: "the warm lock: $kind" } }
+    let taken = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if taken is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock { return .None }
+        fail WarmError { why: "the warm lock: ${e.kind}" }
+    }
+    .Some(move fd)
+}
+
+priv fn warm_art(tally: Tally, store: api.Store, limiter: api.Limiter, prefix: Option<str>, url: str, px: u32) needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock } {
+    if store.age(["art", url]).is_some() || !allowed_art(url, prefix) || limiter.spend(false).is_some() { return }
+    match (try cover(tally, url, px)) {
+        .Ok(_) => {}
+        .Err(.Refused { status, wait_s, .. }) => limiter.observe(status, wait_s),
+        .Err(.Network(_)) => limiter.stop(.Network),
+        .Err(_) => {}
+    }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / NS_PER_MS }
+
+priv struct Paused { kind: str, at: u64, failures: u64 }
+
+priv fn warm_state(root: str) -> Option<Paused> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(root, STATE_FILE))
+    let words = std.text.split_whitespace(read ?? "")
+    if words.len() < 3 { return .None }
+    let at: Option<u64> = try std.num.parse_u64(words[1])
+    let failures: Option<u32> = try std.num.parse_u32(words[2])
+    if at is .Some(ms) && failures is .Some(n) { .Some(Paused { kind: words[0].clone(), at: ms, failures: n.to_u64() }) } else { .None }
+}
+
+priv fn warm_paused(root: str, now: u64) -> Option<api.Stop> needs { std.sys.Fs } {
+    let .Some(state) = warm_state(root) else { return .None }
+    if state.kind == "backoff" && now < state.at { return .Some(.Backoff) }
+    if state.kind != "refused" { return .None }
+    if (try std.sys.Fs.stat(std.path.join(root, SCALE_FILE))) is .Ok(scale) {
+        if std.num.max(scale.modified.ns, 0).to_u64() / NS_PER_MS > state.at { return .None }
+    }
+    .Some(.Refused)
+}
+
+priv fn record_stop(root: str, stop: api.Stop, wait_s: u64, now: u64) needs { std.sys.Fs } {
+    let file = std.path.join(root, STATE_FILE)
+    let line = match stop {
+        .Refused => "refused $now 0",
+        .RateLimited | .ServerError => {
+            let failures: u64 = 1
+            if warm_state(root) is .Some(state) && state.kind == "backoff" { failures = state.failures + 1 }
+            let doubled = BACKOFF_FIRST_MS << std.num.min(failures - 1, 10)
+            let delay = std.num.max(std.num.min(doubled, BACKOFF_MAX_MS), wait_s * 1_000)
+            "backoff ${now + delay} $failures"
+        }
+        .Complete | .Budget => {
+            best_effort(try std.sys.Fs.remove(file))
+            return
+        }
+        _ => return,
+    }
+    best_effort(try api.write_private(file, std.bytes.of_str(line)))
+}
+
+pub fn warm_idle(stop: api.Stop) -> api.Report { api.Report { requests: 0, skipped: 0, stop } }
+
+pub fn warm_run(user: desk.Credentials, root: Option<str>) -> api.Report needs { api.Http, api.Hooks, desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WarmError } {
+    if desk.Keyring.locked() { return warm_idle(.Keyring) }
+    let .Some(dir) = root else { fail WarmError { why: "no cache directory" } }
+    match (try user.load()) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => return warm_idle(.NoToken),
+        .Err(_) => return warm_idle(.Keyring),
+    }
+    let art = try { api.Store.open(dir, "art", api.ART_CAP)? } catch { std.sys.IoError { kind, .. } => fail WarmError { why: "the art cache: $kind" } }
+    defer api.Store.close(move art)
+    let kept = try { api.Store.open(dir, "api", api.API_CAP)? } catch { std.sys.IoError { kind, .. } => fail WarmError { why: "the api cache: $kind" } }
+    defer api.Store.close(move kept)
+    match warm_lock(dir)? {
+        .None => warm_idle(.Busy),
+        .Some(lock) => {
+            defer std.sys.Fs.close_quiet(move lock)
+            warm_locked(art, kept, dir)
+        }
+    }
+}
+
+priv fn warm_locked(art: api.Store, kept: api.Store, root: str) -> api.Report needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = wall_ms()
+    if warm_paused(root, now) is .Some(stop) { return warm_idle(stop) }
+    let sizes: Option<api.Sizes> = match recorded_scale(root) {
+        .Some(scale) => .Some(warm_sizes(scale)),
+        .None => .None,
+    }
+    let limiter = api.Limiter.new(WARM_BUDGET, WARM_PACE_NS)
+    defer api.Limiter.close(move limiter)
+    let client = api.Client.new(net.user_agent(), .Some(kept), .Some(limiter))
+    defer api.Client.close(move client)
+    let tally = Tally.new(.Some(art), .Some(limiter))
+    let report = api.warm(client, limiter, sizes, { url, px => warm_art(tally, art, limiter, .None, url, px) })
+    record_stop(root, report.stop, limiter.retry_after(), now)
+    report
+}
+
+pub fn warm_starts(args: [str], slot: Option<desk.Slot>) -> Option<u8> needs { std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+    if args.len() != 1 || args[0] != "warm" { return .Some(warm_ended(.Err(WarmError { why: WARM_USAGE }))) }
+    let .Some(own) = slot else { return .Some(warm_ended(.Err(WarmError { why: "no home or runtime directory for a private instance slot" }))) }
+    if running(own) { .Some(warm_ended(.Ok(warm_idle(.AppRunning)))) } else { .None }
+}
+
+pub fn warm_ended(result: Result<api.Report, WarmError>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(report) => {
+            if (try std.sys.Stdio.write_out("bramley warm: ${report.line()}\n")).is_ok() { 0 } else { 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bramley warm: $e")
+            1
+        }
+    }
+}

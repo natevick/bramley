@@ -1,0 +1,181 @@
+namespace media
+
+priv struct Transform {
+    size: u64
+    twist_re: Vec<f32>
+    twist_im: Vec<f32>
+    turn_re: Vec<f32>
+    turn_im: Vec<f32>
+    order: Vec<u16>
+    re: Vec<f32>
+    im: Vec<f32>
+}
+
+priv fn build_transform(size: u64) -> Transform {
+    let n = size / 2
+    let t = Transform {
+        size, twist_re: [], twist_im: [], turn_re: [0.0], turn_im: [0.0], order: [],
+        re: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0),
+    }
+    for k in 0..n {
+        let a = -std.f64.PI * (k * 8 + 1).to_f64() / (size * 8).to_f64()
+        t.twist_re.push(std.f64.cos(a).to_f32())
+        t.twist_im.push(std.f64.sin(a).to_f32())
+        let reversed: u64 = 0
+        let bit: u64 = 1
+        while bit < n {
+            reversed = (reversed << 1) | (if k & bit != 0 { 1 } else { 0 })
+            bit = bit << 1
+        }
+        t.order.push(reversed.to_u16())
+    }
+    let half: u64 = 1
+    while half < n {
+        for k in 0..half {
+            let a = -std.f64.PI * k.to_f64() / half.to_f64()
+            t.turn_re.push(std.f64.cos(a).to_f32())
+            t.turn_im.push(std.f64.sin(a).to_f32())
+        }
+        half = half << 1
+    }
+    t
+}
+
+priv fn transform(mut t: Transform, input: [f32], mut out: [f32]) {
+    let size = t.size
+    let n = size / 2
+    assert input.len() == size && out.len() == size
+    for k in 0..n {
+        let a = input[k * 2]
+        let b = input[size - 1 - k * 2]
+        let at = t.order[k].to_u64()
+        t.re[at] = a * t.twist_re[k] - b * t.twist_im[k]
+        t.im[at] = a * t.twist_im[k] + b * t.twist_re[k]
+    }
+    let half: u64 = 1
+    while half < n {
+        let from: u64 = 0
+        while from < n {
+            for k in 0..half {
+                let wr = t.turn_re[half + k]
+                let wi = t.turn_im[half + k]
+                let i0 = from + k
+                let i1 = i0 + half
+                let tr = wr * t.re[i1] - wi * t.im[i1]
+                let ti = wr * t.im[i1] + wi * t.re[i1]
+                let r = t.re[i0]
+                let i = t.im[i0]
+                t.re[i0] = r + tr
+                t.im[i0] = i + ti
+                t.re[i1] = r - tr
+                t.im[i1] = i - ti
+            }
+            from += half * 2
+        }
+        half = half << 1
+    }
+    for k in 0..n {
+        out[k * 2] = t.re[k] * t.twist_re[k] - t.im[k] * t.twist_im[k]
+        out[size - 1 - k * 2] = -(t.re[k] * t.twist_im[k] + t.im[k] * t.twist_re[k])
+    }
+}
+
+priv fn sine_window(size: u64) -> Vec<f32> {
+    [std.f64.sin(std.f64.PI * (i * 2 + 1).to_f64() / (size * 4).to_f64()).to_f32() for i in 0..size]
+}
+
+priv fn bessel0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..60 {
+        let f = x / (k * 2).to_f64()
+        term = term * f * f
+        sum += term
+    }
+    sum
+}
+
+priv fn kaiser_window(size: u64, alpha: f64) -> Vec<f32> {
+    let sums: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..=size {
+        let x = (i * 2).to_f64() / size.to_f64() - 1.0
+        sum += bessel0(std.f64.PI * alpha * std.f64.sqrt(1.0 - x * x))
+        sums.push(sum)
+    }
+    [std.f64.sqrt(sums[i] / sum).to_f32() for i in 0..size]
+}
+
+priv struct Synthesis {
+    long: Transform
+    short: Transform
+    long_windows: [Vec<f32>; 2]
+    short_windows: [Vec<f32>; 2]
+    line: Vec<f32>
+    blocks: Vec<f32>
+}
+
+priv fn build_synthesis() -> Synthesis {
+    Synthesis {
+        long: build_transform(1024), short: build_transform(128)
+        long_windows: [sine_window(1024), kaiser_window(1024, 4.0)]
+        short_windows: [sine_window(128), kaiser_window(128, 6.0)]
+        line: Vec.filled(1024, 0.0), blocks: Vec.filled(2048, 0.0)
+    }
+}
+
+@inline
+priv fn long_slope(long: [f32], short: [f32], uses_short: bool, i: u64) -> f32 {
+    if !uses_short { return long[i] }
+    if i < 448 { 0.0 } else if i < 576 { short[i - 448] } else { 1.0 }
+}
+
+priv fn synthesize(
+    mut s: Synthesis, sequence: u8, shape: u64, last_shape: u64, spec: [f32], mut overlap: [f32],
+    mut out: [f32],
+) {
+    if sequence == EIGHT_SHORT {
+        synthesize_short(mut s, shape, last_shape, spec, mut overlap, mut out)
+    } else {
+        synthesize_long(mut s, sequence, shape, last_shape, spec, mut overlap, mut out)
+    }
+}
+
+priv fn synthesize_long(
+    mut s: Synthesis, sequence: u8, shape: u64, last_shape: u64, spec: [f32], mut overlap: [f32],
+    mut out: [f32],
+) {
+    transform(mut s.long, spec, mut s.line)
+    let short_in = sequence == LONG_STOP
+    let short_out = sequence == LONG_START
+    assert out.len() == 1024 && overlap.len() == 1024
+    for i in 0..1024 {
+        let y = if i < 512 { s.line[i + 512] } else { -s.line[1535 - i] }
+        out[i] = overlap[i] + y * long_slope(s.long_windows[last_shape], s.short_windows[last_shape], short_in, i)
+    }
+    for i in 0..1024 {
+        let y = if i < 512 { -s.line[511 - i] } else { -s.line[i - 512] }
+        overlap[i] = y * long_slope(s.long_windows[shape], s.short_windows[shape], short_out, 1023 - i)
+    }
+}
+
+priv fn synthesize_short(
+    mut s: Synthesis, shape: u64, last_shape: u64, spec: [f32], mut overlap: [f32], mut out: [f32],
+) {
+    for i in 0..2048 { s.blocks[i] = 0.0 }
+    for w in 0..8 {
+        transform(mut s.short, spec[w * 128..w * 128 + 128], mut s.line.items.slice_mut(0, 128))
+        let at = 448 + w * 128
+        let rise = if w == 0 { last_shape } else { shape }
+        for i in 0..128 {
+            let y = if i < 64 { s.line[i + 64] } else { -s.line[191 - i] }
+            let z = if i < 64 { -s.line[63 - i] } else { -s.line[i - 64] }
+            s.blocks[at + i] += 8.0 * y * s.short_windows[rise][i]
+            s.blocks[at + 128 + i] = 8.0 * z * s.short_windows[shape][127 - i]
+        }
+    }
+    for i in 0..1024 {
+        out[i] = overlap[i] + s.blocks[i]
+        overlap[i] = s.blocks[1024 + i]
+    }
+}

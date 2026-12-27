@@ -1,0 +1,186 @@
+namespace core
+
+priv fn fill_home(h: House, mut c: Core, mut s: Screens) needs { player.Spawner, player.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let round = h.office.current_round()
+    for index in 0..3 {
+        let cover = image.Image { w: 1, h: 1, pixels: std.bytes.of_str("abcd") }
+        let _ = h.office.loaded.send(Arrival { round, loaded: .Cover { round: 9, index, id: "l.$index", image: move cover } })
+    }
+    let _ = until(mut c, mut s, h.bell, { _, screens => screens.covers.cells.len() == 3 })
+}
+
+test "a sign-in the player asks for hides the covers in the turn it arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            fill_home(h, mut c, mut s)
+            c.act(mut s, .PlaySong("1"))
+            let _ = step(mut c, mut s, h.bell)
+            assert s.covers.cells.len() == 3 && c.signed_in()
+            Deck.show(0, player.Snapshot { applied: 99, error: .Some(.SignInNeeded("expired")) })
+            let _ = c.tick(mut s, std.sys.Clock.now())
+            assert !c.signed_in() && s.covers.cells.is_empty()
+            assert field(ask(mut c, mut s, h, "now"), "banner") == "\"SignInNeeded\""
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "the status says why the player asked for sign-in or failed to load" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let why = "the Apple Music storefront check failed (503)"
+        for (error, sign_in, load) in [(player.Error.SignInNeeded("engine-auth-403"), "\"engine-auth-403\"", "null"), (.LoadFailed(why.clone()), "null", std.json.encode(why))] {
+            let dir = furnished()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let h = House.at(dir.path(), .File, false)?
+            defer House.close(move h)
+            scope {
+                let crew = fork { h.work() }
+                let c = h.core()
+                let s = Screens.new(.None)
+                rest_awhile(mut c, mut s, h.bell)
+                c.act(mut s, .PlaySong("1"))
+                Deck.show(Deck.spawned() - 1, player.Snapshot { applied: 99, error: .Some(error.clone()) })
+                rest_awhile(mut c, mut s, h.bell)
+                let told = ask(mut c, mut s, h, "now")
+                assert field(told, "signInReason") == sign_in && field(told, "loadFailReason") == load
+                Core.close(move c, s)
+                std.tasks.Task.join_ok(move crew)
+            }
+        }
+    }
+}
+
+test "a developer token renewed in the config or in the cache clears the banner" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        World.route("/v1/", 401, "{}")
+        let ends = std.sys.Clock.wall().ns / 1_000_000_000 + 90 * 86_400
+        for (file, text) in [("developer-token", "renewed-token\n"), ("cache/developer-token.json", "{\"token\":\"renewed-token\",\"exp\":$ends}")] {
+            let dir = furnished()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let h = House.at(dir.path(), .File, false)?
+            defer House.close(move h)
+            scope {
+                let crew = fork { h.work() }
+                let c = h.core()
+                let s = Screens.new(.None)
+                assert until(mut c, mut s, h.bell, { core, screens => core.banner(screens) == .Some(.Error(app.DEVELOPER_REJECTED)) })
+                let replaced: Result<(), std.sys.IoError> = try std.sys.write_text("${h.root}/$file", text)
+                assert replaced is .Ok(_) && c.banner(s).is_none()
+                Core.close(move c, s)
+                std.tasks.Task.join_ok(move crew)
+            }
+        }
+    }
+}
+
+test "sign-out wipes the kept Home grid" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.cache.is_some()
+            if c.cache is .Some(store) {
+                store.remember_home(USER, [api.HomeCell { id: "l.1", art: "a/{w}" }], store.epoch())
+                assert store.home(USER).is_some()
+                assert field(ask(mut c, mut s, h, "sign-out"), "banner") == "\"SignInNeeded\""
+                assert store.home(USER).is_none()
+            }
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "signed in with nothing changing no page asks for another turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            for (route, list) in [(desk.Route.Home, Option<List>.None), (.Search, .None), (.Artists, .Some(.Artists)), (.Playlists, .Some(.Playlists)), (.Albums, .Some(.Albums)), (.Songs, .Some(.Songs))] {
+                c.nav(mut s, .Go(route.clone()))
+                if list is .Some(l) { s.library.near(l, 0) }
+                assert until(mut c, mut s, h.bell, { core, screens => core.next_due(screens).is_none() })
+                rest_awhile(mut c, mut s, h.bell)
+                assert until(mut c, mut s, h.bell, { core, screens => core.next_due(screens).is_none() })
+                assert !c.tick(mut s, c.now + 1).repaint
+            }
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a failed page names the end of its wait on every turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        World.route(SONGS, 500, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, screens => World.done(SONGS) > 0 && screens.library.next_due().is_some() })
+            rest_awhile(mut c, mut s, h.bell)
+            let asked = World.done(SONGS)
+            for _ in 0..6 {
+                let _ = step(mut c, mut s, h.bell)
+                c.status_late = false
+                assert c.next_due(s) is .Some(at) && at > c.now + 3 * BEAT_NS && at <= c.now + 5 * BEAT_NS
+            }
+            assert World.done(SONGS) == asked
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a failed home chart is asked for again only while Home shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let albums = "/v1/me/library/albums"
+        World.route(albums, 500, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { _, screens => screens.covers.retry_due(true).is_some() })
+            c.nav(mut s, .Go(.Search))
+            let asked = World.done(albums)
+            let _ = c.tick(mut s, c.now + 10 * BEAT_NS)
+            rest_awhile(mut c, mut s, h.bell)
+            assert asked > 0 && World.done(albums) == asked
+            c.nav(mut s, .Go(.Home))
+            let _ = c.tick(mut s, c.now + 10 * BEAT_NS)
+            assert until(mut c, mut s, h.bell, { _, _ => World.done(albums) > asked })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}

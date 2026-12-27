@@ -1,0 +1,6 @@
+namespace player
+
+test "the play button pauses only what is playing or loading" {
+    assert [play_or_pause(s) for s in [PlayState.Stopped, .Loading, .Playing, .Paused]] == [Action.Play, .Pause, .Pause, .Play]
+    assert Snapshot {} == Snapshot { state: .Stopped, repeat: .Off }
+}

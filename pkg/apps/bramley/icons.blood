@@ -1,0 +1,67 @@
+namespace bramley
+
+@derive(Copy, Eq, Show)
+pub enum Icon { Previous, Play, Pause, Next, Volume, Shuffle, Repeat, RepeatOne, Menu, Back, Close, Open, Shut }
+
+priv fn p(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn bar(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    c.tri_solid(p(x, y), p(x + w, y), p(x + w, y + h), ink, 0)
+    c.tri_solid(p(x, y), p(x + w, y + h), p(x, y + h), ink, 0)
+}
+
+priv fn head(mut c: ui.canvas.Ctx, x: f32, y: f32, dx: f32, ink: ui.Color) {
+    c.tri_solid(p(x, y - 3.5), p(x + dx, y), p(x, y + 3.5), ink, 0)
+}
+
+pub fn paint(mut c: ui.canvas.Ctx, icon: Icon, w: f32, h: f32, ink: ui.Color) {
+    let (x, y) = (w / 2.0, h / 2.0)
+    let pen = ui.canvas.StrokeStyle { width: 1.6, ink }
+    match icon {
+        .Previous => {
+            bar(mut c, x - 7.0, y - 6.0, 2.0, 12.0, ink)
+            c.tri_solid(p(x + 6.0, y - 6.0), p(x + 6.0, y + 6.0), p(x - 4.0, y), ink, 0)
+        }
+        .Next => {
+            bar(mut c, x + 5.0, y - 6.0, 2.0, 12.0, ink)
+            c.tri_solid(p(x - 6.0, y - 6.0), p(x - 6.0, y + 6.0), p(x + 4.0, y), ink, 0)
+        }
+        .Play => c.tri_solid(p(x - 5.0, y - 8.0), p(x - 5.0, y + 8.0), p(x + 8.0, y), ink, 0),
+        .Pause => {
+            bar(mut c, x - 6.0, y - 7.0, 4.0, 14.0, ink)
+            bar(mut c, x + 2.0, y - 7.0, 4.0, 14.0, ink)
+        }
+        .Volume => {
+            bar(mut c, x - 7.0, y - 2.5, 4.0, 5.0, ink)
+            c.tri_solid(p(x - 6.0, y), p(x, y - 6.0), p(x, y + 6.0), ink, 0)
+            c.arc(p(x + 1.0, y), 4.5, -0.9, 0.9, pen)
+        }
+        .Shuffle => {
+            c.line(p(x - 8.0, y - 4.0), p(x + 5.0, y + 4.0), pen)
+            c.line(p(x - 8.0, y + 4.0), p(x + 5.0, y - 4.0), pen)
+            head(mut c, x + 4.0, y - 4.0, 5.0, ink)
+            head(mut c, x + 4.0, y + 4.0, 5.0, ink)
+        }
+        .Repeat | .RepeatOne => {
+            c.line(p(x - 8.0, y + 1.0), p(x - 8.0, y - 4.0), pen)
+            c.line(p(x - 8.0, y - 4.0), p(x + 5.0, y - 4.0), pen)
+            c.line(p(x + 8.0, y - 1.0), p(x + 8.0, y + 4.0), pen)
+            c.line(p(x + 8.0, y + 4.0), p(x - 5.0, y + 4.0), pen)
+            head(mut c, x + 4.0, y - 4.0, 5.0, ink)
+            head(mut c, x - 4.0, y + 4.0, -5.0, ink)
+            if icon is .RepeatOne { bar(mut c, x - 0.9, y - 2.5, 1.8, 5.0, ink) }
+        }
+        .Menu => { for row in [-5.0f32, 0.0, 5.0] { bar(mut c, x - 7.0, y + row - 1.0, 14.0, 2.0, ink) } }
+        .Back => {
+            c.line(p(x + 7.0, y), p(x - 6.0, y), pen)
+            c.line(p(x - 6.0, y), p(x, y - 6.0), pen)
+            c.line(p(x - 6.0, y), p(x, y + 6.0), pen)
+        }
+        .Close => {
+            c.line(p(x - 5.0, y - 5.0), p(x + 5.0, y + 5.0), pen)
+            c.line(p(x - 5.0, y + 5.0), p(x + 5.0, y - 5.0), pen)
+        }
+        .Open => c.tri_solid(p(x - 5.0, y - 3.0), p(x + 5.0, y - 3.0), p(x, y + 4.0), ink, 0),
+        .Shut => c.tri_solid(p(x - 3.0, y - 5.0), p(x - 3.0, y + 5.0), p(x + 4.0, y), ink, 0),
+    }
+}

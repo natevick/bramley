@@ -1,0 +1,586 @@
+rust file	rust test	outcome	where	note
+api/src/tests/warm.rs	the_four_library_lists_come_first_then_track_lists_and_nothing_else	test	api: the four library lists come first, then track lists, and nothing else	
+api/src/tests/warm.rs	the_request_budget_is_enforced_by_the_client_and_by_the_run	test	api: the request budget is enforced by the client and by the run	
+api/src/tests/warm.rs	requests_are_paced	test	api: requests are paced	
+api/src/tests/warm.rs	a_429_or_5xx_stops_the_run_without_a_retry_or_another_request	test	api: a 429 or 5xx stops the run without a retry or another request	
+api/src/tests/warm.rs	a_401_or_403_stops_and_leaves_the_cache_as_it_was	test	api: a 401 or 403 stops and leaves the cache as it was	
+api/src/tests/warm.rs	listening_history_is_never_requested	test	api: listening history is never requested	
+api/src/tests/warm.rs	a_run_stops_once_the_app_starts	test	api: a run stops once the app starts	
+api/src/tests/warm.rs	an_app_that_starts_mid_request_gets_no_write_from_warm	test	api: an app that starts mid-request gets no write from warm	
+api/src/tests/warm.rs	fresh_entries_make_no_request_and_the_oldest_track_lists_are_refreshed_first	test	api: fresh entries make no request, and the oldest track lists are refreshed first	
+api/src/tests/warm.rs	list_pages_are_refreshed_only_after_a_day	test	api: list pages are refreshed only after a day	
+api/src/tests/warm.rs	one_broken_item_is_skipped_and_the_rest_are_still_warmed	test	api: one broken item is skipped and the rest are still warmed	
+api/src/tests/warm.rs	an_empty_playlist_is_cached_as_empty_and_not_asked_for_every_run	test	api: an empty playlist is cached as empty and not asked for on every run	
+api/src/tests/warm.rs	a_transport_retry_spends_the_budget_too	test	api: a transport retry spends the budget too	
+api/src/tests/warm.rs	what_warm_writes_is_what_the_app_reads	test	api: what warm writes is what the app reads	
+api/src/tests/warm.rs	covers_are_asked_for_at_the_surface_sizes_each_once_and_not_without_a_scale	test	api: covers are asked for at the surface sizes, each once, and not without a scale	
+api/src/tests/warm.rs	later_album_pages_are_followed_and_refreshed_with_the_first_page_after_a_day	test	api: later album pages are followed, and refreshed with the first page after a day	
+api/src/tests.rs	search_reads_each_section_ignores_unknown_fields_and_sends_the_user_token_only_to_me	test	api: search reads each section, ignores unknown fields and sends the user token only to me	
+api/src/tests.rs	library_pages_follow_next_with_the_library_limit_and_report_the_total	test	api: library pages follow next with the library limit and report the total	
+api/src/tests.rs	an_empty_library_playlist_is_an_empty_page_not_an_error	test	api: an empty library playlist is an empty page, not an error	
+api/src/tests.rs	an_artist_lists_its_albums_and_an_album_its_tracks_and_none_is_empty	test	api: an artist lists its albums and an album its tracks, and none is empty	
+api/src/tests.rs	a_catalog_artist_lists_albums_with_the_developer_token_and_recent_plays_use_the_user_token	test	api: a catalog artist lists albums with the developer token and recent plays use the user token	
+api/src/tests.rs	an_album_brings_its_first_tracks_and_pages_the_rest	test	api: an album brings its first tracks and pages the rest	
+api/src/tests.rs	statuses_map_to_typed_errors_without_either_token_in_the_text	test	api: statuses map to typed errors without either token in the text	
+api/src/tests.rs	a_429_waits_out_a_short_retry_after_and_refuses_a_long_one_or_an_endless_one	test	api: a 429 waits out a short retry-after and refuses a long one or an endless one	
+api/src/tests.rs	only_documented_api_paths_are_requested	test	api: only documented API paths are requested	
+api/src/tests.rs	a_redirect_is_refused_and_never_followed	test	api: a redirect is refused and never followed	
+api/src/tests.rs	an_oversized_body_is_refused	test	api: an oversized body is refused, whoever counts it	
+api/src/tests.rs	signed_out_library_calls_ask_for_sign_in_without_a_request	test	api: signed-out library calls ask for sign-in without a request	
+api/src/tests.rs	the_worker_answers_each_job_off_the_calling_thread	test	api: the worker answers each job, and drops one past its deadline	
+api/src/tests.rs	the_storefront_is_cached_per_user_and_dropped_on_sign_out_401_and_403	test	api: the storefront is kept per user and dropped on sign-out, 401 and 403	
+api/src/tests.rs	a_decode_error_names_the_position_not_the_value	test	api: a decode error names the position, not the value	
+api/src/tests.rs	all_returns_what_it_collected_and_flags_a_truncated_walk	test	api: all returns what it collected and flags a truncated walk	
+api/src/tests.rs	live_search_and_the_largest_library_playlist	does not apply		needs a real sign-in; the recorded API pages and the stand-in shop cover the same calls
+api/src/tests.rs	a_developer_token_401_renews_once_and_retries_only_with_a_new_token	test	api: a developer token 401 renews once and retries only with a new token	
+api/src/tests.rs	a_search_only_returns_results_after_the_storefront_accepted_the_user_token	test	api: a search only returns results after the storefront accepted the user token	
+api/src/tests.rs	newer_ui_searches_supersede_queued_ones_but_cli_jobs_always_run	test	api: newer UI searches supersede queued ones, but CLI jobs always run	
+api/src/tests.rs	every_api_feature_carries_an_unshipped_marker	live	hooks: carries only: 	Blood has separate programs, not Cargo features; their markers are checked. Unwinding does not apply
+api/src/tests.rs	a_pooled_connection_the_peer_reset_is_reopened_once_and_the_request_succeeds	test	app: a pooled connection the peer reset is reopened once	
+api/src/tests.rs	a_pooled_connection_that_went_silent_is_given_up_after_10_s_and_retried_fresh	test	api: a connection that went silent is given up after 10 s and the request sent on a fresh one	
+api/src/tests.rs	a_peer_that_resets_every_connection_is_retried_once_then_the_error_returns	test	api: a peer that resets every connection is retried once, then the error returns	
+api/src/tests.rs	retry_after_is_seconds_capped_at_an_hour_and_an_unreadable_value_waits_the_60_s_step	test	api: retry-after is seconds capped at an hour, and an unreadable value waits the 60 s step	
+api/src/tests.rs	after_one_dead_pooled_socket_the_pool_is_dropped_so_its_dead_sibling_is_never_used	test	api: after one dead pooled connection the pool is dropped, so its dead sibling is never used	
+api/src/tests.rs	another_accounts_key_misses_and_no_token_is_in_the_cache	test	api: another account's key misses and no token is in the cache	
+api/src/tests.rs	only_browse_paths_are_cached_never_search_recent_plays_or_the_storefront	test	api: only browse paths are cached: never search, recent plays or the storefront	
+api/src/tests.rs	a_catalog_page_is_found_after_a_restart_through_the_remembered_storefront	test	api: a catalog page is found after a restart through the remembered storefront	
+api/src/tests.rs	a_stale_page_is_refreshed_only_when_the_fresh_one_differs	test	api: a stale page is refreshed only when the fresh one differs	
+api/src/tests.rs	the_worker_answers_from_cache_at_once_then_revalidates_off_its_thread	test	api: the worker answers from the cache at once, then revalidates, and a revoked token ends that	
+api/src/tests.rs	a_403_on_revalidation_reaches_the_refresh_and_drops_the_page_other_errors_keep_it	test	api: a 403 on revalidation reaches the refresh and drops the page, other errors keep it	
+api/src/tests.rs	a_persisting_403_after_a_stale_hit_ends_in_a_live_sign_in_needed	test	api: the worker answers from the cache at once, then revalidates, and a revoked token ends that	
+api/src/tests.rs	stale_hits_queue_for_one_revalidation_thread_deduped_and_capped	test	api: stale hits queue for one revalidation at a time, deduped and capped	
+api/src/tests.rs	a_panic_while_reading_the_cache_does_not_kill_the_worker	test	api: a failure while reading the cache does not end the worker	
+api/src/tests.rs	a_job_that_did_not_ask_for_revalidation_always_goes_to_the_network	test	api: a job that did not ask for revalidation always goes to the network	
+api/src/tests.rs	eviction_keeps_the_total_under_the_cap_and_drops_the_least_recently_used	test	api: eviction keeps the total under the cap and drops the least recently used	
+api/src/tests.rs	a_reopened_store_trims_an_oversized_directory_on_its_first_write	test	api: a reopened store trims an oversized directory on its first write	
+api/src/tests.rs	a_wipe_empties_the_store_and_drops_a_write_begun_before_it	test	api: a wipe empties the store and drops a write begun before it	
+api/src/tests.rs	the_home_grid_is_account_scoped_wiped_and_never_keeps_a_bad_id_or_a_stale_write	test	api: the home grid is account scoped, wiped and never keeps a bad id or a stale write	
+api/src/tests.rs	age_is_the_time_since_the_fetch_and_a_read_does_not_reset_it	test	api: age is the time since the fetch and a read does not reset it	
+api/src/tests.rs	a_writer_never_shares_a_temp_file_with_another_process	test	api: a writer never shares a temp file with another process	
+api/src/tests.rs	the_cache_directory_is_private_and_its_files_are_0600	test	api: the cache directory is private and its files are 0600	
+api/src/tests.rs	only_a_rows_keep_the_catalog_id_from_their_play_params	test	api: only a. rows keep the catalog id from their play params	
+app/src/mcp.rs	each_tool_sends_the_cli_words_for_its_command	test	mcp: each tool sends the command line words for its command	
+app/src/mcp.rs	bad_arguments_are_tool_errors_and_never_reach_the_app	test	mcp: bad arguments are tool errors and never reach the app	
+app/src/mcp.rs	app_failures_become_tool_errors_with_the_apps_message	test	mcp: app failures become tool errors with the app's message	
+app/src/mcp.rs	now_playing_is_playing_only_with_no_banner_and_nothing_pending	test	mcp: now playing is playing only with no banner and nothing pending	
+app/src/mcp.rs	search_returns_only_the_asked_types_without_artwork	test	mcp: search returns only the asked types without artwork	
+app/src/mcp.rs	library_playlists_reports_the_total_and_whether_more_pages_exist	test	mcp: library playlists reports the total and whether more pages exist	
+app/src/mcp.rs	stderr_repeats_the_disclosure_until_the_notice_is_dismissed_in_the_app	test	mcp: stderr repeats the disclosure until the notice is dismissed in the app	
+app/src/mcp.rs	the_in_app_notice_says_what_leaves_and_that_names_are_data	test	mcp: the in-app notice says what leaves and that names are data	
+app/src/mcp.rs	concurrent_tool_calls_reach_the_app_one_at_a_time	test	mcp: concurrent tool calls reach the app one at a time	
+app/src/mcp.rs	real_api_pages_reach_the_agent_with_every_kind_and_the_more_flag	test	mcp: real API pages reach the agent with every kind and the more flag	
+app/src/musickit/tests.rs	only_an_authorized_status_counts_as_signed_in	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	a_sign_in_request_explains_every_answer_that_is_not_yes	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	nothing_is_fetched_and_nobody_is_prompted_while_signed_out	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	signed_in_tokens_are_fetched_once_and_then_held	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	a_failed_token_fetch_is_recorded_and_the_next_success_clears_it	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	renewing_a_rejected_developer_token_refetches_once_a_minute	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	renewing_that_returns_the_same_token_reports_failure	does not apply		macOS only: system player and sign-in
+app/src/musickit/tests.rs	a_new_sign_in_drops_the_held_tokens	does not apply		macOS only: system player and sign-in
+app/src/tests.rs	no_player_is_spawned_until_the_first_play_action	test	player: no player is spawned until the first play action	
+app/src/tests.rs	signed_out_shows_the_banner_and_never_spawns	test	player: signed out shows the banner and never spawns	
+app/src/tests.rs	actions_map_to_commands	test	player: actions map to commands	
+app/src/tests.rs	queue_actions_send_in_order_and_a_top_up_runs_in_the_background	test	player: queue actions send in order and a top-up runs in the background	
+app/src/tests.rs	play_in_starts_the_engine_on_its_queue_at_the_start_index_unless_signed_out	test	player: play in starts the engine on its queue at the start index unless signed out	
+app/src/tests.rs	shuffle_sets_the_container_then_shuffles_and_the_next_play_unshuffles	test	player: shuffle sets the container then shuffles and the next play unshuffles	
+app/src/tests.rs	a_chosen_shuffle_and_repeat_reach_the_engine_and_survive_the_next_play	test	player: a chosen shuffle and repeat reach the engine and survive the next play	
+app/src/tests.rs	status_reports_shuffle_and_repeat_from_the_engine_and_off_before_it_starts	test	core: each command is acknowledged with its number, and status follows the player + player: shuffle and repeat are off before the engine starts and then follow its snapshots	
+app/src/tests.rs	shown_state_holds_until_a_snapshot_has_applied_the_command	test	player: the shown state holds until a snapshot has applied the command	
+app/src/tests.rs	a_hung_last_command_releases_the_hold_after_the_limit_without_progress	test	player: a hung last command releases the hold after the limit without progress	
+app/src/tests.rs	a_held_command_names_when_its_hold_ends_and_nothing_once_applied	test	player: a held command names when its hold ends and nothing once applied	
+app/src/tests.rs	a_lingering_playback_error_does_not_release_a_newer_hold	test	player: a lingering playback error does not release a newer hold	
+app/src/tests.rs	sign_in_needed_releases_the_hold_shows_the_banner_and_shuts_the_engine_down	test	player: sign-in needed releases the hold, shows the banner and shuts the engine down	
+app/src/tests.rs	a_load_failure_drops_the_engine_without_signing_out_and_the_next_play_starts_a_fresh_one	test	player: a load failure drops the engine without signing out and the next play starts a fresh one	
+app/src/tests.rs	a_playback_error_mid_song_keeps_the_engine	test	player: a playback error mid-song keeps the engine	
+app/src/tests.rs	a_late_startup_check_answer_neither_signs_a_signed_in_user_out_nor_touches_the_engine	test	player: a late startup check answer neither signs a signed-in user out nor touches the engine	
+app/src/tests.rs	boot_noentry_does_not_replace_an_earlier_reason	test	player: a missing token found while starting does not replace an earlier reason	
+app/src/tests.rs	every_way_of_becoming_signed_out_records_its_reason_and_signing_in_clears_it	test	player: every way of becoming signed out records its reason and signing in clears it	
+app/src/tests.rs	a_click_on_a_dead_player_still_shows_its_last_error	test	player: a click on a dead player still shows its last error	
+app/src/tests.rs	a_failed_start_shows_its_error_a_vanished_token_reads_as_sign_in_and_play_retries	test	player: a failed start shows its error, a vanished token reads as sign-in and play retries	
+app/src/tests.rs	boot_redacts_the_real_tokens_and_a_missing_user_token_is_signed_out	test	player: boot hands over the stored tokens, prints neither, and a missing user token is signed out	
+app/src/tests.rs	every_app_feature_carries_a_marker_and_release_unwinds	live	hooks: carries only: 	Blood has separate programs, not Cargo features; their markers are checked. Unwinding does not apply
+app/src/tests.rs	cli_arguments_parse_into_requests_and_bad_ones_are_usage_errors	test	desk: arguments parse into requests + desk: bad arguments are usage errors	
+app/src/tests.rs	cli_exit_codes_without_a_running_app	test	desk: exit codes without a running app	
+app/src/tests.rs	cli_round_trip_acks_each_command_with_the_seq_it_was_assigned	test	core: each command is acknowledged with its number, and status follows the player	
+app/src/tests.rs	a_volume_set_before_the_first_play_is_kept_and_reaches_the_engine_before_the_queue	test	player: a volume set before the first play is kept and reaches the engine before the queue	
+app/src/tests.rs	the_volume_is_set_from_the_cli_shown_in_status_and_survives_a_relaunch	test	core: a volume set over the socket shows at once and is on disk after an immediate quit	
+app/src/tests.rs	a_hung_text_detector_never_blocks_startup_and_its_answer_applies_when_it_arrives	does not apply		egui font smoothing read from the desktop; the Blood toolkit draws its own text and has no such setting
+app/src/tests.rs	a_detected_text_rendering_equal_to_the_applied_one_does_not_set_fonts_again	does not apply		egui font smoothing read from the desktop; the Blood toolkit draws its own text and has no such setting
+app/src/tests.rs	a_detected_coverage_only_difference_updates_the_visuals_without_setting_fonts_again	does not apply		egui font smoothing read from the desktop; the Blood toolkit draws its own text and has no such setting
+app/src/tests.rs	quitting_right_after_a_volume_change_still_writes_it	test	core: a volume set over the socket shows at once and is on disk after an immediate quit	
+app/src/tests.rs	mcp_requests_reach_the_app_marked_as_an_agent	test	core: play, search and library commands are answered over the socket	
+app/src/tests.rs	cli_play_while_signed_out_is_refused_and_spawns_nothing	test	core: play is refused while signed out and starts no player	
+app/src/tests.rs	a_command_past_its_deadline_is_never_applied_and_reports_an_error	test	mcp: a command past its deadline is never applied and reports an error	
+app/src/tests.rs	the_server_deadline_is_the_earlier_of_its_own_bound_and_the_clients	test	desk: the server deadline is the earlier of its own bound and the client's	
+app/src/tests.rs	a_request_whose_client_deadline_passed_is_answered_late_and_never_queued	test	desk: a request whose client deadline passed is answered late and never queued	
+app/src/tests.rs	replies_without_a_seq_are_failures	test	desk: replies without a seq are failures	
+app/src/tests.rs	a_request_queued_behind_a_stalled_one_is_never_applied_after_its_client_gave_up	test	desk: a request queued behind a stalled one is never applied after its client gave up	
+app/src/tests.rs	requests_drained_in_time_are_both_applied	test	desk: requests drained in time are both applied	
+app/src/tests.rs	only_the_shared_temp_fallback_slot_is_refused	test	desk: only the shared temp fallback slot is refused	
+app/src/tests.rs	artwork_fills_the_template_at_the_cell_pixel_size	test	app: artwork fills the template at the cell pixel size	
+app/src/tests.rs	only_https_mzstatic_artwork_is_fetched_unless_dev_names_the_exact_origin	test	app: only https mzstatic artwork is fetched unless dev names the exact origin	
+app/src/tests.rs	the_api_base_override_and_screenshots_are_refused_outside_dev	live	hooks: the shipped program does not know $flag	
+app/src/tests.rs	a_blank_user_token_is_signed_out_like_boot_sees_it	test	app: a blank user token is signed out	
+app/src/tests.rs	fifty_covers_become_textures_and_nothing_decoded_stays_once_a_frame_ends	test	bramley: Home covers leave memory once uploaded and keep their textures until sign-out + app: fifty covers become pixels, and the art host sees no token	
+app/src/tests.rs	editions_of_one_title_share_a_key_and_other_brackets_stay_part_of_the_title	test	app: editions of one title share a key, and other brackets stay part of the title	
+app/src/tests.rs	home_ranks_library_albums_by_listening_then_fills_with_the_rest_without_repeats	test	app: home ranks library albums by listening, then fills with the rest without repeats	
+app/src/tests.rs	home_asks_replay_heavy_rotation_recent_and_added_with_the_users_storefront	test	app: home asks replay, heavy rotation, recent and added with the user's storefront	
+app/src/tests.rs	an_empty_library_says_so_and_neither_retries_nor_shows_the_chart	test	app: an empty library says so and neither retries nor shows a chart	
+app/src/tests.rs	fifty_albums_fill_every_row_at_every_width_with_covers_inside_the_bounds	test	app: fifty albums fill every row at every width with covers inside the bounds	
+app/src/tests.rs	home_layout_handles_the_edge_counts_and_trims_only_when_no_divisor_fits	test	app: home layout handles the edge counts and trims only when no divisor fits	
+app/src/tests.rs	the_home_heading_counts_what_is_shown_and_is_absent_without_albums	test	bramley: the home heading is absent without albums and an empty library says so	
+app/src/tests.rs	skipped_covers_do_not_settle_the_home_grid_before_the_emitted_ones_arrive	test	app: skipped covers do not settle the home grid before the emitted ones arrive	
+app/src/tests.rs	the_home_grid_draws_full_rows_inside_the_width_and_the_caption_stays_one_line	test	bramley: the home grid draws full rows inside the width under one line of caption	
+app/src/tests.rs	clicking_a_home_cover_opens_that_albums_detail	test	bramley: clicking a home cover opens that album	
+app/src/tests.rs	covers_need_a_storefront_200_and_a_refusal_reads_as_sign_in	test	app: covers need a storefront 200, and a refusal reads as sign-in	
+app/src/tests.rs	a_storefront_403_that_clears_on_retry_is_not_a_sign_out	test	app: covers need a storefront 200, and a refusal reads as sign-in	
+app/src/tests.rs	a_storefront_403_that_persists_signs_out_within_the_deadline	test	app: covers need a storefront 200, and a refusal reads as sign-in	
+app/src/tests.rs	a_storefront_403_is_asked_at_most_three_times	test	app: covers need a storefront 200, and a refusal reads as sign-in	
+app/src/tests.rs	a_refused_chart_shows_apples_reason_without_the_token	test	app: a refused library shows Apple's reason without the token	
+app/src/tests.rs	bad_or_off_host_albums_are_skipped_without_their_urls	test	app: bad or off-host albums are skipped without their urls	
+app/src/tests.rs	an_oversized_or_redirected_cover_fails_alone	test	app: an oversized or redirected cover fails alone	
+app/src/tests.rs	losing_sign_in_mid_load_cancels_every_later_request	test	app: losing sign-in mid-load cancels every later request	
+app/src/tests.rs	a_failed_chart_is_retried_after_5_then_30_then_60_s_only_while_home_shows	test	app: a failed library is retried after 5, then 30, then 60 s, only while home shows	
+app/src/tests.rs	a_chart_retry_waits_out_retry_after_and_stops_on_a_403_or_sign_out	test	app: a retry waits out retry-after, and a 403, a sign-out or a rejected token ends it	
+app/src/tests.rs	a_zoom_change_refetches_covers_at_the_new_pixel_size	test	app: a zoom change fetches the covers again at the new size	
+app/src/tests.rs	a_sign_in_needed_snapshot_hides_the_covers_in_the_frame_it_arrives	test	core: a sign-in the player asks for hides the covers in the turn it arrives + bramley: signing out hides the covers in the frame it arrives	
+app/src/tests.rs	a_storefront_403_asks_for_sign_in_and_a_401_blames_the_developer_token	test	core: a refused storefront signs the user out and hides the covers + core: a rejected developer token is a banner that still offers sign-in, and fails a search	
+app/src/tests.rs	a_storefront_403_that_clears_on_retry_leaves_the_user_signed_in	test	core: a refused storefront that clears on retry leaves the user signed in	
+app/src/tests.rs	status_names_why_the_engine_asked_for_sign_in_or_failed_to_load	test	core: the status says why the player asked for sign-in or failed to load	
+app/src/tests.rs	a_rejected_developer_token_outranks_sign_in_needed_and_still_offers_sign_in	test	core: a rejected developer token is a banner that still offers sign-in, and fails a search + bramley: every banner offers sign in while signed out and none does while signed in	
+app/src/tests.rs	a_renewed_developer_token_clears_the_rejected_banner_on_either_renewal_path	test	core: a developer token renewed in the config or in the cache clears the banner	
+app/src/tests.rs	a_playback_error_other_than_sign_in_outranks_the_developer_banner	test	core: a rejected developer token is a banner that still offers sign-in, and fails a search	
+app/src/tests.rs	a_macos_play_failure_shows_plain_text_while_status_keeps_the_raw_reason	does not apply		macOS only: the text of a system player error
+app/src/tests.rs	ureq_wire_dumps_never_reach_the_log_at_any_level	does not apply		the filter is for the log lines of the Rust HTTP library; Blood does not use it and logs no request
+app/src/tests.rs	main_installs_a_logger_that_withholds_ureq_wire_dumps	does not apply		the filter is for the log lines of the Rust HTTP library; Blood does not use it and logs no request
+app/src/tests.rs	the_sign_in_page_needs_the_exact_host_and_the_nonce_and_carries_a_csp	test	app: the sign-in page needs the exact host and the nonce, and carries a CSP	
+app/src/tests.rs	the_token_is_taken_once_with_a_storage_wipe_and_a_refused_post_does_not_use_it_up	test	app: the token is taken once with a storage wipe, and a refused post does not use it up	
+app/src/tests.rs	a_cross_origin_text_plain_post_is_refused_and_preflights_get_405	test	app: a cross-origin text/plain post is refused, and preflights get 405	
+app/src/tests.rs	the_sign_in_server_stops_at_its_lifetime_even_for_an_open_connection_or_when_dropped	test	app: the sign-in server stops at its lifetime, even for an open connection, or when told to	
+app/src/tests.rs	a_dripping_client_cannot_hold_the_sign_in_server_past_its_budget	test	app: a dripping client cannot hold the sign-in server past its budget	
+app/src/tests.rs	the_browser_opens_an_owner_only_redirect_file_so_argv_never_holds_the_nonce	test	app: the browser gets an owner-only redirect file, so no argument holds the nonce	
+app/src/tests.rs	the_keyring_is_the_one_copy_and_an_import_deletes_the_file_only_once_read_back	test	desk: the keyring is the one copy and an import deletes the file only once read back	
+app/src/tests.rs	keyring_errors_are_errors_and_never_fall_back_to_a_file	test	desk: keyring errors are errors and never fall back to a file	
+app/src/tests.rs	without_a_secret_service_the_token_goes_to_an_owner_only_file_written_atomically	test	desk: without a Secret Service the token goes to an owner-only file	
+app/src/tests.rs	sign_out_clears_the_keyring_and_a_late_save_is_discarded	test	desk: sign-out clears the keyring and a late save is discarded	
+app/src/tests.rs	sign_in_revalidates_with_the_new_token_and_sign_out_shuts_down_and_forgets	test	core: signing in through the page keeps the token and signs in + core: sign-out answers only when the stored sign-in is gone	
+app/src/tests.rs	play_then_sign_out_in_one_frame_never_reaches_the_engine	test	core: play then sign-out before the next pass leaves nothing playing	
+app/src/tests.rs	a_token_post_in_flight_across_sign_out_is_refused_and_never_stored	test	app: a token post in flight across a sign-out is refused and never stored	
+app/src/tests.rs	until_the_startup_keyring_check_answers_play_is_refused_and_no_banner_flashes	test	core: until the startup check answers, play is refused and no banner shows	
+app/src/tests.rs	the_startup_keyring_check_records_why_it_left_the_user_signed_out	test	core: the startup check records why it left the user signed out	
+app/src/tests.rs	the_status_file_is_owner_only	test	core: the status file is owner-only and holds no names	
+app/src/tests.rs	the_status_file_never_holds_the_title_or_artist_but_now_still_answers_with_them	test	core: the status file is owner-only and holds no names	
+app/src/tests.rs	a_library_403_shows_sign_in_needed_like_the_covers_do	test	core: a refused library page signs the user out	
+app/src/tests.rs	cli_search_is_handed_to_the_api_worker_and_its_results_relayed	test	core: play, search and library commands are answered over the socket	
+app/src/tests.rs	cli_open_moves_the_window_like_a_click_and_scroll_is_refused_outside_a_list	test	core: open and scroll work like a click, and scroll is refused outside a list	
+app/src/tests.rs	the_app_retries_a_failed_home_chart_only_while_home_is_the_route	test	core: a failed home chart is asked for again only while Home shows	
+app/src/tests.rs	cli_library_playlists_runs_on_the_api_worker_and_relays_the_page	test	core: play, search and library commands are answered over the socket	
+app/src/tests.rs	a_search_past_its_deadline_is_not_applied_and_leaves_the_next_one_alone	test	core: a command or search that waits past its deadline is never applied	
+app/src/tests.rs	an_agent_request_raises_the_app_notice_and_only_dismissal_records_it	test	core: an agent's request raises the notice and only dismissing it records that	
+app/src/tests.rs	a_rejected_developer_token_fails_cli_search	test	core: a rejected developer token is a banner that still offers sign-in, and fails a search	
+app/src/tests.rs	cli_search_takes_the_user_token_from_the_keyring_and_refuses_without_one	test	core: a search without a stored sign-in is refused + app: the client's tokens come from the stores, a missing user token is signed out, and nothing prints them	
+app/src/tests.rs	a_cached_token_with_30_or_more_days_left_is_used_without_a_request	test	desk: a cached token with 30 or more days left is used without a request	
+app/src/tests.rs	under_30_days_one_fetch_replaces_the_cache_owner_only	test	desk: under 30 days one fetch replaces the cache, owner only	
+app/src/tests.rs	a_failed_renewal_uses_the_cache_and_warns_with_the_days_left	test	desk: a failed renewal uses the cache and warns with the days left	
+app/src/tests.rs	with_no_cache_a_failed_fetch_falls_back_to_the_config_file_and_then_errors_loudly	test	desk: with no cache a failed fetch falls back to the config file and then errors loudly	
+app/src/tests.rs	malformed_expired_oversize_or_redirected_tokens_leave_the_cache_untouched	test	desk: malformed, expired, oversize or redirected tokens leave the cache untouched	
+app/src/tests.rs	a_developer_token_401_on_covers_refetches_once_and_only_a_new_token_is_retried	test	app: a developer token 401 on covers refetches once, and only a new token is retried	
+app/src/tests.rs	no_developer_token_anywhere_is_a_banner_in_the_app	test	core: no developer token anywhere is a banner	
+app/src/tests.rs	a_failed_fetch_retries_after_its_backoff_and_keeps_the_real_cause_until_then	test	desk: a failed fetch retries after its backoff and keeps the real cause until then	
+app/src/tests.rs	a_401_refetch_happens_at_most_once_a_minute	test	desk: a 401 refetch happens at most once a minute	
+app/src/tests.rs	covers_wait_for_a_developer_token_that_arrives_after_a_failed_fetch	test	app: covers wait for a developer token that arrives after a failed fetch	
+app/src/tests.rs	a_cli_search_fills_the_search_view_but_an_agent_search_leaves_the_window_alone	test	core: a search from the command line opens the Search page and an agent's search does not	
+app/src/tests.rs	the_leak_sabotage_keeps_its_size_once_per_new_track_and_only_when_asked	test	bramley_sabotage: a leak lands on each new song and on nothing else	
+app/src/tests.rs	the_ballast_sabotage_touches_its_size_once_when_its_trigger_appears	test	bramley_sabotage: the ballast is read once, when its file holds a whole number	
+app/src/tests.rs	engine_counts_reach_their_own_status_keys	test	core: each command is acknowledged with its number, and status follows the player	
+app/src/tests.rs	an_art_request_on_a_pooled_socket_that_went_silent_is_retried_fresh_in_about_10_s	test	app: an art request on a pooled connection that went silent is sent again on a fresh one	
+app/src/tests.rs	an_art_cache_hit_makes_no_network_request_and_survives_a_restart	test	app: an art cache hit makes no request, survives a restart, and a corrupt entry is fetched again	
+app/src/tests.rs	a_corrupt_art_entry_is_refetched_not_trusted	test	app: an art cache hit makes no request, survives a restart, and a corrupt entry is fetched again	
+app/src/tests.rs	the_home_grid_fills_from_the_art_cache_on_a_second_open	test	app: the home grid fills from the art cache on a second open	
+app/src/tests.rs	sign_out_wipes_the_api_cache_and_keeps_the_art_cache	test	core: sign-out wipes the API cache and keeps the art cache	
+app/src/tests.rs	a_cached_grid_shows_before_the_ranking_answers_and_one_swap_replaces_it	test	app: a cached grid shows before the ranking answers, and one swap replaces it	
+app/src/tests.rs	an_unchanged_live_grid_swaps_nothing_and_a_cached_grid_makes_no_extra_requests	test	app: an unchanged live grid sends no second round and asks for nothing extra	
+app/src/tests.rs	another_accounts_cached_grid_is_never_shown	test	app: another account's cached grid is never shown	
+app/src/tests.rs	sign_out_wipes_the_cached_home_grid	test	core: sign-out wipes the kept Home grid	
+app/src/tests.rs	a_stale_cover_cannot_land_after_the_fresh_grid_took_over	test	app: a stale cover cannot land after the fresh grid took over	
+app/src/tests.rs	home_issues_its_independent_ranking_requests_at_once	test	app: home sends its independent ranking requests at once	
+app/src/tests.rs	native_credentials_come_from_musickit_and_never_touch_the_keyring_or_the_disk	does not apply		macOS only: sign-in through the system
+app/src/tests.rs	a_signed_out_native_account_loads_no_token_without_prompting	does not apply		macOS only: sign-in through the system
+app/src/tests.rs	the_native_sign_in_button_asks_macos_and_signs_the_app_in	does not apply		macOS only: sign-in through the system
+app/src/tests.rs	a_denied_native_sign_in_stays_signed_out_and_says_where_to_allow_it	does not apply		macOS only: sign-in through the system
+app/src/tests.rs	the_startup_check_reads_the_access_status_without_asking_for_tokens	does not apply		macOS only: sign-in through the system
+app/src/tests.rs	home_keys_walk_rows_reveal_restore_and_scroll_and_enter_opens_the_focused_cover_once	test	bramley: home keys walk rows, reveal, come back and open the ringed cover once	
+app/src/tests.rs	an_app_with_nothing_changing_requests_no_repaint_on_any_page	test	core: signed in with nothing changing no page asks for another turn + core: signed out, typing or resting never spins the wake schedule + bramley: an app with nothing changing asks for no frame on any page and a key wakes it	
+app/src/tests.rs	a_key_press_after_the_app_went_idle_wakes_it	test	bramley: an app with nothing changing asks for no frame on any page and a key wakes it	
+app/src/tests.rs	a_paused_player_idles_and_a_playing_one_keeps_its_one_second_tick	test	bramley: a paused player idles and a playing one ticks once a second + core: a playing song wakes the app each second, less often parked, and never hidden	
+app/src/tests.rs	a_command_the_engine_never_answers_is_released_by_a_timed_wake	test	core: a command the player never answers is released by a timed wake	
+app/src/tests.rs	a_hidden_window_asks_for_no_tick_while_playing_yet_its_logic_still_runs	test	core: a playing song wakes the app each second, less often parked, and never hidden	the core rule; the toolkit never says a window is hidden, see live.sh hide
+app/src/tests.rs	every_way_a_window_can_be_visible_or_unknown_keeps_the_playing_tick	test	core: a playing song wakes the app each second, less often parked, and never hidden	
+app/src/tests.rs	pace_returns_what_is_left_below_the_floor_and_nothing_otherwise	test	bramley: a pass that starts too soon after the last one waits out the floor	
+app/src/tests.rs	back_to_back_passes_wait_out_the_floor_except_the_first	test	bramley: a pass that starts too soon after the last one waits out the floor	
+app/src/tests.rs	the_status_names_the_source_lines_that_asked_for_each_pass	test	bramley: causes are counted by name and the list stops growing	Blood names the cause, not a source line
+app/src/tests.rs	only_a_window_with_a_sliver_on_every_display_counts_as_parked	test	player: only a window with a sliver on every display counts as parked	
+app/src/tests.rs	a_parked_window_asks_only_for_the_slow_wake_while_playing_yet_its_logic_still_runs	test	core: a playing song wakes the app each second, less often parked, and never hidden	
+app/src/tests.rs	a_window_on_a_display_keeps_the_playing_tick_and_leaving_the_parked_spot_repaints_at_once	test	core: a playing song wakes the app each second, less often parked, and never hidden	
+app/src/tests.rs	a_window_on_a_display_gets_every_engine_wake_at_once	test	player: a window on a display gets every engine wake at once	
+app/src/tests.rs	a_parked_window_never_gets_more_than_one_slow_engine_wake_however_often_the_engine_calls	test	player: a parked window never gets more than one slow engine wake however often the engine calls	
+app/src/tests.rs	a_parked_and_hidden_window_keeps_the_plain_engine_wake	does not apply		parking needs the list of displays, which Rust leaves empty on Linux, so a window is never parked there
+app/src/tests.rs	a_parked_paused_player_still_gets_a_slow_wake_for_playback_resumed_elsewhere	test	core: a playing song wakes the app each second, less often parked, and never hidden	
+app/src/tests.rs	the_window_rect_is_scaled_by_the_zoom_factor_before_it_meets_the_displays	does not apply		parking needs the list of displays, which Rust leaves empty on Linux, so a window is never parked there
+app/src/tests.rs	a_status_request_is_answered_from_the_current_snapshot_while_parked	does not apply		parking needs the list of displays, which Rust leaves empty on Linux, so a window is never parked there
+app/src/tests.rs	a_window_becoming_visible_again_repaints_at_once	test	core: a playing song wakes the app each second, less often parked, and never hidden	the core rule; the toolkit never says a window is hidden, see live.sh hide
+app/src/tests.rs	a_failed_home_chart_wakes_the_app_for_its_retry_only_while_home_shows	test	core: a failed home chart wakes the app only while Home shows	
+app/src/tests.rs	a_page_opened_while_idle_is_fetched_without_another_event	test	core: typing and an open album reach the API once signed in	
+app/src/tests.rs	the_status_file_gets_one_trailing_write_within_a_second_of_the_last_frame_and_then_rests	test	core: the status file gets one trailing write and then rests	
+app/src/tests.rs	a_failed_page_names_the_end_of_its_backoff_on_every_frame	test	core: a failed page names the end of its wait on every turn	
+app/src/theme/tests.rs	a_dark_theme_maps_each_colors_toml_role_to_its_surface	test	bramley: a dark theme maps each colors.toml role to its surface	
+app/src/theme/tests.rs	a_light_theme_reads_as_light_and_keeps_its_own_surfaces	test	bramley: a light theme reads as light and keeps its own surfaces	
+app/src/theme/tests.rs	colors_toml_that_is_not_strictly_key_equals_quoted_value_is_refused	test	bramley: colors.toml that is not strictly key equals quoted value is refused	
+app/src/theme/tests.rs	colors_toml_with_comments_blank_lines_crlf_and_other_keys_still_parses	test	bramley: colors.toml with comments, blank lines, crlf and other keys still parses	
+app/src/theme/tests.rs	every_stock_omarchy_theme_meets_the_contrast_floors	test	bramley: every stock omarchy theme meets the contrast floors	
+app/src/theme/tests.rs	stock_egui_weak_text_alone_misses_three_to_one_which_is_why_it_is_set_explicitly	test	bramley: stock weak text alone misses three to one, which is why it is set explicitly	
+app/src/theme/tests.rs	the_state_directory_comes_from_xdg_state_home_else_home	test	bramley: the state directory comes from XDG_STATE_HOME else HOME	
+app/src/theme/tests.rs	the_default_theme_follows_omarchy_and_a_missing_or_broken_file_means_plain	test	bramley: the default theme follows omarchy and a missing or broken file means plain	
+app/src/theme/tests.rs	a_changed_colors_toml_is_picked_up_on_the_next_poll_and_not_before	test	bramley: a changed colors.toml is picked up on the next poll and not before	
+app/src/theme/tests.rs	a_changed_colors_toml_wakes_the_app_between_polls_and_an_unchanged_one_never_does	test	bramley: an unchanged colors.toml never asks for a new frame	no watcher thread: the window loop reads the file once a second and draws only on a change
+app/src/theme/tests.rs	only_a_shown_omarchy_look_waits_out_the_grace_for_a_missing_file	test	bramley: only a shown omarchy look waits out the grace for a missing file	
+app/src/theme/tests.rs	the_directory_missing_during_the_swap_keeps_the_theme_and_only_a_long_absence_drops_it	test	bramley: the directory missing during the swap keeps the theme and only a long absence drops it	
+app/src/theme/tests.rs	a_file_that_turns_malformed_falls_back_and_comes_back_when_fixed	test	bramley: a file that turns malformed falls back and comes back when fixed	
+app/src/theme/tests.rs	an_explicit_choice_beats_the_omarchy_file	test	bramley: an explicit choice beats the omarchy file	
+app/src/theme/tests.rs	the_dev_theme_flag_takes_omarchy_system_dark_and_light_only	test	bramley: the dev theme flag takes omarchy, system, dark and light only	
+app/src/theme/tests.rs	ui_code_takes_colours_from_the_palette_and_never_names_one	test	bramley: drawing code takes colours from the palette and never names one	
+app/src/theme/tests.rs	the_playing_queue_row_is_drawn_in_the_selection_text_colour_on_every_theme	test	bramley: the playing queue row uses the selection colours on every theme	
+app/src/ui/detail/tests.rs	queue_places_count_only_what_musickit_keeps_and_totals_wait_for_every_page	test	core: queue places count only what MusicKit keeps, and totals wait for every page	
+app/src/ui/detail/tests.rs	a_click_plays_its_queue_place_and_past_musickits_first_page_a_window_of_songs	test	core: a click plays its queue place, and past MusicKit's first page a window of songs	
+app/src/ui/detail/tests.rs	clicking_a_row_play_or_shuffle_sends_that_action	test	bramley: an album page shows its cover, totals, buttons and tracks	
+app/src/ui/detail/tests.rs	opening_fetches_once_pages_the_rest_and_drops_replies_for_another_album	test	core: opening fetches once, pages the rest and drops replies for another album	
+app/src/ui/detail/tests.rs	a_silent_or_failed_fetch_ends_in_an_error_not_a_spinner	test	core: a silent or failed fetch ends in an error, not a spinner	
+app/src/ui/detail/tests.rs	signed_out_nothing_is_fetched_and_an_open_album_drops_its_tracks_and_art	test	core: signed out nothing is fetched, and an open album drops its tracks and art	
+app/src/ui/detail/tests.rs	a_fresh_album_replaces_the_stale_one_and_only_the_first_fetch_revalidates	test	core: a fresh album replaces the stale one, and only the first fetch revalidates	
+app/src/ui/detail/tests.rs	a_403_on_revalidating_an_album_reopens_it_live	test	core: a 403 on revalidating an album reopens it live	
+app/src/ui/detail/tests.rs	a_narrow_header_stacks_the_cover_above_the_title_and_wraps_the_buttons_inside_the_window	test	bramley: a narrow header stacks the cover above the title with its buttons inside the window	
+app/src/ui/detail/tests.rs	down_arrows_focus_track_rows_and_play_nothing	test	bramley: down arrows ring album tracks and play nothing	
+app/src/ui/detail/tests.rs	the_cursor_skips_disabled_rows_so_focus_always_lands_on_a_playable_one	test	bramley: the cursor skips tracks that cannot play	
+app/src/ui/detail/tests.rs	a_second_album_walks_from_its_own_first_row_not_the_first_ones_place	test	bramley: a second album walks from its own first row	
+app/src/ui/library/tests.rs	songs_page_in_as_the_list_nears_its_end_and_250_items_give_250_rows	test	core: songs page in as the list nears its end, and 250 items give 250 rows	
+app/src/ui/library/tests.rs	only_the_visible_rows_are_built	test	bramley: five thousand songs build only the rows on screen	
+app/src/ui/library/tests.rs	the_art_cache_evicts_the_least_recently_used_texture_and_frees_it	test	core: the art cache evicts the least recently used picture and hands back its handle	
+app/src/ui/library/tests.rs	covers_on_screen_are_never_evicted_so_135_visible_settle_without_refetching	test	core: covers on screen are never evicted, so 135 visible settle without refetching	
+app/src/ui/library/tests.rs	a_failing_cover_is_not_fetched_again_until_its_retry_time	test	core: a failing cover is not asked for again until its retry time	
+app/src/ui/library/tests.rs	signing_out_drops_the_art_and_a_cover_landing_afterwards_is_never_uploaded	test	bramley: a cover asked for before signing out never lands after it	
+app/src/ui/library/tests.rs	an_error_waits_the_retry_and_a_403_stops_paging_until_signed_out	test	core: an error waits the retry, and a 403 stops paging until signed out	
+app/src/ui/library/tests.rs	opening_another_playlist_starts_its_tracks_afresh	test	core: opening another playlist starts its tracks afresh	
+app/src/ui/library/tests.rs	opening_a_library_album_reads_its_tracks_from_the_library	test	core: opening a library album reads its tracks from the library	
+app/src/ui/library/tests.rs	clicking_a_track_plays_the_playlist_from_that_track	test	core: clicking a track plays the playlist from that track	
+app/src/ui/library/tests.rs	an_artist_reads_its_albums_then_each_albums_tracks_in_turn_and_starts_afresh_per_artist	test	core: an artist reads its albums, then each album's tracks in turn, and starts afresh per artist	
+app/src/ui/library/tests.rs	artists_are_built_only_where_visible_as_names_without_art	test	bramley: artists are built only where visible, as names without art	
+app/src/ui/library/tests.rs	an_artist_opens_its_view_and_its_songs_and_albums_play_in_context	test	core: an artist opens its view, and its songs and albums play in context	
+app/src/ui/library/tests.rs	signing_out_clears_the_artists_and_a_403_on_an_artist_asks_for_sign_in	test	core: signing out clears the artists, and a 403 on an artist asks for sign-in	
+app/src/ui/library/tests.rs	a_library_403_that_clears_on_retry_is_not_a_sign_out	test	core: a library 403 that clears on retry is not a sign-out	
+app/src/ui/library/tests.rs	a_failing_albums_call_is_not_retried_once_the_artist_view_is_left	test	core: a failing albums call is not retried once the artist view is left	
+app/src/ui/library/tests.rs	an_unreadable_album_is_skipped_and_counted_while_a_network_error_is_retried	test	core: an unreadable album is skipped and counted, while a network error is retried	
+app/src/ui/library/tests.rs	a_drawn_want_asks_for_a_frame_and_each_pending_page_names_its_deadline	test	core: a drawn want asks for a turn, and each pending page names its deadline	
+app/src/ui/library/tests.rs	a_rate_limit_waits_its_retry_after_but_never_less_than_the_retry	test	core: a rate limit waits its retry-after but never less than the retry	
+app/src/ui/library/tests.rs	rows_built_counts_both_artist_views_in_the_frame	test	core: rows built counts both artist views in one turn	
+app/src/ui/library/tests.rs	songs_queue_from_the_click_onwards_and_albums_play_whole	test	core: songs queue from the click onwards and albums play whole	
+app/src/ui/library/tests.rs	a_native_queue_swaps_in_the_catalog_id_only_for_a_rows_that_carry_one	does not apply		macOS only: catalog ids for the system queue
+app/src/ui/library/tests.rs	a_native_window_clicked_deep_in_an_a_playlist_still_tops_up_in_list_order	does not apply		macOS only: catalog ids for the system queue
+app/src/ui/library/tests.rs	signed_out_sends_nothing_clears_the_library_and_drops_late_replies	test	core: signed out sends nothing, clears the library and drops late replies	
+app/src/ui/library/tests.rs	library_status_and_source_carry_no_names_or_log_calls	test	core: library status and source carry no names or log calls	
+app/src/ui/library/tests.rs	a_songs_window_tops_up_16_at_a_time_near_its_end_up_to_a_hard_cap	test	core: a songs window tops up 16 at a time near its end, up to a hard cap	
+app/src/ui/library/tests.rs	a_top_up_that_never_lands_is_resent_with_backoff_then_given_up_with_a_notice	test	core: a top-up that never lands is resent with backoff, then given up with a notice	
+app/src/ui/library/tests.rs	only_the_queue_the_user_started_from_the_list_is_topped_up	test	core: only the queue the user started from the list is topped up	
+app/src/ui/library/tests.rs	a_window_stops_following_a_playlist_that_was_replaced	test	core: a window stops following a playlist that was replaced	
+app/src/ui/library/tests.rs	scroll_end_pages_in_the_whole_list_then_lets_go_and_top_and_a_wheel_end_it	test	bramley: scroll end pages in the whole list, rings its last row and lets go, and a wheel lets go too	
+app/src/ui/library/tests.rs	a_pinned_scroll_end_repaints_only_while_a_page_can_be_sent	test	core: a pinned scroll to the end pages in the whole list, then lets go + core: a failed page while pinned to the end waits its backoff	
+app/src/ui/library/tests.rs	the_sidebar_nests_playlists_under_the_playlists_link_after_albums_and_songs	test	bramley: hundreds of playlists stay above the footer, scroll, and open + bramley: nav items and player controls carry accessible labels	
+app/src/ui/library/tests.rs	the_chevron_folds_and_unfolds_the_playlists_and_the_link_still_opens_the_page	test	bramley: the chevron folds and unfolds the playlists and the link still opens the page	
+app/src/ui/library/tests.rs	hundreds_of_playlists_still_leave_albums_songs_and_sign_out_on_screen	test	bramley: hundreds of playlists stay above the footer, scroll, and open	
+app/src/ui/library/tests.rs	the_footer_stays_below_the_playlist_rows_and_a_sliver_of_list_is_never_drawn_over_it	test	bramley: hundreds of playlists stay above the footer, scroll, and open	
+app/src/ui/library/tests.rs	typing_a_letter_or_a_prefix_jumps_to_the_first_matching_artist	test	core: typing a letter or a prefix jumps to the first matching artist	
+app/src/ui/library/tests.rs	typing_ignores_punctuation_and_spaces_in_the_names_it_matches	test	core: typing ignores punctuation, spaces and case in the names it matches	
+app/src/ui/library/tests.rs	j_moves_and_a_started_prefix_still_jumps	test	bramley: typing a prefix jumps, a bare j moves, and a started prefix takes every letter	
+app/src/ui/library/tests.rs	right_past_the_last_column_enters_the_strip_and_enter_jumps	test	bramley: right past the last column enters the strip, enter jumps, and left or escape leaves it	
+app/src/ui/library/tests.rs	left_and_escape_leave_the_strip	test	bramley: right past the last column enters the strip, enter jumps, and left or escape leaves it	
+app/src/ui/library/tests.rs	up_down_j_k_walk_the_strip_clamped_enter_jumps_and_a_jump_ends_the_prefix	test	bramley: j, k and the arrows walk the strip clamped at both ends + core: a strip jump goes to its letter and ends the prefix	
+app/src/ui/library/tests.rs	tab_out_of_the_strip_leaves_it_and_the_ring_does_not_come_back	test	bramley: right past the last column enters the strip, enter jumps, and left or escape leaves it	
+app/src/ui/library/tests.rs	the_cursor_lands_on_the_true_last_row_once_a_pinned_scroll_end_has_paged_in	test	bramley: scroll end pages in the whole list, rings its last row and lets go, and a wheel lets go too	
+app/src/ui/library/tests.rs	the_index_strip_jumps_to_a_letter	test	bramley: the strip jumps to a letter by click	
+app/src/ui/library/tests.rs	typing_is_left_alone_for_space_shortcuts_the_search_box_and_other_lists	test	core: typing is left alone for space and for lists that do not jump + bramley: no bound key fires while a text field has focus + bramley: typing on albums jumps the grid and typing on songs does nothing	
+app/src/ui/library/tests.rs	a_letter_not_loaded_yet_pages_on_until_it_arrives_then_stops_when_the_list_ends	test	core: a letter not loaded yet pages on until it arrives, then stops when the list ends	
+app/src/ui/library/tests.rs	a_catalog_artist_lists_its_albums_from_the_catalog_and_an_album_opens_its_view	test	core: a catalog artist lists its albums from the catalog, and an album opens its view	
+app/src/ui/library/tests.rs	typing_on_albums_jumps_the_grid_to_the_row_of_the_first_match	test	bramley: typing on albums jumps the grid and typing on songs does nothing	
+app/src/ui/library/tests.rs	a_changed_first_page_replaces_the_stale_one_in_place_and_an_old_session_is_ignored	test	core: a changed first page replaces the stale one in place, and an old session's is ignored	
+app/src/ui/library/tests.rs	a_403_on_revalidation_reloads_the_list_live_and_the_403_rules_end_in_sign_out	test	core: a 403 on revalidation reloads the list live, and the 403 rules end in sign-out	
+app/src/ui/library/tests.rs	warm_asks_for_the_urls_and_sizes_the_library_view_asks_for	test	core: only Apple's art host is asked, and at the pixels the row needs + app: warm's art is found under the app's own key without another request	
+app/src/ui/library/tests.rs	the_a_to_z_strip_fits_any_height_keeping_a_and_z_and_thinning_to_fewer_letters	test	core: the A to Z strip fits any height, keeping A and Z and thinning to fewer letters	
+app/src/ui/library/tests.rs	a_letter_the_thin_strip_hides_still_jumps_through_its_neighbour_and_by_typing	test	core: a letter the thin strip hides still jumps through its neighbour and by typing	
+app/src/ui/library/tests.rs	thirty_downs_build_focus_and_announce_row_thirty	test	bramley: enter plays the ringed song and nothing else moves the player	
+app/src/ui/library/tests.rs	the_ringed_row_and_its_ring_are_fully_inside_the_view_after_every_move	test	bramley: home, end and page keys move by list and viewport with the whole ring in view	
+app/src/ui/library/tests.rs	home_end_and_page_keys_move_by_list_and_viewport	test	bramley: home, end and page keys move by list and viewport with the whole ring in view	
+app/src/ui/library/tests.rs	moving_focus_never_emits_an_action	test	bramley: home, end and page keys move by list and viewport with the whole ring in view	
+app/src/ui/library/tests.rs	enter_on_albums_plays_the_focused_album_and_a_repeated_enter_plays_nothing	test	bramley: enter on albums plays the ringed album once and a held enter plays nothing	
+app/src/ui/library/tests.rs	tab_reaches_the_artist_songs_list_and_down_then_moves_it	test	bramley: an artist page names the artist, counts the albums it could not read and lists albums then songs	
+app/src/ui/tests.rs	navigation_pushes_the_route_left_and_back_returns_to_it	test	core: navigation pushes the route left and back returns to it	
+app/src/ui/tests.rs	artist_routes_parse_and_their_title_never_names_the_artist	test	core: artist routes parse and their title never names the artist	
+app/src/ui/tests.rs	the_back_stack_keeps_only_the_latest_routes	test	core: the back stack keeps only the latest routes	
+app/src/ui/tests.rs	a_scroll_waits_in_the_shell_until_a_route_change_or_back_drops_it	test	core: a scroll waits in the shell until a route change or back drops it	
+app/src/ui/tests.rs	the_queue_toggles_and_focus_search_opens_search_wanting_focus	test	core: the queue toggles and focus search opens search wanting focus	
+app/src/ui/tests.rs	space_toggles_play_only_when_no_text_field_has_focus	test	bramley: space toggles play only when no text field has focus	
+app/src/ui/tests.rs	the_artists_list_neither_swallows_space_nor_command_l_nor_types_for_them	test	bramley: the artists list takes neither space nor ctrl l as typing	
+app/src/ui/tests.rs	holding_space_toggles_once_and_swallows_the_repeats	test	bramley: holding space toggles once and swallows the repeats	
+app/src/ui/tests.rs	command_l_focuses_search_even_while_typing	test	bramley: control L focuses search even while typing	
+app/src/ui/tests.rs	the_player_bar_has_no_volume_slider_because_the_system_player_has_no_volume	does not apply		macOS only: the system player has no volume
+app/src/ui/tests.rs	a_volume_set_from_the_cli_shows_on_the_slider_in_the_app	test	bramley: a volume set elsewhere shows on the slider	
+app/src/ui/tests.rs	the_app_applies_command_l_after_the_frame_and_focuses_the_field_next_frame	test	bramley: escape unwinds the field, the help, the overlay and then goes back	
+app/src/ui/tests.rs	nav_items_and_player_controls_carry_accessible_labels	test	bramley: nav items and player controls carry accessible labels	
+app/src/ui/tests.rs	typing_then_enter_reaches_the_api_worker_only_when_signed_in	test	core: typing and an open album reach the API once signed in + core: signed out, typing or resting never spins the wake schedule	
+app/src/ui/tests.rs	an_open_album_reaches_the_api_worker_only_when_signed_in	test	core: typing and an open album reach the API once signed in + core: signed out, typing or resting never spins the wake schedule	
+app/src/ui/tests.rs	typing_while_signed_out_never_spins_the_repaint_loop	test	core: signed out, typing or resting never spins the wake schedule	
+app/src/ui/tests.rs	three_keystrokes_within_300ms_send_one_trimmed_search_after_the_debounce	test	core: three keystrokes within 300 ms send one trimmed search after the debounce	
+app/src/ui/tests.rs	a_superseded_reply_is_never_shown_whichever_order_they_land	test	core: a superseded reply is never shown, whichever order they land	
+app/src/ui/tests.rs	results_group_artists_songs_albums_playlists_in_order	test	core: results group artists, songs, albums and playlists in order	
+app/src/ui/tests.rs	a_song_click_plays_it_and_albums_playlists_and_artists_navigate	test	bramley: a song result plays and the other results open their page	
+app/src/ui/tests.rs	art_stays_while_shown_and_is_dropped_when_results_are_replaced	test	core: art stays while shown and is dropped when the results are replaced	
+app/src/ui/tests.rs	art_is_fetched_only_for_visible_rows_of_the_current_results	test	core: art is fetched only for the rows drawn of the current results	
+app/src/ui/tests.rs	the_dev_search_hook_waits_for_sign_in	test	bramley_dev: the first pass opens the asked view, and the search waits for the sign-in	
+app/src/ui/tests.rs	signed_out_never_searches_and_clears_what_was_shown	test	core: signed out never searches and clears what was shown + bramley: nothing from the library, search or an open album is drawn in the frame signing out arrives	
+app/src/ui/tests.rs	a_search_that_never_answers_times_out_instead_of_loading_forever	test	core: a search that never answers times out instead of loading forever	
+app/src/ui/tests.rs	a_cli_search_never_outlives_the_deadline_its_client_was_given	test	core: a command-line search never outlives the deadline its client was given	
+app/src/ui/tests.rs	a_failed_search_shows_neither_the_term_nor_the_wire_detail	test	core: a failed search shows neither the term nor the wire detail + bramley: a search says when it is running, finds nothing or fails, without the term	
+app/src/ui/tests.rs	the_results_column_keeps_the_full_width_whatever_the_names	test	bramley: result rows all have the full width whatever their names	
+app/src/ui/tests.rs	an_empty_search_shows_recently_played_albums_fetched_once_and_hides_them_while_typing	test	core: an empty search shows recently played albums, fetched once, and hides them while typing	
+app/src/ui/tests.rs	a_failed_recent_fetch_is_not_retried_until_signing_in_again	test	core: a failed recent fetch is not retried until signing in again	
+app/src/ui/tests.rs	result_rows_are_labelled_buttons	test	bramley: results are grouped as artists, songs, albums and playlists, and each row says what it does	
+app/src/ui/tests.rs	a_queue_row_jumps_to_its_absolute_index_and_the_current_row_does_nothing	test	bramley: a queue row jumps to its absolute index and the current row does nothing	
+app/src/ui/tests.rs	shuffle_and_repeat_sit_at_the_right_end_beside_the_queue	test	bramley: shuffle and repeat sit at the right end beside the queue and volume sits before them	
+app/src/ui/tests.rs	the_volume_slider_sits_between_position_and_shuffle_and_shows_the_current_volume	test	bramley: shuffle and repeat sit at the right end beside the queue and volume sits before them + bramley: resting on the volume shows its percentage after half a second and leaving takes it away	
+app/src/ui/tests.rs	dragging_the_volume_slider_sends_the_value_at_most_ten_times_a_second_and_the_final_one_on_release	test	bramley: dragging the volume slider sends at most ten values a second and the final one on release	
+app/src/ui/tests.rs	the_shuffle_and_repeat_buttons_ask_for_the_next_mode_and_do_nothing_before_a_play	test	bramley: the shuffle and repeat buttons ask for the next mode and do nothing before a play	
+app/src/ui/tests.rs	a_long_title_and_artist_stay_one_line_each_and_show_in_full_on_hover	test	bramley: a long title and artist stay one line each inside their column + bramley: a long title, artist or album name shows in full on hover and a short one shows nothing	
+app/src/ui/tests.rs	the_footer_says_signed_in_above_sign_out_and_says_nothing_when_signed_out	test	bramley: the footer says signed in above sign out and says nothing when signed out	
+app/src/ui/tests.rs	the_player_bar_keeps_every_control_apart_and_on_screen_from_phone_to_desktop_widths	test	bramley: the player bar keeps every control apart and on screen from phone to desktop widths	
+app/src/ui/tests.rs	below_the_compact_width_the_bar_puts_title_and_queue_above_the_transport	test	bramley: below the compact width the bar puts title and queue above the transport	
+app/src/ui/tests.rs	a_narrow_bar_folds_the_volume_into_an_icon_that_opens_a_slider_popup	test	bramley: a narrow bar folds the volume into an icon that opens a slider popup	
+app/src/ui/tests.rs	no_bar_width_shows_any_volume_control_on_macos	does not apply		macOS only: the system player has no volume
+app/src/ui/tests.rs	an_open_queue_never_leaves_the_content_under_320_it_overlays_instead	test	bramley: an open queue never leaves the content under 336 points, it overlays instead	
+app/src/ui/tests.rs	the_compact_sidebar_is_a_drawer_that_opens_from_the_menu_and_closes_on_navigation	test	bramley: the compact sidebar is a drawer that opens from the menu and closes on navigation	
+app/src/ui/tests.rs	the_drawer_state_toggles_and_any_route_change_closes_it	test	core: the drawer toggles and any route change closes it	
+app/src/ui/tests.rs	no_route_has_overlapping_controls_at_the_minimum_phone_and_small_desktop_sizes	test	bramley: no route has overlapping controls at the minimum, phone and small desktop sizes	
+app/src/ui/tests.rs	tab_and_arrows_never_reach_egui_focus_outside_a_text_field	test	bramley: outside a text field every key is swallowed so the toolkit never acts on one	
+app/src/ui/tests.rs	every_bound_key_typed_into_search_fires_nothing	test	bramley: no bound key fires while a text field has focus	
+app/src/ui/tests.rs	a_focused_slider_or_an_open_popup_keeps_arrows_and_escape_and_taking_is_idempotent	test	bramley: a focused slider or an open popup keeps arrows and escape	
+app/src/ui/tests.rs	down_arrows_focus_queue_rows_and_play_nothing	test	bramley: down arrows ring queue rows and play nothing and enter plays the ringed one	
+app/src/ui/tests.rs	the_queue_ring_stays_on_its_entry_as_the_queue_advances	test	bramley: the queue ring stays on its entry as the queue advances	
+app/src/ui/tests.rs	the_sidebar_and_player_bar_walk_with_j_k_h_l_and_the_bar_is_entered_on_its_first_control	test	bramley: the sidebar and player bar walk with j k h l and the bar is entered on its first control	
+app/src/ui/tests.rs	a_focused_slider_keeps_its_arrows_but_lets_letters_and_help_through	test	bramley: a focused slider keeps its arrows but lets letters and help through	
+app/src/ui/tests.rs	the_focus_ring_floats_outside_the_cover_by_a_gap	test	bramley: the focus ring floats outside the cover by a gap	
+app/src/ui/tests.rs	tab_cycles_regions_skipping_a_closed_queue	test	bramley: tab cycles regions, skipping a closed queue and a hidden sidebar	
+app/src/ui/tests.rs	esc_unwinds_field_help_overlay_then_back	test	bramley: escape unwinds the field, the help, the overlay and then goes back	
+app/src/ui/tests.rs	every_back_key_pops_but_backspace_types_in_search	test	bramley: every back key goes back but backspace deletes in search	
+app/src/ui/tests.rs	enter_in_content_never_dismisses_the_agent_notice	test	bramley: enter in the content never dismisses the agent notice	
+app/src/ui/tests.rs	transport_help_matches_the_player_bar_labels	test	bramley: the help names the player bar's own controls	
+app/src/ui/tests.rs	space_help_names_the_player_bars_play_and_pause_buttons	test	bramley: the help names the player bar's own controls	
+app/src/ui/tests.rs	shift_enter_queues_once_and_plays_nothing	test	bramley: shift enter plays the focused song next, control enter queues it and holding does it once	
+app/src/ui/tests.rs	typing_transport_characters_into_search_changes_only_the_text	test	bramley: slash focuses search with an empty query and typed shortcuts change only the text	
+app/src/ui/tests.rs	every_bound_chord_is_taken_and_a_do_chord_queues_its_own_action	test	bramley: every bound chord is taken and a do chord queues its own action	
+app/src/ui/tests.rs	angle_brackets_arrive_as_key_plus_text_and_a_repeat_does_nothing	test	bramley: angle brackets skip tracks and a repeat does nothing	
+app/src/ui/tests.rs	holding_greater_than_or_command_right_skips_once_as_egui_winit_reports_it	test	bramley: holding control right skips once	
+app/src/ui/tests.rs	equals_and_minus_are_taken_as_text_so_every_layout_gets_them	test	bramley: equals and minus are taken as text so every layout gets them	
+app/src/ui/tests.rs	every_vim_letter_pushes_its_steps_and_is_swallowed	test	bramley: every vim letter pushes its steps and is swallowed	
+app/src/ui/tests.rs	slash_focuses_search_with_an_empty_query	test	bramley: slash focuses search with an empty query and typed shortcuts change only the text	
+app/src/ui/tests.rs	g_scrolls_to_the_end_on_list_routes_only	test	bramley: g scrolls to the end on list routes only	
+app/src/ui/tests.rs	every_binding_has_one_help_row	test	bramley: every binding has a help line with its keys	
+app/src/ui/tests.rs	question_mark_toggles_help_and_escape_closes_it_first	test	bramley: an open help swallows enter, space and control L and only escape or a question mark closes it	
+app/src/ui/tests.rs	a_question_mark_typed_into_search_is_text_and_opens_no_help	test	bramley: slash focuses search with an empty query and typed shortcuts change only the text	
+app/src/ui/tests.rs	an_open_help_swallows_enter_and_keeps_escape_off_the_strip	test	bramley: an open help swallows enter, space and control L and only escape or a question mark closes it	
+app/src/ui/tests.rs	an_open_help_swallows_space_and_command_l_so_nothing_behind_it_fires	test	bramley: an open help scrolls in a short window and leaves what is behind it alone	
+app/src/ui/tests.rs	page_down_scrolls_an_open_help_in_a_short_window	test	bramley: an open help scrolls in a short window and leaves what is behind it alone	
+app/src/warm/tests.rs	warm_exits_at_once_and_does_nothing_when_the_apps_slot_is_held	test	app: warm exits zero with a counts-only line and does nothing while the app's slot is held	
+app/src/warm/tests.rs	probing_for_the_app_never_takes_the_slot_from_a_starting_app	test	app: probing for the app never takes the slot from a starting app	
+app/src/warm/tests.rs	an_app_start_during_warm_makes_the_limiter_stop_within_seconds	test	app: an app start during warm stops the limiter at its next request	
+app/src/warm/tests.rs	two_warms_cannot_overlap	test	app: two warms cannot overlap	
+app/src/warm/tests.rs	with_no_token_warm_does_nothing	test	app: with no token, or a locked keyring, warm does nothing	
+app/src/warm/tests.rs	the_recorded_scale_sizes_the_covers_the_way_the_ui_does	test	app: the recorded scale sizes the covers the way the UI does	
+app/src/warm/tests.rs	warms_art_is_found_under_the_apps_own_key_without_another_request	test	app: warm's art is found under the app's own key without another request	
+app/src/warm/tests.rs	art_counts_against_the_budget_and_stops_at_it	test	app: art counts against the budget and stops at it	
+app/src/warm/tests.rs	a_429_5xx_401_or_403_from_the_art_cdn_stops_the_run_and_stores_nothing	test	app: a 429, 5xx, 401 or 403 from the art CDN stops the run and stores nothing	
+app/src/warm/tests.rs	art_outside_the_apple_cdn_is_never_requested	test	app: art outside the Apple CDN is never requested	
+app/src/warm/tests.rs	an_art_transport_retry_spends_the_budget_too	test	app: an art transport retry spends the budget too	
+app/src/warm/tests.rs	a_refusal_pauses_every_run_until_the_app_has_started_again	test	app: a refusal pauses every run until the app has started again	
+app/src/warm/tests.rs	a_429_or_5xx_backs_off_from_5_minutes_to_an_hour_and_a_clean_run_clears_it	test	app: a 429 or 5xx backs off from 5 minutes to an hour, and a clean run clears it	
+app/src/warm/tests.rs	a_paused_run_makes_no_request_and_a_signed_in_user_is_not_signed_out	test	app: a paused run makes no request, and a signed-in user is not signed out	
+app/src/warm/tests.rs	a_locked_or_unanswered_keyring_counts_as_locked_and_only_no_service_at_all_does_not	test	desk: a locked keyring whose prompt is dismissed is an error, never a file + desk: a keyring or a bus that stops answering is an error within the wait + desk: without a Secret Service on the bus, or without a bus, the file is used	
+app/tests/mcp_stdio.rs	bramley_mcp_speaks_stdio_discloses_and_opens_no_network_socket	live	out: bramley mcp lists its tools, says what leaves and opens no network socket	
+app/tests/version.rs	version_flag_prints_the_crate_version_without_a_session	live	out: --version	
+app/tests/warm.rs	bramley_warm_exits_zero_with_a_counts_only_line_and_touches_nothing_while_the_app_runs	test	app: warm exits zero with a counts-only line and does nothing while the app's slot is held	
+app/tests/warm.rs	bramley_warm_takes_no_arguments_and_says_so	test	app: warm takes no arguments and says so	
+engine/src/cdm.rs	a_host_callback_from_a_foreign_thread_aborts_debug_builds	test	drm: a CDM callback on a foreign thread stops the process	
+engine/src/tests/audio.rs	flush_and_cork_never_wait_on_a_stalled_server	test	drm: flush, pause and write never wait on a stalled server	
+engine/src/tests/audio.rs	drain_completes_on_the_server_ack_and_a_flush_cancels_it	test	drm: a drain is acknowledged by the server, reports the clock, and a flush cancels it	
+engine/src/tests/audio.rs	a_lost_connection_marks_the_sink_failed	test	drm: a lost server fails the output	
+engine/src/tests/audio.rs	dropping_a_corked_sink_closes_its_connection	test	drm: stopping a paused output closes its connection	
+engine/src/tests/audio.rs	a_named_sink_the_server_does_not_have_fails_before_any_stream_exists	test	drm: a named sink the server does not have fails, and no stream reaches another sink	
+engine/src/tests/audio.rs	an_underflow_the_server_sends_is_counted_and_is_not_a_failure	test	drm: running dry is counted as an underflow and is not a failure	
+engine/src/tests/buffer.rs	remove_drops_frames_and_their_bytes	test	engine: remove drops frames and their bytes	
+engine/src/tests/buffer.rs	remove_with_an_inverted_range_is_a_no_op	test	engine: remove with an inverted range is a no-op	
+engine/src/tests/buffer.rs	reappending_the_same_range_replaces_frames_without_double_counting	test	engine: reappending the same range replaces frames without double counting	
+engine/src/tests/buffer.rs	eviction_keeps_a_long_track_under_quota_while_playback_advances	test	engine: eviction keeps a long track under quota while playback advances	
+engine/src/tests/buffer.rs	eviction_never_removes_data_at_or_ahead_of_the_playback_position	test	engine: eviction never removes data at or ahead of the playback position	
+engine/src/tests/buffer.rs	the_append_window_drops_frames_outside_it_after_the_timestamp_offset	test	engine: the append window drops frames outside it after the timestamp offset	
+engine/src/tests/buffer.rs	a_new_init_segment_applies_only_to_frames_appended_after_it	test	engine: a new init segment applies only to frames appended after it	
+engine/src/tests/cdm.rs	retrying_a_library_without_cdm_exports_fails_cleanly_every_time	test	drm: a library without the CDM's exports fails cleanly every time	
+engine/src/tests/cdm.rs	real_cdm_initializes_and_answers_a_license_request_with_and_without_persistent_state	test	drm: the real CDM starts, writes a license request and refuses a bad license, with and without stored state	
+engine/src/tests/element.rs	loading_a_new_src_while_playing_does_not_reject_the_next_play	test	engine: loading a new src while playing does not reject the next play	
+engine/src/tests/element.rs	guard_pausing_before_a_new_src_lets_the_next_play_resolve	test	engine: pausing before a new src lets the next play resolve	
+engine/src/tests/element.rs	a_playing_play_queued_before_a_load_does_not_resolve_the_new_play	test	engine: a playing play queued before a load does not resolve the new play	
+engine/src/tests/element.rs	a_valid_src_clears_the_error_of_an_unsupported_one	test	engine: a valid src clears the error of an unsupported one	
+engine/src/tests/element.rs	an_append_error_before_metadata_is_a_src_not_supported_error	test	engine: an append error before metadata is a src not supported error	
+engine/src/tests/element.rs	a_corrupt_segment_mid_playback_is_a_decode_error_not_the_end	test	engine: a corrupt segment mid playback is a decode error, not the end	
+engine/src/tests/element.rs	abort_cancels_a_queued_append	test	engine: abort cancels a queued append	
+engine/src/tests/element.rs	he_aac_is_not_advertised	test	engine: HE-AAC is not advertised	
+engine/src/tests/element.rs	detach_removes_source_buffers_and_unreachable_objects_release_native_state	test	engine: detach removes source buffers, and unreachable objects release native state	
+engine/src/tests/element.rs	source_buffer_setters_follow_mse_validation_and_the_window_filters_appends	test	engine: source buffer setters follow MSE validation, and the window filters appends	
+engine/src/tests/element.rs	media_elements_get_a_native_player_only_once_a_source_attaches	test	engine: media elements get a native player only once a source attaches	
+engine/src/tests/element.rs	unknown_globals_and_host_properties_are_logged	test	engine: unknown globals and host properties are logged	
+engine/src/tests/element.rs	misses_are_not_logged_unless_diagnostics_are_loaded	test	engine: misses are not logged unless diagnostics are loaded	
+engine/src/tests/element.rs	appending_a_document_fragment_moves_its_children	test	engine: appending a document fragment moves its children	
+engine/src/tests/element.rs	video_answers_maybe_on_both_elements_but_video_source_buffers_fail_loudly	test	engine: video answers maybe on both elements, but video source buffers fail loudly	
+engine/src/tests/element.rs	the_first_init_segment_sets_a_nan_duration_so_remove_works	test	engine: the first init segment sets a NaN duration, so remove works	
+engine/src/tests/element.rs	host_objects_are_ordinary_objects_by_default	test	engine: host objects are ordinary objects by default	
+engine/src/tests/element.rs	appended_media_past_the_mvhd_duration_extends_it	test	engine: appended media past the mvhd duration extends it	
+engine/src/tests/element.rs	endpoint_logging_records_only_the_scheme_of_data_urls	test	engine: endpoint logging records only the scheme of data URLs	
+engine/src/tests/element.rs	drain_acks_count_across_tracks_and_outlive_the_element_that_played_them	test	engine: drain acks count across tracks and outlive the element that played them	
+engine/src/tests/element.rs	underflows_a_sink_still_holds_are_kept_when_its_element_is_collected	test	engine: drain acks count across tracks and outlive the element that played them	
+engine/src/tests/element.rs	item_time_resets_at_a_seamless_transition_and_then_advances	test	engine: item time resets at a seamless transition and then advances	
+engine/src/tests/element.rs	item_time_follows_a_seek_that_carries_the_offset_with_no_transition_pending	test	engine: item time follows a seek that carries the offset with no transition pending	
+engine/src/tests/element.rs	item_time_follows_a_revert_that_reappends_the_current_item_at_offset_zero	test	engine: item time follows a revert that reappends the current item at offset zero	
+engine/src/tests/eme.rs	session_lifecycle_orders_promises_and_events	test	engine: a session's promises and events keep their order + engine: session methods enforce the EME state machine	
+engine/src/tests/eme.rs	session_methods_enforce_the_eme_state_machine	test	engine: session methods enforce the EME state machine	
+engine/src/tests/eme.rs	key_system_access_grants_only_audio_widevine_temporary_sessions	test	engine: key system access grants only audio widevine temporary sessions	
+engine/src/tests/eme.rs	eme_check_grants_required_persistent_state_and_keyids_but_not_unsupported_video	test	engine: eme check grants required persistent state and keyids but not unsupported video	
+engine/src/tests/eme.rs	persistent_state_access_lets_the_cdm_persist_and_temporary_access_does_not	test	engine: persistent state access lets the CDM persist, and temporary access does not	
+engine/src/tests/eme.rs	set_server_certificate_reaches_the_cdm_and_rejects_an_empty_one	test	engine: a server certificate reaches the CDM, and an empty one is rejected	
+engine/src/tests/eme.rs	eme_check_grants_video_only_for_exactly_avc1_42e01e_at_sw_secure_crypto	test	engine: eme check grants video only for exactly avc1.42E01E at SW_SECURE_CRYPTO	
+engine/src/tests/eme.rs	can_play_type_answers_maybe_only_for_avc1_mp4_video	test	engine: can play type answers maybe only for avc1 mp4 video	
+engine/src/tests/eme.rs	media_element_play_promise_volume_and_seek_reach_native	test	engine: a media element's play promise, volume and seek reach native	
+engine/src/tests/eme.rs	media_element_relays_abort_range_and_index_errors	test	engine: a media element relays abort, range and index errors	
+engine/src/tests/eme.rs	an_idle_engine_wakes_for_the_cdm_s_next_timer	test	engine: an idle engine wakes for the CDM's next timer	
+engine/src/tests/media.rs	readiness_events_follow_spec_order_while_paused	test	engine: readiness events follow spec order while paused	
+engine/src/tests/media.rs	play_before_data_waits_then_fires_playing	test	engine: play before data waits then fires playing	
+engine/src/tests/media.rs	current_time_follows_rendered_audio	test	engine: current time follows rendered audio	
+engine/src/tests/media.rs	pause_freezes_time_corks_output_and_resumes_without_discarding	test	engine: pause freezes time, corks output and resumes without discarding	
+engine/src/tests/media.rs	seek_within_buffer_while_paused_lands_exactly_and_discards_queued_audio	test	engine: a seek within the buffer while paused lands exactly and discards queued audio	
+engine/src/tests/media.rs	seek_while_playing_reports_waiting_then_playing	test	engine: a seek while playing reports waiting then playing	
+engine/src/tests/media.rs	seek_outside_buffer_waits_for_appended_data	test	engine: a seek outside the buffer waits for appended data	
+engine/src/tests/media.rs	end_of_stream_fires_timeupdate_pause_ended_and_play_restarts	test	engine: the end of the stream fires timeupdate, pause, ended, and play restarts	
+engine/src/tests/media.rs	looping_seeks_to_start_instead_of_ending	test	engine: looping seeks to the start instead of ending	
+engine/src/tests/media.rs	running_out_of_data_mid_stream_fires_timeupdate_then_waiting	test	engine: running out of data mid stream fires timeupdate then waiting	
+engine/src/tests/media.rs	removing_the_range_under_the_playhead_is_not_an_underrun_while_queued_output_covers_it	test	engine: removing the range under the playhead is not an underrun while queued output covers it	
+engine/src/tests/media.rs	timeupdate_fires_at_most_every_250ms_while_playing	test	engine: timeupdate fires at most every 250 ms while playing	
+engine/src/tests/media.rs	gain_reaches_the_sink_before_and_after_it_exists	test	engine: gain reaches the sink before and after it exists	
+engine/src/tests/media.rs	apply_gain_scales_and_clamps_pcm	test	drm: gain scales samples and clamps at full scale	
+engine/src/tests/media.rs	encrypted_frames_wait_for_a_key_without_skipping_audio	test	engine: encrypted frames wait for a key without skipping audio	
+engine/src/tests/media.rs	buffered_frames_decrypt_with_the_init_they_were_appended_under	test	engine: buffered frames decrypt with the init they were appended under	
+engine/src/tests/media.rs	seeking_to_a_new_init_never_prerolls_a_frame_of_the_old_one	test	engine: seeking to a new init never prerolls a frame of the old one	
+engine/src/tests/media.rs	seeking_before_metadata_sets_the_start_position_without_events	test	engine: seeking before metadata sets the start position without events	
+engine/src/tests/media.rs	cdm_status_two_is_no_key_and_other_failures_are_distinct	test	drm: the real CDM starts, writes a license request and refuses a bad license, with and without stored state	the real CDM gives NoKey for a missing key; the numbers of the other failures are not tested in pkg/drm
+engine/src/tests/media.rs	ended_waits_until_the_output_has_drained_the_last_frame	test	engine: ended waits until the output has drained the last frame	
+engine/src/tests/media.rs	a_last_frame_shorter_than_the_lookup_slack_is_written_once_and_the_track_ends	test	engine: a last frame shorter than the lookup slack is written once and the track ends	
+engine/src/tests/media.rs	a_gapless_append_starting_inside_the_short_frame_plays_every_frame_once	test	engine: a gapless append starting inside the short frame plays every frame once	
+engine/src/tests/media.rs	media_time_that_never_reaches_the_output_is_counted_as_skipped	test	engine: media time that never reaches the output is counted as skipped	
+engine/src/tests/media.rs	a_rate_change_mid_stream_drains_the_old_output_then_opens_one_at_the_new_rate	test	engine: a rate change mid stream drains the old output then opens one at the new rate	
+engine/src/tests/media.rs	a_new_load_at_another_rate_gets_its_own_output	test	engine: a new load at another rate gets its own output, and late underflows still count	
+engine/src/tests/media.rs	underflows_reported_as_a_new_rate_replaces_the_sink_are_still_counted	test	engine: a new load at another rate gets its own output, and late underflows still count	
+engine/src/tests/media.rs	a_failed_output_reopens_where_it_left_off_and_a_dead_one_is_an_error	test	engine: a failed output reopens where it left off and a dead one is an error	
+engine/src/tests/media.rs	underflows_reported_as_a_failed_sink_is_dropped_are_still_counted	test	engine: a failed output reopens where it left off and a dead one is an error	
+engine/src/tests/media.rs	decrypted_time_counts_only_decrypted_frames_at_their_rate	test	engine: decrypted time counts only decrypted frames at their rate	
+engine/src/tests/media.rs	output_counts_keep_each_counter_in_its_own_slot	test	engine: output counts keep each counter in its own slot	
+engine/src/tests/media.rs	every_server_underflow_the_sink_reports_is_counted_once	test	engine: every server underflow the sink reports is counted once	
+engine/src/tests/mod.rs	every_cargo_feature_carries_an_unshipped_marker	live	hooks: carries only: 	Blood has separate programs, not Cargo features; their markers are checked. Unwinding does not apply
+engine/src/tests/mp4.rs	parses_the_clear_fixture_init_segment	test	media: parses the clear fixture init segment	
+engine/src/tests/mp4.rs	demuxes_contiguous_aac_frames_from_every_fragment	test	media: demuxes contiguous AAC frames from every fragment	
+engine/src/tests/mp4.rs	byte_by_byte_appends_produce_the_same_frames_as_one_append	test	media: byte by byte appends produce the same frames as one append	
+engine/src/tests/mp4.rs	timestamp_offset_shifts_frames	test	media: timestamp offset shifts frames	
+engine/src/tests/mp4.rs	media_segment_before_init_is_an_error	test	media: media segment before init is an error	
+engine/src/tests/mp4.rs	corrupt_bytes_return_errors_instead_of_panicking	test	media: corrupt bytes return errors instead of trapping	
+engine/src/tests/mp4.rs	huge_sample_counts_are_rejected	test	media: huge sample counts are rejected	
+engine/src/tests/mp4.rs	parses_cbcs_protection_pssh_and_per_sample_subsamples	test	media: parses cbcs protection, pssh and per sample subsamples	
+engine/src/tests/net.rs	forbidden_request_headers_match_the_fetch_spec_list_plus_user_agent	test	net: forbidden request headers match the fetch spec list plus User-Agent	
+engine/src/tests/net.rs	fetch_and_xhr_drop_forbidden_headers_before_they_leave_the_process	test	js: fetch and XHR drop forbidden headers before they leave the process	
+engine/src/tests/net.rs	sequential_requests_to_one_host_reuse_one_connection	test	net: sequential requests to one host reuse one connection	
+engine/src/tests/net.rs	a_fresh_get_is_served_from_the_http_cache_and_everything_else_goes_to_the_network	test	net: a fresh GET is served from the HTTP cache and everything else goes to the network	
+engine/src/tests/net.rs	a_vary_header_keys_the_entry_on_the_request_header_it_names	test	net: a Vary header keys the entry on the request header it names	
+engine/src/tests/net.rs	concurrent_identical_cacheable_fetches_share_one_network_request	test	net: concurrent identical cacheable fetches share one network request	
+engine/src/tests/net.rs	a_vary_split_over_two_header_lines_still_keys_on_every_named_header	test	net: a Vary split over two header lines still keys on every named header	
+engine/src/tests/net.rs	clearing_empties_the_cache_and_the_entry_count_and_expiry_are_bounded	test	net: clearing empties the cache and the entry count and expiry are bounded	
+engine/src/tests/net.rs	a_coalesced_waiter_gives_up_at_its_own_deadline_and_a_failed_leader_releases_it	test	net: a coalesced waiter gives up at its own deadline and a failed leader releases it	
+engine/src/tests/net.rs	a_silently_dead_pooled_connection_is_retried_once_for_get_and_never_for_post	test	net: a silently dead pooled connection is retried once for GET + net: a silently dead pooled connection is never retried for POST	
+engine/src/tests/net.rs	a_transport_error_drops_the_pool_so_sibling_stale_connections_are_not_reused	test	net: a transport error drops the pool so sibling stale connections are not reused	
+engine/src/tests/net.rs	a_new_engine_starts_with_an_empty_http_cache	test	js: a new page starts with an empty HTTP cache	
+engine/src/tests/player.rs	ids_are_passed_as_json_so_they_cannot_run_script	test	player: ids are passed as JSON so they cannot run script	
+engine/src/tests/player.rs	commands_run_in_order_after_setup_and_are_ticked_before_a_snapshot	test	player: commands run in order after setup and are ticked before a snapshot	
+engine/src/tests/player.rs	waker_fires_once_per_snapshot_and_unchanged_state_sends_none	test	player: the bell rings once per snapshot and an unchanged state sends none	
+engine/src/tests/player.rs	snapshots_use_native_time_and_map_errors_redacted	test	player: snapshots use native time and map errors, with the tokens masked	
+engine/src/tests/player.rs	the_snapshot_position_is_the_item_relative_time_not_the_element_clock	test	player: the snapshot position is the item's own time, not the element's clock	
+engine/src/tests/player.rs	a_state_read_error_mid_song_is_a_playback_error_that_clears_on_the_next_good_read	test	player: a state read error mid-song is a playback error that clears on the next good read	
+engine/src/tests/player.rs	the_snapshot_carries_musickits_shuffle_and_repeat_modes_defaulting_to_off	test	player: the snapshot carries MusicKit's shuffle and repeat modes, off by default	
+engine/src/tests/player.rs	the_snapshot_carries_the_queue_window_from_the_current_item	test	player: the snapshot carries the queue window from the current item	
+engine/src/tests/player.rs	an_engine_that_cannot_start_reports_load_failed_once	test	player: an engine that cannot start reports a load failure once	
+engine/src/tests/player.rs	a_rise_in_applied_is_sent_at_once_not_at_the_next_interval	test	player: a rise in applied is sent at once, not at the next interval	
+engine/src/tests/player.rs	a_long_engine_wait_does_not_hold_back_the_next_snapshot	test	player: a long engine wait does not hold back the next snapshot	
+engine/src/tests/player.rs	dropping_the_command_sender_stops_the_player	test	player: dropping the command sender stops the player	
+engine/src/tests/player.rs	an_unchanged_state_is_never_resent_so_an_idle_player_wakes_nothing	test	player: an unchanged state is never resent, so an idle player wakes nothing	
+engine/src/tests/player.rs	dropping_the_snapshot_receiver_stops_the_player_at_its_next_snapshot	test	player: dropping the snapshot receiver stops the player at its next snapshot	
+engine/src/tests/player.rs	a_panicking_engine_sends_a_last_error_and_wakes	does not apply		a Blood trap ends the process; there is no unwinding to send a last snapshot from
+engine/src/tests/player.rs	config_debug_never_prints_tokens_or_the_redact_list	test	player: the config never prints a token, and the default loads Apple's own musickit.js over https	
+engine/src/tests/player.rs	a_start_whose_position_never_moves_raises_an_error_within_the_bound_and_clears_when_it_moves	test	player: a start whose position never moves raises an error within the bound and clears when it moves	
+engine/src/tests/player.rs	advancing_playback_a_pause_and_a_seek_after_playback_started_never_raise_it	test	player: advancing playback, a pause and a seek after playback started never raise it	
+engine/src/tests/player_js.rs	commands_wait_for_sign_in_then_run_in_arrival_order	test	player: commands wait for sign-in, then run in arrival order	
+engine/src/tests/player_js.rs	a_newer_set_queue_supersedes_one_still_waiting_and_play_uses_it	test	player: a newer set queue supersedes one still waiting and play uses it	
+engine/src/tests/player_js.rs	a_hung_last_command_is_never_applied_until_another_command_arrives	test	player: a hung last command is never applied until another command arrives	
+engine/src/tests/player_js.rs	a_hung_set_queue_holds_later_commands_only_until_the_bound	test	player: a hung set queue holds later commands only until the bound	
+engine/src/tests/player_js.rs	playback_errors_survive_skipped_steps_and_clear_on_the_next_success	test	player: playback errors survive skipped steps and clear on the next success	
+engine/src/tests/player_js.rs	losing_sign_in_or_a_preview_only_account_stops_playback	test	player: losing sign-in or a preview-only account stops playback	
+engine/src/tests/player_js.rs	play_later_appends_after_the_queue_and_is_skipped_once_the_queue_failed	test	player: play later appends after the queue and is skipped once the queue failed	
+engine/src/tests/player_js.rs	the_queue_window_reads_the_public_queue_and_jumps_only_to_the_item_shown	test	player: the queue window reads the public queue and jumps only to the item shown	
+engine/src/tests/player_js.rs	shuffle_and_repeat_use_musickits_public_modes_and_the_queue_window_follows_the_shuffled_order	test	player: shuffle and repeat use MusicKit's public modes and the queue window follows the shuffled order	
+engine/src/tests/player_js.rs	a_new_queue_waits_for_a_top_up_in_flight_but_a_pause_does_not	test	player: a new queue waits for a top-up in flight but a pause does not	
+engine/src/tests/player_js.rs	a_transient_storefront_failure_is_retried_twice_then_reports_a_load_failure_not_sign_in	test	player: a transient storefront failure is retried twice, then is a load failure and not a sign-in	
+engine/src/tests/player_js.rs	a_storefront_failure_that_clears_on_retry_still_signs_in_and_plays	test	player: a storefront failure that clears on retry still signs in and plays	
+engine/src/tests/player_js.rs	a_storefront_401_asks_for_sign_in_without_retrying	test	player: a storefront 401 asks for sign-in without retrying	
+engine/src/tests/player_js.rs	a_persistent_storefront_403_asks_for_sign_in_after_three_calls	test	player: a persistent storefront 403 asks for sign-in after three calls	
+engine/src/tests/player_js.rs	a_storefront_403_that_clears_on_retry_still_signs_in_and_plays	test	player: a storefront failure that clears on retry still signs in and plays	
+engine/src/tests/player_js.rs	an_unauthorized_user_asks_for_sign_in_without_calling_the_storefront	test	player: an unauthorized user asks for sign-in without calling the storefront	
+engine/src/tests/player_js.rs	the_storefront_check_gives_up_at_one_overall_deadline_whether_it_hangs_or_keeps_failing	test	player: the storefront check gives up at one overall deadline whether it hangs or keeps failing	
+engine/src/tests/player_js.rs	a_storefront_403_that_outlasts_the_deadline_still_asks_for_sign_in	test	player: a storefront 403 that outlasts the deadline still asks for sign-in	
+engine/src/tests/runtime.rs	random_values_never_fall_back_to_zeros_when_no_file_can_be_opened	does not apply		the source is /dev/urandom through a file in Rust; Blood asks the kernel without opening one and throws when refused
+engine/src/tests/runtime.rs	scripts_are_hashed_as_fetched_and_truncation_happens_in_memory_only	test	js: scripts are hashed as fetched and truncation happens in memory only	
+engine/src/tests/runtime.rs	navigator_reports_bramleys_own_user_agent_and_origin	test	js: navigator reports Bramley's own user agent and origin	
+engine/src/tests/runtime.rs	redact_removes_known_secrets_and_anything_jwt_shaped	test	js: redact removes known secrets and anything JWT shaped	
+engine/src/tests/runtime.rs	redact_catches_cut_and_percent_encoded_secrets	test	js: redact catches cut and percent-encoded secrets	
+engine/src/tests/runtime.rs	failing_platform_callbacks_print_redacted_errors	test	engine: failing platform callbacks keep redacted errors	
+engine/src/tests/runtime.rs	a_paused_element_sleeps_until_the_next_timer_and_a_playing_one_keeps_pumping	test	engine: a paused element sleeps until the next timer and a playing one until its next news	
+engine/src/tests/runtime.rs	a_request_in_flight_keeps_the_engine_polling_until_it_lands	test	engine: a request in flight keeps the engine polling until it lands	
+engine/src/tests/runtime.rs	a_task_queued_by_one_completion_runs_before_the_next_completion_is_dispatched	test	js: a task queued by one completion runs before the next completion is dispatched	
+engine/src/tests/runtime.rs	a_task_queued_by_a_media_event_runs_before_the_next_completion_is_dispatched	test	engine: a task queued by a media event runs before the next completion is dispatched	
+engine/src/tests/runtime.rs	an_aborted_request_does_not_keep_the_engine_polling	test	engine: an aborted request does not keep the engine polling	
+engine/src/tests/runtime.rs	the_cdm_trace_shows_key_and_message_counts_never_key_ids_or_message_text	does not apply		the CDM trace is a Rust debugging feature that Blood does not have
+engine/tests/playback.rs	plays_widevine_hls_end_to_end_into_a_null_sink	script	pkg/engine/play.sh: angel	
+engine/tests/playback.rs	ten_back_to_back_tracks_hold_memory	script	pkg/engine/play.sh: tracks	
+engine/tests/playback.rs	plays_widevine_cbcs_audio_end_to_end_into_a_null_sink	script	pkg/engine/play.sh: cbcs	also live.sh play
+engine/tests/playback.rs	plays_a_full_apple_music_song_through_musickit_js	does not apply		needs a real sign-in (issue 7); live.sh play runs the same path against a stand-in
+engine/tests/playback.rs	a_bad_song_id_is_a_playback_error_within_15_seconds	does not apply		needs a real sign-in (issue 7); how such an error reaches the player is tested in player: playback errors survive skipped steps and clear on the next success
+macos-player/src/tests.rs	a_swift_snapshot_decodes_into_the_shared_snapshot_shape	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	a_snapshot_without_modes_is_unshuffled_and_not_repeating	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	an_idle_snapshot_with_no_current_entry_is_stopped_and_empty	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	each_swift_playback_state_maps_to_one_play_state	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	a_swift_failure_reply_becomes_a_typed_error_and_garbage_does_not_panic	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	tokens_and_authorization_decode_and_a_failure_never_echoes_a_jwt	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	commands_encode_to_the_swift_wire_and_unsupported_ones_are_dropped	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	library_ids_are_told_apart_from_catalog_ids	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	songs_are_resolved_in_batches_of_one_hundred_never_one_request_per_song	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	a_top_up_counts_as_background_work_and_every_other_command_as_applied	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	the_play_after_a_failed_set_queue_is_not_sent_so_the_first_failure_is_the_one_shown	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	each_known_play_failure_gets_its_own_text_and_every_other_one_the_generic_text	does not apply		macOS only: the Swift player bridge
+macos-player/src/tests.rs	the_text_shown_for_a_play_failure_never_carries_its_raw_detail	does not apply		macOS only: the Swift player bridge

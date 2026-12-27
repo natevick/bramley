@@ -1,0 +1,239 @@
+namespace media
+
+@derive(Copy, Eq, Show)
+pub enum AacError {
+    /// The data ends inside an element.
+    Truncated,
+    /// The data breaks a rule of the format.
+    Malformed,
+    /// Valid AAC that isn't plain AAC-LC with 1,024-sample frames.
+    Unsupported,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AacConfig {
+    pub sample_rate: u32
+    pub channels: u64
+}
+
+/// An AAC-LC decoder (ISO/IEC 14496-3, 1,024-sample frames, one to eight channels).
+///
+/// SBR and PS are not decoded: their payloads are skipped, so HE-AAC plays as its AAC-LC core, at
+/// the core's sample rate and channel count. Main, SSR, LTP, 960-sample frames and coupling
+/// channels fail with `Unsupported`.
+///
+/// The decoder adds no delay and removes none. The first frame comes out in full, including the
+/// priming samples an encoder puts there, and trimming them is the caller's job.
+pub struct Decoder {
+    priv config: AacConfig
+    priv long_bands: Vec<u16>
+    priv short_bands: Vec<u16>
+    priv tns_long: u64
+    priv tns_short: u64
+    priv huffman: Huffman
+    priv powers: Vec<f32>
+    priv gains: Vec<f32>
+    priv channels: Vec<Channel>
+    priv quantized: Vec<i32>
+    priv spec: Vec<f32>
+    priv overlap: Vec<f32>
+    priv stereo: Stereo
+    priv synthesis: Synthesis
+    priv out: Vec<f32>
+    priv seed: u32
+    priv tools: u32
+}
+
+priv const FRAME: u64 = 1024
+priv const MAX_CHANNELS: u64 = 8
+priv const GAIN_ZERO: i64 = 400
+
+priv const RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+]
+priv const RATE_FLOORS: [u32; 11] = [
+    92017, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391,
+]
+priv const TNS_LONG: [u8; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+priv const TNS_SHORT: [u8; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+priv fn read_object_type(mut b: Bits, data: [u8]) -> u64 fails { AacError } {
+    let v = read_bits(mut b, data, 5)?
+    if v == 31 { return 32 + read_bits(mut b, data, 6)? }
+    v
+}
+
+priv fn read_rate(mut b: Bits, data: [u8]) -> u32 fails { AacError } {
+    let i = read_bits(mut b, data, 4)?
+    if i == 15 { return read_bits(mut b, data, 24)?.to_u32() }
+    if i >= RATES.len() { fail .Malformed }
+    RATES[i]
+}
+
+priv fn read_program(mut b: Bits, data: [u8]) -> u64 fails { AacError } {
+    skip_bits(mut b, 10)?
+    let counts: [u64; 3] = [0; 3]
+    for i in 0..3 { counts[i] = read_bits(mut b, data, 4)? }
+    let lfe = read_bits(mut b, data, 2)?
+    let assoc = read_bits(mut b, data, 3)?
+    let coupling = read_bits(mut b, data, 4)?
+    for width in [4u64, 4, 3] {
+        if read_flag(mut b, data)? { skip_bits(mut b, width)? }
+    }
+    let channels = lfe
+    for n in counts {
+        for _ in 0..n {
+            channels += if read_flag(mut b, data)? { 2 } else { 1 }
+            skip_bits(mut b, 4)?
+        }
+    }
+    skip_bits(mut b, (lfe + assoc) * 4 + coupling * 5)?
+    align_bits(mut b)?
+    skip_bits(mut b, read_bits(mut b, data, 8)? * 8)?
+    channels
+}
+
+@derive(Copy)
+priv struct Setup { config: AacConfig, rate_index: u64 }
+
+priv fn parse_config(asc: [u8]) -> Setup fails { AacError } {
+    let b = bits_of(asc)
+    let object = read_object_type(mut b, asc)?
+    let rate = read_rate(mut b, asc)?
+    let layout = read_bits(mut b, asc, 4)?
+    if object == 5 || object == 29 {
+        let _ = read_rate(mut b, asc)?
+        object = read_object_type(mut b, asc)?
+    }
+    if object != 2 { fail .Unsupported }
+    if rate == 0 { fail .Malformed }
+    if read_flag(mut b, asc)? { fail .Unsupported }
+    if read_flag(mut b, asc)? { skip_bits(mut b, 14)? }
+    let _ = read_flag(mut b, asc)?
+    let channels = if layout == 0 { read_program(mut b, asc)? } else if layout == 7 { 8 } else { layout }
+    if layout > 7 || channels == 0 { fail .Malformed }
+    if channels > MAX_CHANNELS { fail .Unsupported }
+    let index: u64 = 0
+    while index < RATE_FLOORS.len() && rate < RATE_FLOORS[index] { index += 1 }
+    Setup { config: AacConfig { sample_rate: rate, channels }, rate_index: index }
+}
+
+priv fn long_bands(rate_index: u64) -> Vec<u16> {
+    match rate_index {
+        0 | 1 => LONG_BANDS_96K.to_vec(),
+        2 => LONG_BANDS_64K.to_vec(),
+        3 | 4 => LONG_BANDS_48K.to_vec(),
+        5 => LONG_BANDS_32K.to_vec(),
+        6 | 7 => LONG_BANDS_24K.to_vec(),
+        8 | 9 | 10 => LONG_BANDS_16K.to_vec(),
+        _ => LONG_BANDS_8K.to_vec(),
+    }
+}
+
+priv fn short_bands(rate_index: u64) -> Vec<u16> {
+    match rate_index {
+        0 | 1 | 2 => SHORT_BANDS_64K.to_vec(),
+        3 | 4 | 5 => SHORT_BANDS_48K.to_vec(),
+        6 | 7 => SHORT_BANDS_24K.to_vec(),
+        8 | 9 | 10 => SHORT_BANDS_16K.to_vec(),
+        _ => SHORT_BANDS_8K.to_vec(),
+    }
+}
+
+/// Builds a decoder from an AudioSpecificConfig, such as [[TrackInit]]'s `asc`.
+pub fn Decoder.new(asc: [u8]) -> Decoder fails { AacError } {
+    let setup = parse_config(asc)?
+    Decoder {
+        config: setup.config
+        long_bands: long_bands(setup.rate_index)
+        short_bands: short_bands(setup.rate_index)
+        tns_long: TNS_LONG[setup.rate_index].to_u64()
+        tns_short: TNS_SHORT[setup.rate_index].to_u64()
+        huffman: build_huffman()
+        powers: [std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32() for i in 0..MAX_QUANTIZED + 1]
+        gains: [std.f64.pow(2.0, (i.to_f64() - GAIN_ZERO.to_f64()) / 4.0).to_f32() for i in 0..801]
+        channels: [new_channel() for _ in 0..setup.config.channels]
+        quantized: Vec.filled(FRAME, 0)
+        spec: Vec.filled(FRAME * setup.config.channels, 0.0)
+        overlap: Vec.filled(FRAME * setup.config.channels, 0.0)
+        stereo: Stereo { together: [false; 128], inverts: false, seeds: [0; 128] }
+        synthesis: build_synthesis()
+        out: Vec.filled(FRAME, 0.0)
+        seed: 1
+        tools: 0
+    }
+}
+
+pub fn Decoder.reset(mut d: Decoder) {
+    let channels = d.config.channels
+    d.channels = [new_channel() for _ in 0..channels]
+    d.overlap = Vec.filled(FRAME * channels, 0.0)
+    d.seed = 1
+}
+
+pub fn Decoder.config(d: Decoder) -> AacConfig { d.config }
+
+/// Decodes one access unit (a `raw_data_block`, without an ADTS header) into interleaved samples,
+/// where full scale is -1.0 to 1.0, and returns the samples per channel. Louder peaks are not
+/// clipped. Channels come in the order their elements have in the stream.
+///
+/// `pcm` is replaced; pass the same one each time and nothing is allocated after the first frame.
+/// On an error it's empty, and the next good frame decodes as if the bad one had never come.
+pub fn Decoder.decode(mut d: Decoder, unit: [u8], mut pcm: Vec<f32>) -> u64 fails { AacError } {
+    pcm.clear()
+    let b = bits_of(unit)
+    let next: u64 = 0
+    loop {
+        match read_bits(mut b, unit, 3)? {
+            0 | 3 => {
+                if next + 1 > d.config.channels { fail .Malformed }
+                skip_bits(mut b, 4)?
+                read_channel(mut d, unit, mut b, next, .None, false)?
+                next += 1
+            }
+            1 => {
+                if next + 2 > d.config.channels { fail .Malformed }
+                skip_bits(mut b, 4)?
+                read_pair(mut d, unit, mut b, next)?
+                next += 2
+            }
+            2 => { fail .Unsupported }
+            4 => {
+                skip_bits(mut b, 4)?
+                let aligned = read_flag(mut b, unit)?
+                let size = read_bits(mut b, unit, 8)?
+                if size == 255 { size += read_bits(mut b, unit, 8)? }
+                if aligned { align_bits(mut b)? }
+                skip_bits(mut b, size * 8)?
+            }
+            5 => { let _ = read_program(mut b, unit)? }
+            6 => {
+                let size = read_bits(mut b, unit, 4)?
+                if size == 15 { size = 14 + read_bits(mut b, unit, 8)? }
+                skip_bits(mut b, size * 8)?
+            }
+            _ => { break }
+        }
+    }
+    if next != d.config.channels { fail .Malformed }
+    write_pcm(mut d, mut pcm)
+    FRAME
+}
+
+priv fn write_pcm(mut d: Decoder, mut pcm: Vec<f32>) {
+    let channels = d.config.channels
+    for _ in 0..FRAME * channels { pcm.push(0.0) }
+    for c in 0..channels {
+        let from = c * FRAME
+        for f in d.channels[c].filters { apply_filter(f, mut d.spec.items.slice_mut(from, from + FRAME)) }
+        let info = d.channels[c].info
+        synthesize(
+            mut d.synthesis, info.sequence, info.shape, d.channels[c].last_shape,
+            d.spec.view_of()[from..from + FRAME], mut d.overlap.items.slice_mut(from, from + FRAME), mut d.out,
+        )
+        d.channels[c].last_shape = info.shape
+        for i in 0..FRAME { pcm[i * channels + c] = d.out[i] * PCM_SCALE }
+    }
+}
+
+priv const PCM_SCALE: f32 = 1.0 / (1024.0 * 32768.0)

@@ -1,0 +1,576 @@
+namespace engine
+
+pub const HAVE_NOTHING: u32 = 0
+pub const HAVE_METADATA: u32 = 1
+pub const HAVE_CURRENT_DATA: u32 = 2
+pub const HAVE_FUTURE_DATA: u32 = 3
+pub const HAVE_ENOUGH_DATA: u32 = 4
+
+priv const DECODE_AHEAD_US: i64 = 1_500_000
+priv const ENOUGH_AHEAD_US: i64 = 3_000_000
+priv const SAFELY_SENT_US: i64 = 1_000_000
+priv const FUTURE_AHEAD_US: i64 = 100_000
+priv const GAP_US: i64 = 50_000
+priv const END_SLACK_US: i64 = 250_000
+priv const LOOKUP_SLACK_US: i64 = 2_000
+priv const STREAM_END_SLACK_US: i64 = 1_000
+priv const LONGEST_JUMP_US: i64 = 100_000
+priv const LONGEST_FRAME_US: i64 = 10_000_000
+priv const ROUNDING_US: i64 = 2
+priv const TIMEUPDATE_NS: u64 = 250_000_000
+priv const DRAIN_TIMEOUT_NS: u64 = 2_000_000_000
+
+priv struct Chunk { pts_us: i64, rate: u32, channels: u64, frames: u64, samples: Vec<i16>, encrypted: bool }
+
+@derive(Copy, Eq, Show)
+priv struct Format { rate: u32, channels: u64 }
+
+pub struct Counters {
+    pub clear_samples: u64 = 0
+    pub encrypted_samples: u64 = 0
+    pub decrypt_ok: u64 = 0
+    pub decrypt_fail: Vec<(u32, u64)> = []
+    pub decoded_clear_frames: u64 = 0
+    pub decoded_decrypted_frames: u64 = 0
+    pub decode_err: u64 = 0
+    pub key_waits: u64 = 0
+    pub underruns: u64 = 0
+    pub seeks: u64 = 0
+    pub loops: u64 = 0
+    pub drains_acked: u64 = 0
+    pub drain_timeouts: u64 = 0
+    pub sent_us: u64 = 0
+    pub skipped_us: u64 = 0
+    pub decrypted_us: u64 = 0
+    pub sink_restarts: u64 = 0
+    pub output_underflows: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dip { pub since_seek_ns: Option<u64>, pub ahead_us: i64 }
+
+pub fn Dip.line(d: Dip, segment_ns: Option<u64>) -> str {
+    let when: str = if d.since_seek_ns is .Some(ns) {
+        let hundredths = ns / 10_000_000
+        "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10} s after the last seek"
+    } else { "with no seek before it" }
+    let request: str = if segment_ns is .Some(ns) { "segment request in flight for ${ns / 1_000_000} ms" } else { "no segment request in flight" }
+    "bramley: playback dipped $when, ${d.ahead_us / 1000} ms of data ahead, $request"
+}
+
+pub const OUTPUT_COUNTS: u64 = 8
+
+pub fn Counters.output(c: Counters) -> [u64; 8] {
+    let fails: u64 = 0
+    for (_, n) in c.decrypt_fail { fails += n }
+    [c.drains_acked, c.drain_timeouts, c.sent_us, c.skipped_us, c.decrypted_us, c.underruns, fails, c.output_underflows]
+}
+
+priv fn Counters.decrypt_failed(mut c: Counters, code: u32) {
+    for i in 0..c.decrypt_fail.len() {
+        if c.decrypt_fail[i].0 == code {
+            c.decrypt_fail[i] = (code, c.decrypt_fail[i].1 + 1)
+            return
+        }
+    }
+    c.decrypt_fail.push((code, 1))
+}
+
+pub struct Media {
+    pub id: u32
+    pub source: Option<u32> = .None
+    pub keys: Option<u32> = .None
+    pub paused: bool = true
+    pub seeking: bool = false
+    pub ended: bool = false
+    pub looping: bool = false
+    pub ready_state: u32 = 0
+    pub waiting_for_key: bool = false
+    pub rate: u32 = 0
+    pub channels: u64 = 0
+    pub events: Vec<str> = []
+    pub counters: Counters = Counters {}
+    pub max_time_us: i64 = 0
+    pub output_failed: bool = false
+    pub dips: Vec<Dip> = []
+    priv last_seek: Option<u64> = .None
+    priv maker: SinkMaker
+    priv position_us: i64 = 0
+    priv base_us: i64 = 0
+    priv anchor_played: u64 = 0
+    priv sent_end_us: i64 = 0
+    priv sent_since_anchor: bool = false
+    priv cursor_us: i64 = 0
+    priv skip_until_us: i64 = std.i64.MIN
+    priv decoder: Vec<media.Decoder> = []
+    priv asc: Vec<u8> = []
+    priv sink: Option<Sink> = .None
+    priv format: Option<Format> = .None
+    priv held: Option<Chunk> = .None
+    priv drain_started: Option<u64> = .None
+    priv gain: f32 = 1.0
+    priv last_timeupdate: Option<u64> = .None
+    priv ever_loaded: bool = false
+    priv clear: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct Keys { pub id: u32, pub cdm: Cdm }
+
+pub fn Media.new(id: u32, move maker: SinkMaker) -> Media { Media { id, maker: move maker } }
+
+pub fn Media.free(move m: Media) needs { drm.Pulse, drm.SpeakerThreads } { m.close_sink() }
+
+priv fn Media.emit(mut m: Media, event: str) { m.events.push(event.clone()) }
+
+priv fn Media.played(m: Media) -> u64 { if m.sink is .Some(s) { s.played_frames() } else { 0 } }
+
+pub fn Media.time_us(m: Media) -> i64 {
+    if m.paused || m.seeking || m.rate == 0 { return m.position_us }
+    let played = std.u64.saturating_sub(m.played(), m.anchor_played)
+    std.num.min(m.base_us + frames_to_us(played, m.rate), std.num.max(m.sent_end_us, m.base_us))
+}
+
+pub fn Media.idle(m: Media) -> bool { m.paused && !m.seeking && m.drain_started.is_none() }
+
+pub fn Media.rest_us(m: Media, now: u64) -> i64 {
+    if m.idle() { return std.i64.MAX }
+    if m.paused || m.seeking || m.waiting_for_key || m.held.is_some() || m.ready_state != HAVE_ENOUGH_DATA { return 0 }
+    if m.sent_end_us - m.time_us() < SAFELY_SENT_US { return 0 }
+    let .Some(told) = m.last_timeupdate else { return 0 }
+    std.u64.saturating_sub(told + TIMEUPDATE_NS, now).to_i64() / 1000
+}
+
+pub fn Media.output_position_us(m: Media) -> Option<i64> { if m.sink is .Some(s) { s.position_us() } else { .None } }
+
+priv fn Media.anchor(mut m: Media, position_us: i64, keep_queued: bool) {
+    m.position_us = position_us
+    m.base_us = position_us
+    m.anchor_played = m.played()
+    if !keep_queued {
+        m.sent_end_us = position_us
+        m.sent_since_anchor = false
+    }
+}
+
+priv fn Media.discard_output(mut m: Media) needs { drm.Pulse } {
+    m.counters.skipped_us += std.num.max(m.sent_end_us - m.time_us(), 0).to_u64()
+    m.held = .None
+    m.drain_started = .None
+    if m.sink is .Some(s) { s.flush() }
+    if !m.decoder.is_empty() { m.decoder[0].reset() }
+}
+
+priv fn Media.close_sink(mut m: Media) needs { drm.Pulse, drm.SpeakerThreads } {
+    if m.sink is .Some(s) { s.close() }
+    m.sink = .None
+    m.format = .None
+}
+
+pub fn Media.attach(mut m: Media, source: u32) {
+    m.events = []
+    m.output_failed = false
+    m.source = .Some(source)
+    m.ready_state = HAVE_NOTHING
+    m.ended = false
+    m.seeking = false
+    m.ever_loaded = false
+    m.cursor_us = 0
+    m.skip_until_us = std.i64.MIN
+    m.anchor(0, false)
+}
+
+pub fn Media.detach(mut m: Media) needs { drm.Pulse } {
+    m.discard_output()
+    m.events = []
+    m.source = .None
+    m.ready_state = HAVE_NOTHING
+    m.paused = true
+    if m.sink is .Some(s) { s.set_paused(true) }
+    m.ended = false
+    m.seeking = false
+    m.anchor(0, false)
+    m.decoder = []
+}
+
+pub fn Media.set_gain(mut m: Media, gain: f32) {
+    m.gain = gain
+    if m.sink is .Some(s) { s.set_gain(gain) }
+}
+
+pub fn Media.set_keys(mut m: Media, keys: Option<u32>) {
+    m.keys = keys
+    m.waiting_for_key = false
+}
+
+pub fn Media.play(mut m: Media) needs { drm.Pulse } {
+    if !m.paused { return }
+    m.paused = false
+    m.emit("play")
+    if m.sink is .Some(s) { s.set_paused(false) }
+    m.anchor(m.position_us, true)
+    m.last_timeupdate = .None
+    if m.ended {
+        m.seek(0)
+    } else if m.ready_state >= HAVE_FUTURE_DATA && !m.seeking {
+        m.emit("playing")
+    } else {
+        m.emit("waiting")
+    }
+}
+
+pub fn Media.pause(mut m: Media) needs { drm.Pulse } {
+    if m.paused { return }
+    m.position_us = m.time_us()
+    m.paused = true
+    m.drain_started = .None
+    if m.sink is .Some(s) { s.set_paused(true) }
+    m.emit("timeupdate")
+    m.emit("pause")
+}
+
+pub fn Media.seek(mut m: Media, target_us: i64) needs { drm.Pulse } {
+    let target = std.num.max(target_us, 0)
+    m.ended = false
+    m.cursor_us = target
+    m.skip_until_us = target
+    if m.ready_state == HAVE_NOTHING {
+        m.anchor(target, false)
+        return
+    }
+    m.counters.seeks += 1
+    m.discard_output()
+    m.anchor(target, false)
+    m.seeking = true
+    m.emit("seeking")
+    m.set_ready_state(std.num.min(m.ready_state, HAVE_METADATA))
+}
+
+priv fn Media.sink_drained(mut m: Media, now: u64) -> bool needs { drm.Pulse } {
+    let .Some(s) = m.sink else { return true }
+    if m.drain_started.is_none() {
+        s.drain()
+        m.drain_started = .Some(now)
+    }
+    if s.drained() {
+        m.counters.drains_acked += 1
+    } else if now - (m.drain_started ?? now) >= DRAIN_TIMEOUT_NS {
+        m.counters.drain_timeouts += 1
+    } else {
+        return false
+    }
+    m.drain_started = .None
+    true
+}
+
+pub fn Media.collect_underflows(mut m: Media) {
+    if m.sink is .Some(s) { m.counters.output_underflows += s.take_underflows() }
+}
+
+priv fn Media.restart_output(mut m: Media) needs { drm.Pulse, drm.SpeakerThreads } {
+    let position = m.time_us()
+    let ever_played = m.played() > 0
+    m.discard_output()
+    m.collect_underflows()
+    m.close_sink()
+    m.cursor_us = position
+    m.skip_until_us = position
+    m.anchor(position, false)
+    m.counters.sink_restarts += 1
+    if !ever_played { m.fail_output() }
+}
+
+priv fn Media.fail_output(mut m: Media) {
+    m.output_failed = true
+    m.emit("error")
+}
+
+priv fn Media.set_ready_state(mut m: Media, new: u32) {
+    let old = m.ready_state
+    if new == old { return }
+    m.ready_state = new
+    let playing = !m.paused && !m.ended
+    if old == HAVE_NOTHING { m.emit("loadedmetadata") }
+    if new >= HAVE_CURRENT_DATA && !m.ever_loaded {
+        m.ever_loaded = true
+        m.emit("loadeddata")
+    }
+    if old < HAVE_FUTURE_DATA && new >= HAVE_FUTURE_DATA {
+        m.emit("canplay")
+        if playing { m.emit("playing") }
+    }
+    if old < HAVE_ENOUGH_DATA && new == HAVE_ENOUGH_DATA { m.emit("canplaythrough") }
+    if old >= HAVE_FUTURE_DATA && new < HAVE_FUTURE_DATA && playing {
+        if !m.seeking { m.counters.underruns += 1 }
+        m.emit("timeupdate")
+        m.emit("waiting")
+    }
+}
+
+priv fn index_of_buffer(buffers: Vec<SourceBuffer>, id: u32) -> Option<u64> { buffers.find_index { b => b.id == id } }
+
+priv fn Media.data_ahead(m: Media, sb: SourceBuffer, ms: MediaSource) -> Option<i64> {
+    let t = m.time_us()
+    let duration_us: i64 = if std.f64.is_finite(ms.duration) { (ms.duration * 1_000_000.0).to_i64() } else { std.i64.MAX }
+    let queued = m.sent_end_us - t
+    for s in sb.spans {
+        if t >= s.start - GAP_US && t <= s.end {
+            let to_end = ms.ended && s.end >= std.i64.saturating_sub(duration_us, END_SLACK_US)
+            return .Some(if to_end { std.i64.MAX } else { std.num.max(s.end - t, queued) })
+        }
+    }
+    if queued > FUTURE_AHEAD_US { .Some(queued) } else { .None }
+}
+
+priv fn Media.record_dip(mut m: Media, now: u64, ms: MediaSource, buffers: Vec<SourceBuffer>) {
+    let ahead = std.num.max(m.sent_end_us - m.time_us(), 0)
+    if !ms.buffers.is_empty() && index_of_buffer(buffers, ms.buffers[0]) is .Some(at) { ahead = m.data_ahead(buffers[at], ms) ?? ahead }
+    let since_seek_ns: Option<u64> = if m.last_seek is .Some(t) { .Some(now - t) } else { .None }
+    m.dips.push(Dip { since_seek_ns, ahead_us: ahead })
+}
+
+priv fn Media.next_ready_state(m: Media, ms: MediaSource, buffers: Vec<SourceBuffer>) -> u32 {
+    if ms.buffers.is_empty() { return HAVE_NOTHING }
+    for id in ms.buffers {
+        let .Some(at) = index_of_buffer(buffers, id) else { return HAVE_NOTHING }
+        if buffers[at].init.is_none() { return HAVE_NOTHING }
+    }
+    if m.seeking { return HAVE_METADATA }
+    let ahead = std.i64.MAX
+    for id in ms.buffers {
+        let .Some(at) = index_of_buffer(buffers, id) else { return HAVE_NOTHING }
+        let .Some(a) = m.data_ahead(buffers[at], ms) else { return HAVE_METADATA }
+        ahead = std.num.min(ahead, a)
+    }
+    if ahead >= ENOUGH_AHEAD_US { HAVE_ENOUGH_DATA } else if ahead > FUTURE_AHEAD_US { HAVE_FUTURE_DATA } else { HAVE_CURRENT_DATA }
+}
+
+priv fn Media.at_stream_end(m: Media, sb: SourceBuffer) -> bool {
+    let .Some(end) = sb.end_us() else { return false }
+    m.cursor_us >= end - STREAM_END_SLACK_US && m.time_us() >= m.sent_end_us
+}
+
+priv fn Media.reach_end(mut m: Media) needs { drm.Pulse } {
+    if m.looping {
+        m.counters.loops += 1
+        m.seek(0)
+        return
+    }
+    m.position_us = m.time_us()
+    m.ended = true
+    m.emit("timeupdate")
+    m.paused = true
+    if m.sink is .Some(s) { s.set_paused(true) }
+    m.emit("pause")
+    m.emit("ended")
+}
+
+priv fn Media.try_complete_seek(mut m: Media, sb: SourceBuffer, ms: MediaSource, now: u64) {
+    let t = m.position_us
+    let in_range = false
+    for s in sb.spans { if t >= s.start - GAP_US && t < s.end { in_range = true } }
+    let past_end = ms.ended && (if sb.end_us() is .Some(e) { t >= e - GAP_US } else { false })
+    if !in_range && !past_end { return }
+    if !sb.frames.is_empty() {
+        let after = sb.first_at(t + 1)
+        let at = if after == 0 { 0 } else { after - 1 }
+        let pts = sb.frames[at].pts_us
+        t = std.num.max(t, pts)
+        let prerolls = at > 0 && pts - sb.frames[at - 1].end_us() <= GAP_US && sb.frames[at - 1].init == sb.frames[at].init
+        m.cursor_us = if prerolls { sb.frames[at - 1].pts_us } else { pts }
+    }
+    m.skip_until_us = t
+    m.seeking = false
+    m.anchor(t, false)
+    m.emit("timeupdate")
+    m.emit("seeked")
+    m.last_seek = .Some(now)
+    m.last_timeupdate = .Some(now)
+}
+
+priv fn Media.ensure_decoder(mut m: Media, asc: [u8]) -> bool {
+    if !m.decoder.is_empty() && m.asc.view_of() == asc { return true }
+    let made = try media.Decoder.new(asc)
+    match move made {
+        .Ok(d) => {
+            m.decoder = []
+            m.decoder.push(move d)
+            m.asc = asc.to_vec()
+            true
+        }
+        .Err(_) => {
+            m.decoder = []
+            false
+        }
+    }
+}
+
+priv fn Media.wait_for_key(mut m: Media) {
+    if m.waiting_for_key { return }
+    m.waiting_for_key = true
+    m.counters.key_waits += 1
+    m.emit("waitingforkey")
+}
+
+priv fn Media.decrypt(mut m: Media, f: Frame, track: media.TrackInit, keys: Vec<Keys>) -> drm.Decrypted needs { drm.Cdm } {
+    let .Some(enc) = f.enc else { return .Done }
+    let .Some(protection) = track.protection else { return .Failed(MISSING_PROTECTION) }
+    let .Some(wanted) = m.keys else { return .NoKey }
+    let .Some(at) = keys.find_index({ k => k.id == wanted }) else { return .NoKey }
+    let sample = drm.EncryptedSample {
+        cbcs: protection.scheme == "cbcs" || protection.scheme == "cbc1"
+        crypt: protection.crypt
+        skip: protection.skip
+        data: f.data.clone()
+        kid: protection.kid.clone()
+        iv: enc.iv.clone()
+        subsamples: enc.subsamples.clone()
+        pts_us: f.pts_us
+    }
+    keys[at].cdm.decrypt(sample, mut m.clear)
+}
+
+priv const MISSING_PROTECTION: u32 = 1000
+
+@derive(Copy, Eq)
+priv enum Step { Next, Stop }
+
+priv fn Media.decode_ahead(mut m: Media, sb: SourceBuffer, keys: Vec<Keys>, now: u64) needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    if m.output_failed || sb.init.is_none() { return }
+    if std.mem.take(mut m.held) is .Some(c) { m.send(c.copied(), now) }
+    while !m.output_failed && m.held.is_none() && m.sent_end_us - m.time_us() < DECODE_AHEAD_US {
+        let at = sb.first_at(m.cursor_us - LOOKUP_SLACK_US)
+        while at < sb.frames.len() && sb.frames[at].end_us() <= m.cursor_us { at += 1 }
+        if at == sb.frames.len() || sb.frames[at].pts_us - m.cursor_us > LONGEST_JUMP_US { return }
+        let .Some(track) = sb.track(sb.frames[at].init) else { return }
+        if m.decode_frame(sb.frames[at], track, keys, now) == .Stop { return }
+    }
+}
+
+priv fn Chunk.copied(c: Chunk) -> Chunk {
+    Chunk { pts_us: c.pts_us, rate: c.rate, channels: c.channels, frames: c.frames, samples: c.samples.clone(), encrypted: c.encrypted }
+}
+
+priv fn Media.decode_frame(mut m: Media, f: Frame, track: media.TrackInit, keys: Vec<Keys>, now: u64) -> Step needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    if !m.ensure_decoder(track.asc) { return .Stop }
+    let encrypted = f.enc.is_some()
+    match m.decrypt(f, track, keys) {
+        .NoKey => {
+            m.wait_for_key()
+            return .Stop
+        }
+        .Failed(code) => {
+            m.counters.decrypt_failed(code)
+            m.cursor_us = f.end_us()
+            return .Next
+        }
+        .Done => { m.waiting_for_key = false }
+    }
+    if encrypted {
+        m.counters.encrypted_samples += 1
+        m.counters.decrypt_ok += 1
+    } else {
+        m.counters.clear_samples += 1
+    }
+    m.cursor_us = f.end_us()
+    let pcm: Vec<f32> = []
+    let unit = std.mem.take(mut m.clear)
+    let config = m.decoder[0].config()
+    let decoded = if encrypted { try m.decoder[0].decode(unit, mut pcm) } else { try m.decoder[0].decode(f.data, mut pcm) }
+    m.clear = move unit
+    let .Ok(all) = decoded else {
+        m.counters.decode_err += 1
+        return .Next
+    }
+    let long = std.num.min(f.dur_us, LONGEST_FRAME_US) * config.sample_rate.to_i64()
+    let frames = std.num.min(all, ((long + 500_000) / 1_000_000).to_u64())
+    let samples: Vec<i16> = Vec.with_capacity(frames * config.channels)
+    for x in pcm.view_of()[0..frames * config.channels] {
+        samples.push(std.num.clamp(std.f32.round(x * 32768.0), -32768.0, 32767.0).to_i16())
+    }
+    m.send(Chunk { pts_us: f.pts_us, rate: config.sample_rate, channels: config.channels, frames, samples: move samples, encrypted }, now)
+    .Next
+}
+
+priv fn Media.send(mut m: Media, move c: Chunk, now: u64) needs { drm.Pulse, drm.SpeakerThreads } {
+    let end_us = c.pts_us + frames_to_us(c.frames, c.rate)
+    if end_us <= m.skip_until_us { return }
+    let format = Format { rate: c.rate, channels: c.channels }
+    if m.sink.is_some() && m.format != .Some(format) {
+        if m.sent_since_anchor && !m.sink_drained(now) {
+            m.held = .Some(move c)
+            return
+        }
+        let position = m.time_us()
+        m.collect_underflows()
+        m.close_sink()
+        m.anchor(position, false)
+    }
+    if m.sink.is_none() {
+        let .Some(s) = m.maker.open() else {
+            m.fail_output()
+            return
+        }
+        s.set_gain(m.gain)
+        m.sink = .Some(s)
+        m.format = .Some(format)
+    }
+    m.rate = c.rate
+    m.channels = c.channels
+    let skip: u64 = if m.skip_until_us > c.pts_us {
+        std.num.min(((m.skip_until_us - c.pts_us) * c.rate.to_i64() / 1_000_000).to_u64(), c.frames)
+    } else { 0 }
+    let start_us = std.num.max(c.pts_us, m.skip_until_us)
+    m.skip_until_us = std.i64.MIN
+    let kept = c.frames - skip
+    let kept_us = frames_to_us(kept, c.rate).to_u64()
+    if c.encrypted {
+        m.counters.decoded_decrypted_frames += kept
+        m.counters.decrypted_us += kept_us
+    } else {
+        m.counters.decoded_clear_frames += kept
+    }
+    if !m.sent_since_anchor && start_us > m.base_us {
+        m.base_us = start_us
+        m.position_us = start_us
+    }
+    let gap = start_us - m.sent_end_us
+    if m.sent_since_anchor && gap > ROUNDING_US { m.counters.skipped_us += gap.to_u64() }
+    m.counters.sent_us += kept_us
+    m.sent_since_anchor = true
+    m.sent_end_us = end_us
+    let Chunk { rate, channels, samples, .. } = move c
+    samples.drop_front(skip * channels)
+    if m.sink is .Some(s) { s.write(start_us, rate, channels, move samples) }
+}
+
+pub fn Media.pump(
+    mut m: Media, now: u64, sources: Vec<MediaSource>, buffers: Vec<SourceBuffer>, keys: Vec<Keys>,
+) needs { drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+    m.collect_underflows()
+    let .Some(source) = m.source else { return }
+    let .Some(at) = sources.find_index({ s => s.id == source }) else { return }
+    if m.sink is .Some(s) && s.failed() { m.restart_output() }
+    let first: Option<u64> = if sources[at].buffers.is_empty() { .None } else { index_of_buffer(buffers, sources[at].buffers[0]) }
+    let ended = sources[at].ended
+    if first is .Some(i) {
+        if ended && !m.seeking && !m.paused && m.ready_state >= HAVE_CURRENT_DATA && m.at_stream_end(buffers[i]) {
+            if m.sink_drained(now) { m.reach_end() }
+            return
+        }
+        if m.seeking { m.try_complete_seek(buffers[i], sources[at], now) }
+    }
+    let counted = m.counters.underruns
+    m.set_ready_state(m.next_ready_state(sources[at], buffers))
+    if m.counters.underruns > counted { m.record_dip(now, sources[at], buffers) }
+    let .Some(i) = first else { return }
+    let has_data = m.ready_state >= HAVE_FUTURE_DATA || (ended && m.ready_state >= HAVE_CURRENT_DATA)
+    if m.paused || m.seeking || !has_data { return }
+    m.decode_ahead(buffers[i], keys, now)
+    m.max_time_us = std.num.max(m.max_time_us, m.time_us())
+    let due = if m.last_timeupdate is .Some(t) { now - t >= TIMEUPDATE_NS } else { true }
+    if due {
+        m.last_timeupdate = .Some(now)
+        m.emit("timeupdate")
+    }
+}

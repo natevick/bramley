@@ -1,0 +1,12 @@
+Package {
+    name: "mcp"
+    entry: "mcp.bramley.main"
+    deps: [
+        Dep { name: "api", source: .Path { path: "../api" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "app", source: .Path { path: "../app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "desk", source: .Path { path: "../desk" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "player", source: .Path { path: "../player" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

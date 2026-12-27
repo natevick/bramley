@@ -1,0 +1,394 @@
+namespace api
+
+pub const API_BASE: str = "https://api.music.apple.com"
+
+priv const MAX_BODY: u64 = 2_097_152
+priv const MAX_PAGES: u64 = 200
+priv const RETRY_BUDGET_S: u64 = 1
+priv const MAX_RETRIES: u64 = 2
+priv const MAX_RETRY_AFTER_S: u64 = 3600
+priv const UNREADABLE_RETRY_AFTER_S: u64 = 60
+priv const SEARCH_QUERY: str = "types=songs%2Calbums%2Cartists%2Cplaylists&limit=10"
+priv const LIBRARY: str = "/v1/me/library/"
+priv const LIBRARY_LIMIT: str = "limit=100"
+priv const NO_RELATED: str = "No related resources found for "
+priv const EMPTY_PAGE: str = r#"{"data":[],"meta":{"total":0}}"#
+
+@derive(Eq)
+pub enum Error {
+    DeveloperToken,
+    SignInNeeded,
+    RateLimited(u64),
+    Refused(str),
+    TooLarge,
+    Http { status: u16, why: str },
+    Network(str),
+    Decode(str),
+    Config(str),
+    Superseded,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .DeveloperToken => "Bramley's developer token was rejected",
+            .SignInNeeded => "sign in needed",
+            .Superseded => "superseded by a newer search",
+            .RateLimited(seconds) => "Apple Music is rate limiting; retry in $seconds s",
+            .Refused(why) => "request refused: $why",
+            .TooLarge => "response over $MAX_BODY bytes",
+            .Http { status, why } => "HTTP $status: $why",
+            .Network(why) => why.clone(),
+            .Decode(why) => why.clone(),
+            .Config(why) => why.clone(),
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shelf { Playlists, Albums, Songs, Artists }
+
+priv fn Shelf.name(s: Shelf) -> str {
+    match s {
+        .Playlists => "playlists",
+        .Albums => "albums",
+        .Songs => "songs",
+        .Artists => "artists",
+    }
+}
+
+priv struct Front { scope: str, id: str }
+
+pub struct Client {
+    priv user_agent: str
+    priv front: Mutex<Option<Front>>
+    priv store: Option<view Store>
+    priv limiter: Option<view Limiter>
+}
+
+pub fn Client.new(move user_agent: str, move store: Option<view Store>, move limiter: Option<view Limiter>) -> Client from { store, limiter } {
+    Client { user_agent, front: Mutex.new(.None), store, limiter }
+}
+
+pub fn Client.close(move c: Client) {
+    let Client { user_agent: _, front, store: _, limiter: _ } = move c
+    let _ = Mutex.into_inner(move front)
+}
+
+pub struct Session {
+    priv client: view Client
+    priv tokens: Tokens
+    priv scope: Option<str>
+    priv epoch: u64
+    pub offline: bool = false
+    pub reuse_ns: Option<u64> = .None
+}
+
+pub fn Client.session(c: Client) -> Session from { c } needs { Hooks } fails { Error } {
+    let tokens = try { Hooks.tokens()? } catch { NoTokens { why } => fail .Config(why) }
+    let scope: Option<str> = match tokens.user {
+        .Some(user) => .Some(digest([user])),
+        .None => .None,
+    }
+    if scope.is_none() { c.forget_front() }
+    let epoch = match c.store {
+        .Some(store) => store.epoch(),
+        .None => 0,
+    }
+    Session { client: c, tokens, scope, epoch }
+}
+
+priv fn Client.forget_front(c: Client) { c.front.with { f => f = .None } }
+
+priv fn cache_read(s: Session, target: str, counts_as_use: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if s.client.store is .Some(store) && s.scope is .Some(scope) {
+        return if counts_as_use { store.get(["api", scope, target]) } else { store.peek(["api", scope, target]) }
+    }
+    .None
+}
+
+priv fn cache_write(s: Session, target: str, body: [u8]) needs { std.sys.Fs } {
+    if s.client.store is .Some(store) && s.scope is .Some(scope) { store.put(["api", scope, target], body, s.epoch) }
+}
+
+priv fn cache_forget(s: Session, target: str) needs { std.sys.Fs } {
+    if s.client.store is .Some(store) && s.scope is .Some(scope) { store.remove(["api", scope, target]) }
+}
+
+priv fn cache_age(s: Session, target: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if s.client.store is .Some(store) && s.scope is .Some(scope) { return store.age(["api", scope, target]) }
+    .None
+}
+
+pub fn Session.cached(s: Session) -> bool { s.client.store.is_some() && s.scope.is_some() }
+
+priv fn live(s: Session) -> bool needs { Hooks } {
+    match s.client.limiter {
+        .Some(limiter) => limiter.check().is_none(),
+        .None => true,
+    }
+}
+
+priv fn unreadable(bad: std.json.Bad, body: [u8]) -> Error {
+    let at = bad.location(body)
+    .Decode("unreadable response at line ${at.line} column ${at.column}")
+}
+
+priv fn fetch_page(s: Session, target: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let body = fetch(s, target)?
+    try { Page.parse(body)? } catch { bad => fail unreadable(bad, body) }
+}
+
+pub fn Session.storefront(s: Session) -> str needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let known: Option<str> = s.client.front.with { f =>
+        if f is .Some(front) && s.scope == .Some(front.scope.clone()) { .Some(front.id.clone()) } else { .None }
+    }
+    if known is .Some(id) { return id.clone() }
+    if s.offline {
+        if s.client.store is .Some(store) && s.tokens.user is .Some(user) && store.storefront(user) is .Some(id) && segment(id) {
+            return id.clone()
+        }
+        fail not_cached()
+    }
+    let body = fetch(s, "/v1/me/storefront")?
+    let first = try { first_id(body)? } catch { bad => fail unreadable(bad, body) }
+    let .Some(id) = first else { fail .Decode("no usable storefront") }
+    if !segment(id) { fail .Decode("no usable storefront") }
+    if s.client.store is .Some(store) && s.tokens.user is .Some(user) { store.remember_storefront(user, id, s.epoch) }
+    if s.scope is .Some(scope) {
+        let front = Front { scope: scope.clone(), id: id.clone() }
+        s.client.front.with { f => f = .Some(front.clone()) }
+    }
+    id
+}
+
+pub fn Session.search(s: Session, term: str) -> SearchResults needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let encoded = ""
+    std.enc.push_percent(mut encoded, term, .Component)
+    let body = fetch(s, "/v1/catalog/${s.storefront()?}/search?term=$encoded&$SEARCH_QUERY")?
+    try { SearchResults.parse(body)? } catch { bad => fail unreadable(bad, body) }
+}
+
+pub fn Session.album(s: Session, id: str) -> Detail needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    detail(s, "albums", id)?
+}
+
+pub fn Session.playlist(s: Session, id: str) -> Detail needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    detail(s, "playlists", id)?
+}
+
+priv fn detail(s: Session, kind: str, id: str) -> Detail needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_id(id)?
+    let body = fetch(s, "/v1/catalog/${s.storefront()?}/$kind/$id")?
+    let found = try { Detail.parse(body)? } catch { bad => fail unreadable(bad, body) }
+    let .Some(first) = found else { fail .Decode("no $kind in the response") }
+    first
+}
+
+pub fn Session.library(s: Session, shelf: Shelf) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    fetch_page(s, "$LIBRARY${shelf.name()}?$LIBRARY_LIMIT")?
+}
+
+pub fn Session.playlist_tracks(s: Session, id: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    related(s, "playlists", id, "tracks")?
+}
+
+pub fn Session.album_tracks(s: Session, id: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    related(s, "albums", id, "tracks")?
+}
+
+pub fn Session.artist_albums(s: Session, id: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    related(s, "artists", id, "albums")?
+}
+
+pub fn Session.library_artist(s: Session, id: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_id(id)?
+    fetch_page(s, "${LIBRARY}artists/$id")?
+}
+
+pub fn Session.catalog_artist_albums(s: Session, id: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_id(id)?
+    fetch_page(s, "/v1/catalog/${s.storefront()?}/artists/$id/albums?limit=25")?
+}
+
+pub fn Session.recently_played(s: Session) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    fetch_page(s, "/v1/me/recent/played")?
+}
+
+priv fn related_target(kind: str, id: str, relationship: str) -> str fails { Error } {
+    check_id(id)?
+    "$LIBRARY$kind/$id/$relationship?$LIBRARY_LIMIT"
+}
+
+priv fn tracks_age(s: Session, kind: str, id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(target) = (try related_target(kind, id, "tracks")) else { return .None }
+    cache_age(s, target)
+}
+
+priv fn related(s: Session, kind: str, id: str, relationship: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let target = related_target(kind, id, relationship)?
+    let none = "$NO_RELATED$relationship"
+    try { fetch_page(s, target)? } catch {
+        Error.Http { status, why } if status == 404 && why == none => {
+            if live(s) { cache_write(s, target, EMPTY_PAGE) }
+            Page { total: .Some(0) }
+        }
+        _ => ?
+    }
+}
+
+pub fn Session.next(s: Session, next: str) -> Page needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !next.starts_with(LIBRARY) || next.contains("limit=") { return fetch_page(s, next)? }
+    let joint = if next.contains("?") { "&" } else { "?" }
+    fetch_page(s, "$next$joint$LIBRARY_LIMIT")?
+}
+
+pub fn Session.all(s: Session, move first: Page) -> (Vec<Item>, bool) needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let Page { items, next, total: _ } = move first
+    for _ in 0..MAX_PAGES {
+        let .Some(link) = next else { return (items, false) }
+        let Page { items: more, next: after, total: _ } = s.next(link)?
+        items.append_move(move more)
+        next = after
+    }
+    (items, next.is_some())
+}
+
+priv fn not_cached() -> Error { .Network("not cached") }
+
+priv fn check_id(id: str) fails { Error } {
+    if !segment(id) { fail .Refused("${std.json.encode(id.clone())} is not an id") }
+}
+
+priv fn fetch(s: Session, target: str) -> Vec<u8> needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let secrets = [s.tokens.developer.clone(), s.tokens.user.clone().unwrap_or("")]
+    if !allowed(target) { fail .Refused("${std.json.encode(redact(path_of(target), secrets))} is not an allowed API path") }
+    let me = target.starts_with("/v1/me/")
+    let keep = browse(target)
+    if s.offline {
+        if keep && cache_read(s, target, true) is .Some(body) { return body.clone() }
+        fail not_cached()
+    }
+    if keep && s.reuse_ns is .Some(max) && cache_age(s, target) is .Some(age) && age < max && cache_read(s, target, false) is .Some(body) {
+        return body.clone()
+    }
+    let request = Request { method: "GET", url: "$API_BASE$target", headers: [], body: [], limits: Limits { max_body: MAX_BODY } }
+    request.headers.push(Header { name: "authorization", value: "Bearer ${s.tokens.developer}" })
+    request.headers.push(Header { name: "user-agent", value: s.client.user_agent.clone() })
+    if me {
+        let .Some(user) = s.tokens.user else { fail .SignInNeeded }
+        request.headers.push(Header { name: "music-user-token", value: user.clone() })
+    }
+    let budget = RETRY_BUDGET_S
+    let retries: u64 = 0
+    loop {
+        let response = send(s, mut request, secrets)?
+        let status = response.status
+        let wait = retry_after(response.headers)
+        if response.body.len() > MAX_BODY { fail .TooLarge }
+        if s.client.limiter is .Some(limiter) { limiter.observe(status, wait) }
+        if status == 200 {
+            if keep && live(s) { cache_write(s, target, response.body) }
+            return response.body
+        }
+        if status == 401 || status == 403 { s.client.forget_front() }
+        if status == 401 { fail .DeveloperToken }
+        if status == 403 && me {
+            if keep && s.client.limiter.is_none() { cache_forget(s, target) }
+            fail .SignInNeeded
+        }
+        if status == 429 {
+            if wait > budget || retries >= MAX_RETRIES { fail .RateLimited(wait) }
+            budget -= wait
+            retries += 1
+            std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
+            continue
+        }
+        if status >= 300 && status < 400 { fail .Refused("redirect (HTTP $status) not followed") }
+        fail .Http { status, why: redact(apple_detail(response.body), secrets) }
+    }
+}
+
+priv fn send(s: Session, mut request: Request, secrets: [str]) -> Response needs { Http, Hooks, std.sys.Clock } fails { Error } {
+    request.fresh = false
+    spend(s)?
+    try { Http.send(request)? } catch {
+        HttpError.TooLarge => fail .TooLarge
+        HttpError.Transport(first) => {
+            if (try spend(s)).is_err() { fail .Network(redact(first, secrets)) }
+            request.fresh = true
+            try { Http.send(request)? } catch {
+                HttpError.TooLarge => fail .TooLarge
+                HttpError.Transport(second) => fail .Network(redact(second, secrets))
+            }
+        }
+    }
+}
+
+priv fn spend(s: Session) needs { Hooks, std.sys.Clock } fails { Error } {
+    if s.client.limiter is .Some(limiter) && limiter.spend(true) is .Some(stop) { fail .Refused("warm stopped: ${stop.name()}") }
+}
+
+pub fn retry_after(headers: [Header]) -> u64 {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "retry-after") {
+            return std.num.min(std.num.parse_u64(h.value.trim()) ?? UNREADABLE_RETRY_AFTER_S, MAX_RETRY_AFTER_S)
+        }
+    }
+    1
+}
+
+@derive(std.Json)
+priv struct AppleError { detail: Option<str> = .None, title: Option<str> = .None }
+
+@derive(std.Json)
+priv struct AppleErrors { errors: Vec<AppleError> = [] }
+
+priv fn apple_detail(body: [u8]) -> str {
+    let read: Result<AppleErrors, std.json.Bad> = try std.json.decode_bytes<AppleErrors>(body)
+    if read is .Ok(found) && found.errors.len() > 0 {
+        if found.errors[0].detail is .Some(why) { return why.clone() }
+        if found.errors[0].title is .Some(why) { return why.clone() }
+    }
+    "Apple Music returned an error"
+}
+
+priv fn path_of(target: str) -> str from {} {
+    let end = target.find("?") ?? target.len()
+    target[0..end].clone()
+}
+
+priv fn segments(path: str) -> Vec<str> from {} {
+    if !path.starts_with("/") { return [] }
+    let parts = [part.clone() for part in path.split("/")]
+    for i in 1..parts.len() { if !segment(parts[i]) { return [] } }
+    parts
+}
+
+priv fn query_ok(target: str) -> bool {
+    for i in path_of(target).len()..target.len() {
+        let b = target.byte(i)
+        if b <= ' ' || b >= 127 || b == '#' || b == '"' || b == '<' || b == '>' || b == '\\' { return false }
+    }
+    true
+}
+
+pub fn allowed(target: str) -> bool {
+    let p = segments(path_of(target))
+    if p.len() == 0 || !query_ok(target) { return false }
+    if browse(target) { return true }
+    let path = path_of(target)
+    path == "/v1/me/storefront" || path == "/v1/me/recent/played" || (p.len() == 5 && p[1] == "v1" && p[2] == "catalog" && p[4] == "search")
+}
+
+pub fn browse(target: str) -> bool {
+    let p = segments(path_of(target))
+    if p.len() < 5 || p[1] != "v1" { return false }
+    let artists = p[4] == "artists"
+    let collection = p[4] == "albums" || p[4] == "playlists"
+    let list = p.len() == 7 && ((collection && p[6] == "tracks") || (artists && p[6] == "albums"))
+    if p[2] == "me" && p[3] == "library" {
+        return list || (p.len() == 5 && (collection || p[4] == "songs" || artists)) || (p.len() == 6 && artists)
+    }
+    p[2] == "catalog" && (list || (p.len() == 6 && collection))
+}

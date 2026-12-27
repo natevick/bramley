@@ -1,0 +1,342 @@
+namespace desk
+
+priv const APP: str = "test.app"
+
+priv struct Lines { seen: Mutex<Vec<str>> }
+
+priv fn Lines.new() -> Lines { Lines { seen: Mutex.new([]) } }
+
+priv fn Lines.close(move l: Lines) {
+    let Lines { seen } = move l
+    let _ = Mutex.into_inner(move seen)
+}
+
+priv fn Lines.all(l: Lines) -> Vec<str> { l.seen.with { seen => seen.clone() } }
+
+priv fn Lines.take(l: Lines, line: str) -> Option<str> {
+    l.seen.with { seen => seen.push(line.clone()) }
+    match line {
+        "show" | "ping" => .Some("ok"),
+        "now" => .Some("playing\tGo"),
+        "two" => .Some("one\ntwo"),
+        _ => .None,
+    }
+}
+
+priv fn serve_lines(s: Slot, listener: std.os.Fd, l: Lines) needs { std.sys.Net, std.sys.Poll } {
+    s.serve(listener) { line => l.take(line) }
+}
+
+priv fn claim_name(s: Slot, request: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match (try s.claim(request)) {
+        .Ok(held) => {
+            let (lock, listener) = Held.lock_and_listener(move held)
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Fs.close_quiet(move lock)
+            "first"
+        }
+        .Err(.Unguarded(e)) => "unguarded: ${e.kind}",
+        .Err(.Running(reply)) => "running $reply",
+        .Err(.Declined) => "declined",
+        .Err(.Unanswered) => "unanswered",
+    }
+}
+
+priv fn first(s: Slot, request: str) -> (std.os.Fd, std.os.Fd) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotFound } {
+    match (try s.claim(request)) {
+        .Ok(held) => Held.lock_and_listener(move held),
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn sent(s: Slot, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    try { s.send(request)? } catch { e => "failed: $e" }
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+test "a second launch hands its request to the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            assert claim_name(slot, "show") == "running ok"
+            assert sent(slot, "now") == "playing\tGo"
+            assert sent(slot, "two") == "one two"
+        }
+        assert lines.all() == ["show", "now", "two"]
+    }
+}
+
+test "a declined request is told apart from a silent copy, at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            assert sent(slot, "frobnicate") == "failed: the running copy declined the request"
+            let started = std.sys.Clock.now()
+            assert claim_name(slot, "frobnicate") == "declined"
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            assert sent(slot, "show\nshow") == "failed: a request is one line"
+        }
+        assert lines.all() == ["frobnicate", "frobnicate"]
+    }
+}
+
+test "sending with nothing running says so" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        assert sent(Slot.at(dir.join("run"), APP), "show") == "failed: no copy is running"
+    }
+}
+
+test "a scoped slot runs beside the default" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let demo = slot.scoped("demo")
+        assert demo.dir() != slot.dir()
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        assert claim_name(demo, "show") == "first"
+        let sneaky = slot.scoped("../../elsewhere")
+        assert sneaky.dir() == "${slot.dir()}/scope-_.._elsewhere"
+    }
+}
+
+test "a holder that does not answer is reported" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot { startup_wait: 300_000_000, ..Slot.at(dir.join("run"), APP) }
+        let held = lock_slot(slot.dir())?
+        assert held.is_some()
+        assert claim_name(slot, "show") == "unanswered"
+        if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    }
+}
+
+priv fn lockable(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken = lock_slot(dir)?
+    if move taken is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+        return true
+    }
+    false
+}
+
+test "the lock is free again once its holder is gone" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let run = dir.join("run")
+        let held = lock_slot(run)?
+        let second = lockable(run) ?? true
+        assert held.is_some() && !second
+        if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        assert lockable(run)?
+    }
+}
+
+priv struct Race { slot: Slot, stop: std.sync.WaitFlag, tally: Mutex<Vec<str>> }
+
+priv fn race_serve(s: Slot, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } { s.serve(listener) { _ => .Some("ok") } }
+
+priv fn race_launch(r: Race) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    match (try r.slot.claim("ping")) {
+        .Ok(held) => {
+            let (lock, listener) = Held.lock_and_listener(move held)
+            defer std.sys.Fs.close_quiet(move lock)
+            defer std.sys.Net.close_quiet(move listener)
+            r.tally.with { found => found.push("first") }
+            scope {
+                let server = fork { race_serve(r.slot, listener) }
+                defer std.tasks.Task.cancel(move server)
+                let _ = r.stop.wait_timeout(20_000_000_000)
+            }
+        }
+        .Err(.Unguarded(_)) => r.tally.with { found => found.push("unguarded") },
+        .Err(.Running(reply)) => r.tally.with { found => found.push(reply.clone()) },
+        .Err(.Declined) => r.tally.with { found => found.push("declined") },
+        .Err(.Unanswered) => r.tally.with { found => found.push("unanswered") },
+    }
+    if r.tally.with({ found => found.len() == 4 }) { r.stop.notify_all() }
+}
+
+test "simultaneous launches make one running copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..10 {
+            let dir = Scratch.new()?
+            defer Scratch.close(move dir)
+            let race = Race { slot: Slot.at(dir.join("run"), APP), stop: std.sync.WaitFlag.new(), tally: Mutex.new([]) }
+            all { race_launch(race), race_launch(race), race_launch(race), race_launch(race) }
+            let Race { slot: _, stop, tally } = move race
+            std.sync.WaitFlag.close(move stop)
+            let found = Mutex.into_inner(move tally)
+            found.sort()
+            assert found == ["first", "ok", "ok", "ok"]
+        }
+    }
+}
+
+test "a socket left by a crash is replaced and files are private" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let run = dir.join("deep/run")
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.write_text(std.path.join(run, SOCKET_FILE), "stale")?
+        let slot = Slot.at(run, APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            assert sent(slot, "ping") == "ok"
+        }
+        assert mode_of(run)? == 0o700
+        assert mode_of(std.path.join(run, LOCK_FILE))? == 0o600
+        assert mode_of(std.path.join(run, SOCKET_FILE))? == 0o600
+    }
+}
+
+test "directories the slot had to make are private too" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let (lock, listener) = first(Slot.at(dir.join("a/b"), APP), "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        assert mode_of(dir.join("a"))? == 0o700 && mode_of(dir.join("a/b"))? == 0o700
+    }
+}
+
+test "the default slot is per app, private to the user, and scopes stay inside it" {
+    provide { std.sys.Env.Test } {
+        assert Slot.new("bramley").dir() == "/tmp/bramley-instance"
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert Slot.new("bramley").dir() == "/home/u/.local/share/bramley/instance"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        assert Slot.new("bramley").dir() == "/data/bramley/instance"
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "relative")
+        assert Slot.new("bramley").dir() == "/data/bramley/instance"
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let one = Slot.new("rocks.example.One")
+        assert one.dir() == "/run/user/1000/rocks.example.one"
+        assert one.dir() != Slot.new("rocks.example.Two").dir()
+        assert one.scoped("demo").dir() == "/run/user/1000/rocks.example.one/scope-demo"
+        std.sys.Env.Test.set("FLATPAK_ID", "org.x")
+        assert Slot.new("bramley").dir() == "/run/user/1000/app/org.x"
+    }
+}
+
+priv fn raw_exchange(slot: Slot, text: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(slot.socket_path())?
+    defer std.sys.Net.close_quiet(move fd)
+    exchange(fd, text)?
+}
+
+test "a client without the prefix gets nothing, and a stranger's reply is not taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            assert sent(Slot.at(slot.dir(), "other.app"), "show") == "failed: the channel is not the app's"
+            assert raw_exchange(slot, "GET /test.app:show HTTP/1.1\r\nHost: localhost\r\n\r\n")? == ""
+            assert raw_exchange(slot, "test.app:show\r\n")? == "test.app:ok\n"
+        }
+        assert lines.all() == ["show"]
+    }
+}
+
+test "oversized and stalled clients do not block the listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            let flood = std.sys.Unix.connect(slot.socket_path())?
+            defer std.sys.Net.close_quiet(move flood)
+            let _ = try std.sys.Net.send(flood, std.bytes.of_str("a".repeat(REQUEST_LIMIT * 2)))
+            let stalled = std.sys.Unix.connect(slot.socket_path())?
+            defer std.sys.Net.close_quiet(move stalled)
+            std.sys.Net.send(stalled, std.bytes.of_str("test.app:sh"))?
+            let started = std.sys.Clock.now()
+            assert sent(slot, "ping") == "ok"
+            assert std.sys.Clock.now() - started < REQUEST_TIME * 3
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(stalled, mut got)? == 0
+        }
+        assert lines.all() == ["ping"]
+    }
+}
+
+test "a long link fits in a request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let slot = Slot.at(dir.join("run"), APP)
+        let (lock, listener) = first(slot, "show")?
+        defer std.sys.Fs.close_quiet(move lock)
+        defer std.sys.Net.close_quiet(move listener)
+        let link = "open spotify:search:${"%E6%9D%B1".repeat(1000)}"
+        assert link.len() > 8 * 1024
+        let lines = Lines.new()
+        defer Lines.close(move lines)
+        scope {
+            let server = fork { serve_lines(slot, listener, lines) }
+            defer std.tasks.Task.cancel(move server)
+            assert sent(slot, link) == "failed: the running copy declined the request"
+        }
+        assert lines.all() == [link]
+    }
+}
+
+test "a slot that cannot listen runs unguarded, says why, and lets the lock go" {
+    provide { std.sys.Host } {
+        let dir = Scratch.new()?
+        defer Scratch.close(move dir)
+        let deep = dir.join("d".repeat(120))
+        assert claim_name(Slot.at(deep, APP), "show") == "unguarded: File name too long"
+        assert lockable(deep)?
+    }
+}

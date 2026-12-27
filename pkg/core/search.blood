@@ -1,0 +1,193 @@
+namespace core
+
+pub const DEBOUNCE_NS: u64 = 250_000_000
+pub const SEARCH_DEADLINE_NS: u64 = 10_000_000_000
+
+@derive(Eq)
+pub enum Searching { Idle, Loading(u64), Empty, Results(api.SearchResults), Failed { why: str, kind: str } }
+
+@derive(Copy, Eq)
+priv enum Recent { Unasked, Asked(u64), Answered }
+
+priv struct Pending { term: str, due: u64, limit: Option<u64> }
+
+pub struct Search {
+    pub state: Searching = .Idle
+    pub art: Art
+    pub recent_art: Art
+    priv pending: Option<Pending> = .None
+    priv awaited: u64 = 0
+    priv seq: u64 = 0
+    priv asked: u64 = 0
+    priv took: Option<u64> = .None
+    priv recent: Recent = .Unasked
+    priv albums: Vec<api.Item> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchStatus {
+    pub state: str
+    pub error: Option<str>
+    pub results: u64
+    pub songs: u64
+    pub albums: u64
+    pub artists: u64
+    pub playlists: u64
+    pub recent: u64
+    pub ms: Option<u64>
+    pub art: u64
+    pub seq: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Group { Artists, Songs, Albums, Playlists }
+
+priv const GROUPS: [Group; 4] = [.Artists, .Songs, .Albums, .Playlists]
+
+pub fn Search.new(art_prefix: Option<str>) -> Search {
+    Search { art: Art.new(.Search, art_prefix), recent_art: Art.new(.Recent, art_prefix) }
+}
+
+priv fn Search.ask(mut s: Search, term: str, due: u64, limit: Option<u64>) {
+    s.pending = .Some(Pending { term: term.trim().clone(), due, limit })
+}
+
+pub fn Search.edited(mut s: Search, term: str, now: u64) { s.ask(term, after(now, DEBOUNCE_NS), .None) }
+
+pub fn Search.enter(mut s: Search, term: str, now: u64) { s.ask(term, now, .None) }
+
+pub fn Search.enter_by(mut s: Search, term: str, now: u64, limit: u64) { s.ask(term, now, .Some(limit)) }
+
+pub fn Search.due(s: Search) -> Option<u64> { if s.pending is .Some(p) { .Some(p.due) } else { .None } }
+
+pub fn Search.next_due(s: Search) -> Option<u64> {
+    earlier(s.due(), if s.state is .Loading(deadline) { .Some(deadline + 1) } else { .None })
+}
+
+pub fn Search.tick(mut s: Search, now: u64, signed_in: bool, mut ids: Ids) -> Option<api.Job> {
+    if !signed_in {
+        s.pending = .None
+        s.recent = .Unasked
+        s.albums = []
+        s.recent_art.clear()
+        if s.state != .Idle { s.replace(.Idle) }
+        return .None
+    }
+    if s.state is .Loading(deadline) && now > deadline { s.replace(.Failed { why: "the search timed out", kind: "Timeout" }) }
+    let ready = s.pending is .Some(p) && p.due <= now
+    if !ready { return .None }
+    let taken: Option<Pending> = std.mem.replace(mut s.pending, .None)
+    let .Some(p) = move taken else { return .None }
+    if p.term.is_empty() {
+        s.replace(.Idle)
+        return .None
+    }
+    let end = after(now, SEARCH_DEADLINE_NS)
+    s.replace(.Loading(end))
+    s.asked = now
+    s.took = .None
+    s.awaited = ids.next()
+    .Some(api.Job { id: s.awaited, call: .Search(p.term.clone()), deadline: std.num.min(p.limit ?? end, end), supersedable: true })
+}
+
+pub fn Search.recent_job(mut s: Search, now: u64, wanted: bool, mut ids: Ids) -> Option<api.Job> {
+    if !wanted || s.recent != .Unasked { return .None }
+    let id = ids.next()
+    s.recent = .Asked(id)
+    .Some(api.Job { id, call: .RecentlyPlayed, deadline: after(now, SEARCH_DEADLINE_NS) })
+}
+
+priv fn Search.replace(mut s: Search, move state: Searching) {
+    s.seq += 1
+    s.awaited = 0
+    s.state = state
+    s.art.clear()
+}
+
+pub fn Search.receive(mut s: Search, a: api.Answer, now: u64) -> bool {
+    if s.recent == .Asked(a.id) {
+        s.recent = .Answered
+        if a.result is .Ok(.Page(page)) {
+            s.albums = [item.clone() for item in page.items if item.kind is .Albums | .LibraryAlbums]
+        }
+        return true
+    }
+    if s.awaited == 0 || a.id != s.awaited { return false }
+    s.awaited = 0
+    s.took = .Some(std.u64.saturating_sub(now, s.asked))
+    s.state = match a.result {
+        .Ok(.Search(r)) => if groups(r).is_empty() { .Empty } else { .Results(r.clone()) },
+        .Ok(_) => .Failed { why: "the search could not run", kind: "Reply" },
+        .Err(e) => .Failed { why: cause(e), kind: variant(e) },
+    }
+    true
+}
+
+pub fn Search.recents(s: Search, query: str) -> [api.Item] {
+    let shown = query.trim().is_empty() && s.state is .Idle
+    s.albums[0..if shown { s.albums.len() } else { 0u64 }]
+}
+
+pub fn Search.status(s: Search) -> SearchStatus {
+    let (state, error): (str, Option<str>) = match s.state {
+        .Idle => ("idle", .None),
+        .Loading(_) => ("loading", .None),
+        .Empty => ("empty", .None),
+        .Results(_) => ("results", .None),
+        .Failed { kind, .. } => ("error", .Some(kind.clone())),
+    }
+    let (songs, albums, artists, playlists): (u64, u64, u64, u64) = match s.state {
+        .Results(r) => (r.songs.items.len(), r.albums.items.len(), r.artists.items.len(), r.playlists.items.len()),
+        _ => (0, 0, 0, 0),
+    }
+    let ms: Option<u64> = if s.took is .Some(ns) { .Some(ns / 1_000_000) } else { .None }
+    SearchStatus { state, error, results: songs + albums + artists + playlists, songs, albums, artists, playlists, recent: s.albums.len(), ms, art: s.art.held(), seq: s.seq }
+}
+
+pub fn cause(e: api.Error) -> str {
+    match e {
+        .DeveloperToken | .SignInNeeded | .RateLimited(_) => "$e",
+        .Http { status, .. } => "Apple Music answered HTTP $status",
+        .Network(_) => "Apple Music could not be reached",
+        .Config(why) => why.clone(),
+        .Refused(_) | .TooLarge | .Decode(_) | .Superseded => "the search could not run",
+    }
+}
+
+priv fn variant(e: api.Error) -> str {
+    match e {
+        .DeveloperToken => "DeveloperToken",
+        .SignInNeeded => "SignInNeeded",
+        .RateLimited(_) => "RateLimited",
+        .Refused(_) => "Refused",
+        .TooLarge => "TooLarge",
+        .Http { .. } => "Http",
+        .Network(_) => "Network",
+        .Decode(_) => "Decode",
+        .Config(_) => "Config",
+        .Superseded => "Superseded",
+    }
+}
+
+pub fn in_group(r: api.SearchResults, group: Group) -> [api.Item] {
+    match group {
+        .Artists => r.artists.items.view_of(),
+        .Songs => r.songs.items.view_of(),
+        .Albums => r.albums.items.view_of(),
+        .Playlists => r.playlists.items.view_of(),
+    }
+}
+
+pub fn groups(r: api.SearchResults) -> Vec<Group> {
+    [group for group in GROUPS if in_group(r, group).len() > 0]
+}
+
+pub fn clicked(item: api.Item) -> Option<Click> {
+    match item.kind {
+        .Songs => if (try desk.catalog_id(item.id)).is_ok() { .Some(.Play(.PlaySong(item.id.clone()))) } else { .None },
+        .Albums => .Some(.Open(.Album(item.id.clone()))),
+        .Playlists => .Some(.Open(.Playlist(item.id.clone()))),
+        .Artists => .Some(.Open(.Artist(item.id.clone()))),
+        _ => .None,
+    }
+}

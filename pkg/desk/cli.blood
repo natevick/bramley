@@ -1,0 +1,316 @@
+namespace desk
+
+pub const APP_ID: str = "bramley"
+pub const USAGE: u8 = 2
+pub const NOT_RUNNING: u8 = 3
+pub const REFUSED: u8 = 5
+pub const LATE: str = "the app did not answer in time; the command was not applied"
+pub const REPLY_MARGIN: u64 = 1_000_000_000
+
+priv const FAILED: u8 = 1
+priv const MAX_ID: u64 = 64
+priv const APPLY_MS: u64 = 3_000
+priv const NS_PER_MS: u64 = 1_000_000
+priv const AGENT: str = "mcp"
+priv const UNREADABLE: str = "the running Bramley sent an unreadable reply"
+pub const LIBRARY_VIA_MCP: str = "your library is shared only with an agent you connect through `bramley mcp`"
+priv const COMMANDS: str = "usage: bramley [play [id] | pause | toggle | next | prev | seek <seconds> | volume <0-100> | shuffle on|off | repeat off|all|one | now | queue add <id> | search <term> | open <view> | scroll top|end | sign-in | sign-out | mcp]"
+priv const VIEWS: str = "open needs home, search, playlists, albums, songs, artists, playlist:<id>, album:<id> or artist:<id>"
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, All, One }
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Top, End }
+
+@derive(Eq, Show)
+pub enum Route {
+    Home,
+    Search,
+    Artists,
+    Playlists,
+    Albums,
+    Songs,
+    Artist(str),
+    Album(str),
+    Playlist(str),
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    PlaySong(str),
+    SetShuffle(bool),
+    SetRepeat(Repeat),
+    Play,
+    Pause,
+    Seek(f64),
+    Next,
+    Previous,
+    Volume(f32),
+    QueueAdd(str),
+}
+
+@derive(Eq, Show)
+pub enum Request {
+    Show,
+    Now,
+    Toggle,
+    Search(str),
+    Library(api.Shelf),
+    Agent,
+    SignIn,
+    SignOut,
+    Go(Route),
+    Scroll(Edge),
+    Do(Action),
+}
+
+@derive(Eq, Show)
+pub struct Usage { pub why: str }
+
+@derive(Eq, Show)
+pub struct Failure { pub code: u8, pub why: str }
+
+pub linear struct Envelope {
+    pub request: Request
+    pub deadline: u64
+    priv sink: std.sync.Sink<str>
+}
+
+pub fn Envelope.expired(e: Envelope) -> bool { std.sync.wait_clock_ns() > e.deadline }
+
+pub fn Envelope.reply(move e: Envelope, text: str) {
+    let Envelope { request: _, deadline: _, sink } = move e
+    let _ = sink.try_send(text.clone())
+    std.sync.Sink.release(move sink)
+}
+
+pub fn drain(move inbox: std.sync.Channel<Envelope>) {
+    std.sync.Channel.close_drain(move inbox) { move e =>
+        let Envelope { request: _, deadline: _, sink } = move e
+        std.sync.Sink.release(move sink)
+    }
+}
+
+pub fn is_command(args: [str]) -> bool { args.len() > 0 && !args[0].starts_with("-") }
+
+pub fn parse(args: [str]) -> Request fails { Usage } {
+    let first = if args.len() > 0 { args[0].clone() } else { return .Show }
+    if first == "search" && args.len() > 1 {
+        return .Search(std.text.join([a.clone() for a in args[1..]], " "))
+    }
+    match args.len() {
+        1 => lone(first)?,
+        2 => with_word(first, args[1])?,
+        3 if first == "queue" && args[1] == "add" => .Do(.QueueAdd(catalog_id(args[2])?)),
+        _ => fail Usage { why: COMMANDS },
+    }
+}
+
+priv fn lone(word: str) -> Request fails { Usage } {
+    match word {
+        "now" => .Now,
+        "play" => .Do(.Play),
+        "pause" => .Do(.Pause),
+        "toggle" => .Toggle,
+        "next" => .Do(.Next),
+        "prev" => .Do(.Previous),
+        "sign-in" => .SignIn,
+        "sign-out" => .SignOut,
+        _ => fail Usage { why: COMMANDS },
+    }
+}
+
+priv fn with_word(word: str, value: str) -> Request fails { Usage } {
+    match word {
+        "play" => .Do(.PlaySong(catalog_id(value)?)),
+        "seek" => .Do(.Seek(seconds(value)?)),
+        "volume" => .Do(.Volume(percent(value)?)),
+        "repeat" => .Do(.SetRepeat(repeat_mode(value)?)),
+        "open" => .Go(route(value)?),
+        "shuffle" if value == "on" || value == "off" => .Do(.SetShuffle(value == "on")),
+        "library" if value == "playlists" => .Library(.Playlists),
+        "scroll" if value == "top" => .Scroll(.Top),
+        "scroll" if value == "end" => .Scroll(.End),
+        _ => fail Usage { why: COMMANDS },
+    }
+}
+
+priv fn quoted(value: str) -> str {
+    if value.len() > MAX_ID { "a value of ${value.len()} characters" } else { std.json.encode(value) }
+}
+
+priv fn seconds(value: str) -> f64 fails { Usage } {
+    let parsed = (try std.num.parse_f64(value)).ok()
+    if parsed is .Some(s) && s >= 0.0 && s <= std.f64.MAX { return s }
+    fail Usage { why: "seek needs a number of seconds, not ${quoted(value)}" }
+}
+
+priv fn percent(value: str) -> f32 fails { Usage } {
+    let digits = if value.starts_with("+") { value[1..].clone() } else { value.clone() }
+    let parsed = (try std.num.parse_u64(digits)).ok()
+    if parsed is .Some(v) && v <= 100 { return v.to_f32() / 100.0 }
+    fail Usage { why: "volume needs a whole number from 0 to 100, not ${quoted(value)}" }
+}
+
+priv fn repeat_mode(value: str) -> Repeat fails { Usage } {
+    match value {
+        "off" => .Off,
+        "all" => .All,
+        "one" => .One,
+        _ => fail Usage { why: "repeat needs off, all or one, not ${quoted(value)}" },
+    }
+}
+
+pub fn catalog_id(id: str) -> str fails { Usage } {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '.' { fail Usage { why: "${quoted(id)} is not a catalog id" } }
+    }
+    if id.is_empty() { fail Usage { why: "\"\" is not a catalog id" } }
+    id.clone()
+}
+
+priv fn route(view_name: str) -> Route fails { Usage } {
+    if (try view_name.find(":")) is .Ok(at) {
+        let id = view_name[at + 1..].clone()
+        if id.len() <= MAX_ID && api.segment(id) {
+            match view_name[..at] {
+                "album" => return .Album(id),
+                "playlist" => return .Playlist(id),
+                "artist" => return .Artist(id),
+                _ => {}
+            }
+        }
+    }
+    match std.text.ascii_lower_str(view_name) {
+        "home" => .Home,
+        "search" => .Search,
+        "artists" => .Artists,
+        "playlists" => .Playlists,
+        "albums" => .Albums,
+        "songs" => .Songs,
+        _ => fail Usage { why: "$VIEWS, not ${quoted(view_name)}" },
+    }
+}
+
+pub fn shared_fallback(dir: str, tmp: str) -> bool { dir == std.path.join(tmp, "$APP_ID-instance") }
+
+pub fn own_slot() -> Slot needs { std.sys.Env } fails { Failure } {
+    let slot = Slot.new(APP_ID)
+    if shared_fallback(slot.dir(), temp_dir()) {
+        fail Failure { code: FAILED, why: "no home or runtime directory for a private instance slot" }
+    }
+    slot
+}
+
+priv fn unix_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / NS_PER_MS }
+
+pub fn wire(args: [str]) -> str needs { std.sys.Clock } { "{${wire_fields(args)}}" }
+
+pub fn agent_wire(args: [str]) -> str needs { std.sys.Clock } { "{${wire_fields(args)},\"via\":\"$AGENT\"}" }
+
+priv fn wire_fields(args: [str]) -> str needs { std.sys.Clock } {
+    let list: Vec<str> = [a.clone() for a in args]
+    "\"args\":${std.json.encode(list)},\"deadline_ms\":${unix_ms() + APPLY_MS}"
+}
+
+pub fn deadline(client_ms: u64, now_ms: u64, now: u64) -> u64 {
+    let left = if client_ms > now_ms { client_ms - now_ms } else { 0 }
+    now + std.num.min(left, APPLY_MS) * NS_PER_MS
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+priv fn whole_field(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(found) { (try std.json.decode<u64>(std.json.encode(found))).ok() } else { .None }
+}
+
+pub fn outcome(reply: str) -> Result<(), Failure> {
+    let v = json(reply)
+    if text_field(v, "error") is .Some(why) { return .Err(Failure { code: FAILED, why }) }
+    if text_field(v, "refused") is .Some(why) { return .Err(Failure { code: REFUSED, why }) }
+    if v.get_view("results") is .Some(found) && found is .Object { .. } { return .Ok(()) }
+    if whole_field(v, "seq").is_some() { .Ok(()) } else { .Err(Failure { code: FAILED, why: UNREADABLE }) }
+}
+
+pub fn send_line(slot: Slot, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Failure } {
+    try { slot.send(line)? } catch {
+        SendError.NotRunning => fail Failure { code: NOT_RUNNING, why: "Bramley is not running (nothing at ${slot.dir()}); start it first" }
+        e => fail Failure { code: FAILED, why: "the running Bramley did not take the command: $e" }
+    }
+}
+
+priv fn failed(f: Failure) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bramley: ${f.why}")
+    f.code
+}
+
+pub fn client(slot: Slot, args: [str]) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let request = try { parse(args)? } catch { Usage { why } => return failed(Failure { code: USAGE, why: why.clone() }) }
+    if request is .Library(_) { return failed(Failure { code: USAGE, why: LIBRARY_VIA_MCP }) }
+    let reply = try { send_line(slot, wire(args))? } catch { f => return failed(f) }
+    std.sys.Stdio.write_out("$reply\n")?
+    if request is .SignIn && text_field(json(reply), "signInUrl") is .Some(url) { std.sys.Stdio.write_out("$url\n")? }
+    match outcome(reply) {
+        .Ok(_) => 0,
+        .Err(f) => failed(f),
+    }
+}
+
+pub fn api_call(request: Request) -> Option<api.Call> {
+    match request {
+        .Search(term) => .Some(.Search(term.clone())),
+        .Library(shelf) => .Some(.Library(shelf)),
+        .Show | .Now | .Toggle | .Agent | .SignIn | .SignOut | .Go(_) | .Scroll(_) | .Do(_) => .None,
+    }
+}
+
+pub fn api_reply(found: Result<api.Reply, api.Error>) -> str {
+    match found {
+        .Ok(.Search(results)) => "{\"results\":${std.json.encode(results)}}",
+        .Ok(.Page(page)) => "{\"results\":${std.json.encode(page)}}",
+        .Ok(_) => r#"{"error":"the API worker answered a different call"}"#,
+        .Err(.SignInNeeded) => r#"{"refused":"sign in needed"}"#,
+        .Err(e) => "{\"error\":${std.json.encode("$e")}}",
+    }
+}
+
+priv fn args_of(line: std.json.Value) -> Option<Vec<str>> {
+    let .Some(found) = line.get_view("args") else { return .None }
+    (try std.json.decode<Vec<str>>(std.json.encode(found))).ok()
+}
+
+priv fn queue_up(inbox: std.sync.Channel<Envelope>, request: Request, deadline_ns: u64) -> std.sync.Channel<str> {
+    let answered: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let sent = inbox.try_send(Envelope { request: request.clone(), deadline: deadline_ns, sink: answered.sink() })
+    if move sent is .Err(back) {
+        match move back {
+            .Full { item } | .Closed { item } => Envelope.reply(move item, ""),
+        }
+    }
+    answered
+}
+
+pub fn answer(inbox: std.sync.Channel<Envelope>, text: str, wake: () -> ()) -> Option<str> needs { std.sys.Clock } {
+    let line = json(text)
+    let .Some(args) = args_of(line) else { return .None }
+    let .Ok(request) = (try parse(args)) else { return .None }
+    let .Some(client_ms) = whole_field(line, "deadline_ms") else { return .None }
+    let late = "{\"error\":${std.json.encode(LATE)}}"
+    let now = std.sync.wait_clock_ns()
+    let until = deadline(client_ms, unix_ms(), now)
+    if until <= now { return .Some(late) }
+    if text_field(line, "via") == .Some(AGENT) { std.sync.Channel.release(queue_up(inbox, .Agent, until)) }
+    let answered = queue_up(inbox, request, until)
+    defer std.sync.Channel.release(move answered)
+    wake()
+    let left = std.u64.saturating_sub(until, std.sync.wait_clock_ns()) + REPLY_MARGIN
+    let got = answered.recv_timeout(left)
+    if got is .Ok(reply) { .Some(reply.clone()) } else { .Some(late) }
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "net"
+    deps: []
+    caps: [.Clock]
+    test_caps: [.Env, .Fs, .Net, .Process, .Scheduler]
+    ffi: Ffi {
+        symbols: ["bnet_*"]
+        linux: Link {
+            c_sources: ["c/net_shim.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall"]
+            libs: ["curl", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/net_shim.c", "c/bell_mac.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall"]
+            libs: ["curl"]
+        }
+    }
+}

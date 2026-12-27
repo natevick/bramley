@@ -1,0 +1,244 @@
+namespace api
+
+pub const ART_CAP: u64 = 536_870_912
+pub const API_CAP: u64 = 67_108_864
+
+priv const PRIVATE_FILE: u32 = 0o600
+priv const PRIVATE_DIR: u32 = 0o700
+priv const TEMP_TRIES: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub revalidations: u64 = 0
+    pub home_hits: u64 = 0
+}
+
+@derive(Copy)
+priv struct StoreState { epoch: u64, bytes: u64, counts: Counts }
+
+pub struct Store {
+    priv dir: str
+    priv cap: u64
+    priv state: Mutex<StoreState>
+}
+
+@derive(Eq, Show)
+pub struct HomeCell { pub id: str, pub art: str }
+
+pub fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return .Some(std.path.join(xdg, "bramley"))
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some(std.path.join(std.path.join(home, ".cache"), "bramley"))
+}
+
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(path, bytes, true)?
+}
+
+priv fn write_file(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(path)
+    loop (n: u64 = 0) {
+        let partial = "$path.$pid-${seed.wrapping_add(n)}.partial"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), .CreateNew, PRIVATE_FILE)
+        match move opened {
+            .Ok(fd) => {
+                errdefer { let _ = removed(partial) }
+                fill(move fd, bytes, durable)?
+                std.sys.Fs.rename(partial, path)?
+                break
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) || n + 1 == TEMP_TRIES { fail e }
+                continue(n + 1)
+            }
+        }
+    }
+}
+
+priv fn fill(move fd: std.os.Fd, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    if durable { std.sys.Fs.sync(fd, .Stable)? }
+}
+
+priv fn removed(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)
+    if made is .Err(e) && !(e.kind is .Exists) { fail e }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_DIR)?
+}
+
+pub fn digest(parts: [view str]) -> str {
+    let sha = std.crypto.Sha256.new()
+    for part in parts {
+        sha.update(part)
+        sha.update([0u8])
+    }
+    let sum = sha.finish()
+    std.enc.hex_str(sum[0..16])
+}
+
+pub fn Store.open(root: str, name: str, cap: u64) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(root)) is .Ok(above) { std.sys.Fs.make_dir_all(above)? }
+    private_dir(root)?
+    let dir = std.path.join(root, name)
+    private_dir(dir)?
+    Store { dir, cap, state: Mutex.new(StoreState { epoch: 0, bytes: cap, counts: Counts {} }) }
+}
+
+pub fn Store.close(move s: Store) {
+    let Store { dir: _, cap: _, state } = move s
+    let _ = Mutex.into_inner(move state)
+}
+
+pub fn Store.epoch(s: Store) -> u64 { s.state.with { st => st.epoch } }
+
+pub fn Store.counts(s: Store) -> Counts { s.state.with { st => st.counts } }
+
+pub fn Store.count_lookup(s: Store, hit: bool) {
+    s.state.with { st => if hit { st.counts.hits += 1 } else { st.counts.misses += 1 } }
+}
+
+pub fn Store.count_revalidation(s: Store) { s.state.with { st => st.counts.revalidations += 1 } }
+
+priv fn entry_path(s: Store, parts: [view str]) -> str { std.path.join(s.dir, digest(parts)) }
+
+pub fn Store.get(s: Store, parts: [view str]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = entry_path(s, parts)
+    let found = (try std.sys.Fs.read(path)).ok()
+    if found.is_some() { let _ = marked_used(path) }
+    found
+}
+
+priv fn mode_again(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_FILE)?
+}
+
+priv fn marked_used(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.os.target() is .MacOs { mode_again(path)? } else { std.sys.Fs.set_times(path, .Now, .Omit)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn Store.peek(s: Store, parts: [view str]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    (try std.sys.Fs.read(entry_path(s, parts))).ok()
+}
+
+pub fn Store.age(s: Store, parts: [view str]) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(stat) = (try std.sys.Fs.stat(entry_path(s, parts))) else { return .None }
+    .Some(std.num.max(std.i64.saturating_sub(std.sys.Clock.wall().ns, stat.modified.ns), 0).to_u64())
+}
+
+pub fn Store.put(s: Store, parts: [view str], bytes: [u8], epoch: u64) needs { std.sys.Fs } {
+    let path = entry_path(s, parts)
+    s.state.with { st =>
+        if st.epoch == epoch && (try write_file(path, bytes, false)).is_ok() {
+            st.bytes = std.u64.saturating_add(st.bytes, bytes.len())
+            if st.bytes > s.cap { st.bytes = evict(s.dir, s.cap) }
+        }
+    }
+}
+
+priv struct Cached { path: str, len: u64, used: i64 }
+
+priv fn cached_files(dir: str) -> Vec<Cached> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Cached> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(stat) && !(stat.kind is .Dir) {
+            found.push(Cached { path, len: stat.len, used: std.num.max(stat.changed.ns, stat.modified.ns) })
+        }
+    }
+    found
+}
+
+priv fn evict(dir: str, cap: u64) -> u64 needs { std.sys.Fs } {
+    let files = (try cached_files(dir)).ok() ?? []
+    files.sort_by { a, b => a.used.cmp(b.used) }
+    let total: u64 = 0
+    for f in files { total += f.len }
+    if total <= cap { return total }
+    let floor = cap / 10 * 9
+    for f in files {
+        if total <= floor { break }
+        if removed(f.path) { total -= f.len }
+    }
+    total
+}
+
+pub fn Store.remove(s: Store, parts: [view str]) needs { std.sys.Fs } { let _ = removed(entry_path(s, parts)) }
+
+pub fn Store.wipe(s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left: Option<std.sys.IoError> = s.state.with { st =>
+        st.epoch += 1
+        st.bytes = 0
+        remove_all(s.dir)
+    }
+    if left is .Some(e) { fail e.clone() }
+}
+
+priv fn remove_all(dir: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let left: Option<std.sys.IoError> = .None
+    let listed: Result<Vec<Cached>, std.sys.IoError> = try cached_files(dir)
+    match move listed {
+        .Ok(files) => {
+            for f in files {
+                if (try std.sys.Fs.remove(f.path)) is .Err(e) && !(e.kind is .NotFound) { left = .Some(e.clone()) }
+            }
+        }
+        .Err(e) => { if !(e.kind is .NotFound) { left = .Some(e) } }
+    }
+    left
+}
+
+pub fn Store.storefront(s: Store, user: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(found) = s.get(["storefront", digest([user])]) else { return .None }
+    (try std.text.from_utf8(found)).ok()
+}
+
+pub fn Store.remember_storefront(s: Store, user: str, storefront: str, epoch: u64) needs { std.sys.Fs } {
+    s.put(["storefront", digest([user])], storefront, epoch)
+}
+
+pub fn Store.home(s: Store, user: str) -> Option<Vec<HomeCell>> needs { std.sys.Fs } {
+    let .Some(found) = s.get(["home", digest([user])]) else { return .None }
+    let .Ok(rows) = (try std.json.decode_bytes<Vec<Vec<str>>>(found)) else { return .None }
+    let grid: Vec<HomeCell> = []
+    for row in rows {
+        if row.len() != 2 { return .None }
+        if segment(row[0]) { grid.push(HomeCell { id: row[0].clone(), art: row[1].clone() }) }
+    }
+    s.state.with { st => st.counts.home_hits += 1 }
+    .Some(grid)
+}
+
+pub fn Store.remember_home(s: Store, user: str, grid: [HomeCell], epoch: u64) needs { std.sys.Fs } {
+    let owner = digest([user])
+    if grid.len() == 0 { return s.remove(["home", owner]) }
+    let rows: Vec<Vec<str>> = []
+    for cell in grid { rows.push([cell.id.clone(), cell.art.clone()]) }
+    s.put(["home", owner], std.json.encode(rows), epoch)
+}
+
+pub fn segment(s: str) -> bool {
+    let named = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(letter || b == '.' || b == '-' || b == '_') { return false }
+        if b != '.' { named = true }
+    }
+    named
+}

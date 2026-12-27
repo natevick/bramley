@@ -1,0 +1,35 @@
+namespace app
+
+test "artwork fills the template at the cell pixel size" {
+    let template = "https://is1-ssl.mzstatic.com/image/thumb/a/b.jpg/{w}x{h}bb.jpg"
+    assert api.art_url(template, px(160.0, 2.0)) is .Some(url) && url.ends_with("/b.jpg/320x320bb.jpg")
+    assert px(COVER_PT, 1.25) == 120
+    assert api.art_url("https://x.mzstatic.com/{w}x{h}{c}.jpg", 96).is_none()
+}
+
+test "fifty albums fill every row at every width with covers inside the bounds" {
+    for step in 0..709 {
+        let width = (300 + step * 5).to_f32()
+        let layout = home_layout(width, 50)
+        let used = layout.columns.to_f32() * layout.cell + HOME_GAP_PT * (layout.columns - 1).to_f32()
+        assert layout.shown == 50 && layout.shown % layout.columns == 0
+        assert layout.cell >= HOME_CELL_MIN_PT && layout.cell <= HOME_CELL_MAX_PT
+        assert used <= width && width - used <= layout.columns.to_f32() / 64.0
+    }
+}
+
+test "home layout handles the edge counts and trims only when no divisor fits" {
+    let cases: Vec<(u64, f32, u64, u64)> = [
+        (0, 800.0, 7, 0), (1, 800.0, 7, 1), (2, 330.0, 3, 2), (2, 800.0, 7, 2), (12, 800.0, 6, 12), (37, 800.0, 7, 35),
+        (49, 800.0, 7, 49), (49, 330.0, 3, 48), (50, 330.0, 2, 50), (50, 800.0, 10, 50), (50, 3440.0, 25, 50),
+    ]
+    for (count, width, columns, shown) in cases {
+        let layout = home_layout(width, count)
+        assert (count, layout.columns, layout.shown) == (count, columns, shown)
+    }
+    for width in [0.0f32, -50.0, 1.0] { assert home_layout(width, 50).columns == 1 }
+}
+
+test "the home heading counts what is shown" {
+    assert home_heading(50) == "Top 50 albums" && home_heading(12) == "Top 12 albums" && home_heading(1) == "Top 1 album"
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "core"
+    deps: [
+        Dep { name: "api", source: .Path { path: "../api" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "app", source: .Path { path: "../app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "desk", source: .Path { path: "../desk" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mpris", source: .Path { path: "../mpris" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "player", source: .Path { path: "../player" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

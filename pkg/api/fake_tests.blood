@@ -1,0 +1,181 @@
+namespace api
+
+priv const DEVELOPER: str = "dev-token-fixture-0123456789"
+priv const USER: str = "user-token-fixture-9876543210"
+
+pub enum Step {
+    Answer { status: u16, retry_after: Option<str>, body: str },
+    Reset,
+    Silent,
+    TooLarge,
+}
+
+priv struct Route { path: str, steps: Vec<Step> }
+
+pub struct Hit { target: str, headers: Vec<Header>, fresh: bool }
+
+priv struct FakeState {
+    routes: Vec<Route> = []
+    hits: Vec<Hit> = []
+    developer: str = DEVELOPER
+    user: Option<str> = .Some(USER)
+    readings: u64 = 0
+    failing: u64 = 0
+    renewed: Option<str> = .None
+    rejected: Vec<str> = []
+    polls: u64 = 0
+    halt_after: u64 = 1_000_000
+    pool_dead: bool = false
+    held: bool = false
+    running: u64 = 0
+    peak: u64 = 0
+}
+
+pub shareable service Fake {
+    fn route(path: str, steps: Vec<Step>)
+    fn hits() -> Vec<Hit>
+    fn sign_in(user: Option<str>)
+    fn renew_with(token: str)
+    fn rejected() -> Vec<str>
+    fn readings() -> u64
+    fn fail_readings(n: u64)
+    fn halt_after(polls: u64)
+    fn kill_pool()
+    fn hold(on: bool)
+    fn peak() -> u64
+    fn await_request()
+}
+
+priv fn take_step(mut st: FakeState, request: Request) -> Step {
+    let target = if request.url.starts_with("$API_BASE/") { request.url[API_BASE.len()..].clone() } else { "OUTSIDE ${request.url}" }
+    let headers = [Header { name: h.name.clone(), value: h.value.clone() } for h in request.headers]
+    st.hits.push(Hit { target: target.clone(), headers, fresh: request.fresh })
+    if request.fresh { st.pool_dead = false }
+    if st.pool_dead { return .Silent }
+    for i in 0..st.routes.len() {
+        if st.routes[i].path != path_of(target) { continue }
+        let step = st.routes[i].steps[0].clone()
+        if st.routes[i].steps.len() > 1 { let _ = try st.routes[i].steps.remove(0) }
+        return step
+    }
+    status(404, "")
+}
+
+pub layer Fake.Server: Http, Hooks, Fake needs { std.sys.Clock } {
+    let state: Shared<Mutex<FakeState>> = Shared.new_mutex<FakeState>(FakeState {})
+    let changed: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move changed)
+    fn send(request: Request) -> Response fails { HttpError } {
+        Shared.with_mutex(state, { st =>
+            st.running += 1
+            st.peak = std.num.max(st.peak, st.running)
+        })
+        changed.notify_all()
+        while Shared.with_mutex(state, { st => st.held }) { let _ = changed.wait_timeout(100_000_000) }
+        let step = Shared.with_mutex(state, { st =>
+            st.running -= 1
+            take_step(mut st, request)
+        })
+        match step {
+            .Answer { status, retry_after, body } => {
+                let headers: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+                if retry_after is .Some(after) { headers.push(Header { name: "Retry-After", value: after.clone() }) }
+                Response { status, headers, body: std.bytes.of_str(body) }
+            }
+            .Reset => fail .Transport("reset while sending $DEVELOPER and $USER")
+            .Silent => {
+                std.sys.Clock.sleep(std.time.millis(request.limits.receive_ms.to_i64()))
+                fail .Transport("no response in time")
+            }
+            .TooLarge => fail .TooLarge
+        }
+    }
+    fn tokens() -> Tokens fails { NoTokens } {
+        let read = Shared.with_mutex(state, { st =>
+            st.readings += 1
+            let failing = st.failing > 0
+            if failing { st.failing -= 1 }
+            (failing, st.developer.clone(), st.user.clone())
+        })
+        if read.0 { fail NoTokens { why: "the keyring is locked" } }
+        Tokens { developer: read.1.clone(), user: read.2.clone() }
+    }
+    fn renew(rejected: str) -> bool {
+        Shared.with_mutex(state, { st =>
+            st.rejected.push(rejected.clone())
+            if st.renewed is .Some(token) { st.developer = token.clone() }
+            st.renewed.is_some()
+        })
+    }
+    fn halted() -> bool {
+        Shared.with_mutex(state, { st =>
+            st.polls += 1
+            st.polls > st.halt_after
+        })
+    }
+    fn route(path: str, steps: Vec<Step>) {
+        Shared.with_mutex(state, { st =>
+            st.routes.retain({ r => r.path != path })
+            st.routes.push(Route { path: path.clone(), steps: steps.clone() })
+        })
+    }
+    fn hits() -> Vec<Hit> { Shared.with_mutex(state, { st => st.hits.clone() }) }
+    fn sign_in(user: Option<str>) { Shared.with_mutex(state, { st => st.user = user.clone() }) }
+    fn renew_with(token: str) { Shared.with_mutex(state, { st => st.renewed = .Some(token.clone()) }) }
+    fn rejected() -> Vec<str> { Shared.with_mutex(state, { st => st.rejected.clone() }) }
+    fn readings() -> u64 { Shared.with_mutex(state, { st => st.readings }) }
+    fn fail_readings(n: u64) { Shared.with_mutex(state, { st => st.failing = n }) }
+    fn halt_after(polls: u64) { Shared.with_mutex(state, { st => st.halt_after = st.polls + polls }) }
+    fn kill_pool() { Shared.with_mutex(state, { st => st.pool_dead = true }) }
+    fn hold(on: bool) {
+        Shared.with_mutex(state, { st => st.held = on })
+        changed.notify_all()
+    }
+    fn await_request() {
+        while Shared.with_mutex(state, { st => st.running == 0 }) { let _ = changed.wait_timeout(100_000_000) }
+    }
+    fn peak() -> u64 { Shared.with_mutex(state, { st => st.peak }) }
+}
+
+priv fn ok(body: str) -> Step { .Answer { status: 200, retry_after: .None, body: body.clone() } }
+priv fn status(code: u16, body: str) -> Step { .Answer { status: code, retry_after: .None, body: body.clone() } }
+priv fn wait(after: str) -> Step { .Answer { status: 429, retry_after: .Some(after.clone()), body: "" } }
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("pkg/api/testdata/$name.json")?
+}
+
+priv fn searchable(steps: Vec<Step>) needs { Fake, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Fake.route("/v1/me/storefront", [ok(fixture("storefront")?)])
+    Fake.route("/v1/catalog/us/search", steps)
+}
+
+priv fn targets() -> Vec<str> needs { Fake } { [hit.target.clone() for hit in Fake.hits()] }
+
+priv fn asked(path: str) -> u64 needs { Fake } {
+    let n: u64 = 0
+    for target in targets() { if path_of(target) == path { n += 1 } }
+    n
+}
+
+priv fn header(hit: Hit, name: str) -> Option<str> {
+    for h in hit.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+priv fn plain() -> Client { Client.new("Bramley/test (linux)", .None, .None) }
+
+priv fn caching(store: Store) -> Client from { store } { Client.new("Bramley/test (linux)", .Some(store), .None) }
+
+priv fn songs(names: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for i in 0..names.len() {
+        rows.push("{\"id\":\"i.$i\",\"type\":\"library-songs\",\"attributes\":{\"name\":\"${names[i]}\"}}")
+    }
+    "{\"data\":[${std.text.join(rows, ",")}],\"meta\":{\"total\":${names.len()}}}"
+}
+
+priv fn names(reply: Reply) -> str {
+    let .Page(page) = reply else { return "not a page" }
+    std.text.join([item.name.clone().unwrap_or("-") for item in page.items], ",")
+}

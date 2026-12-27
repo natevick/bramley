@@ -1,0 +1,216 @@
+namespace player
+
+pub const MUSICKIT_URL: str = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
+pub const CDM_PATH: str = "/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so"
+pub const STOREFRONT_DEADLINE_MS: u64 = 10_000
+pub const STOREFRONT_BACKOFF_MS: [u64; 2] = [250, 750]
+
+pub struct Config {
+    pub cdm_path: str = CDM_PATH
+    pub audio_sink_name: str = "bramley"
+    pub output_device: Option<str> = .None
+    pub snapshot_every_ns: u64 = 250_000_000
+    pub musickit_url: str = MUSICKIT_URL
+    pub https_only: bool = true
+}
+
+pub struct Tokens { pub developer: std.Redacted<str>, pub user: std.Redacted<str> }
+
+@derive(std.Json)
+priv struct Setup {
+    developerToken: str
+    userToken: str
+    musickitUrl: str
+    build: str
+    commandWaitMs: u64
+    storefrontDeadlineMs: u64
+    storefrontBackoffMs: Vec<u64>
+    queueShown: u64
+}
+
+fn setup_js(t: Tokens, musickit_url: str) -> str {
+    let setup = std.json.encode(Setup {
+        developerToken: t.developer.expose().to_owned()
+        userToken: t.user.expose().to_owned()
+        musickitUrl: musickit_url.clone()
+        build: net.VERSION
+        commandWaitMs: COMMAND_WAIT_NS / 1_000_000
+        storefrontDeadlineMs: STOREFRONT_DEADLINE_MS
+        storefrontBackoffMs: [ms for ms in STOREFRONT_BACKOFF_MS]
+        queueShown: QUEUE_SHOWN
+    })
+    "globalThis.__bramley_player = $setup;"
+}
+
+pub fn boot(user: desk.Credentials, developer: desk.DeveloperToken) -> Tokens
+    needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Fs } fails { StartError } {
+    let held = try { user.load()? } catch { e => fail .Failed("$e") }
+    let .Some(user_token) = held else { fail .SignedOut }
+    let bearer = try { developer.get()? } catch { e => fail .Failed(e.text) }
+    Tokens { developer: bearer, user: user_token.clone() }
+}
+
+pub linear struct Keys { pub user: Shared<desk.Credentials>, pub developer: Shared<desk.DeveloperToken> }
+
+pub fn Keys.new(move user: desk.Credentials, move developer: desk.DeveloperToken) -> Keys {
+    Keys { user: Shared.new(move user), developer: Shared.new(move developer) }
+}
+
+pub fn Keys.share(k: Keys) -> Keys { Keys { user: k.user.share(), developer: k.developer.share() } }
+
+pub fn Keys.free(move k: Keys) {
+    let Keys { user, developer } = move k
+    Shared.release_with(move user) { move u => desk.Credentials.close(move u) }
+    Shared.release_with(move developer) { move d => desk.DeveloperToken.close(move d) }
+}
+
+pub linear enum Source { Stored(Keys), Given(Tokens) }
+
+pub fn Source.given(move tokens: Tokens) -> Source { .Given(move tokens) }
+
+linear struct Job { stage: Stage, source: Source, config: Config }
+
+@target(os: "linux")
+extern service Threads {
+    @c_symbol("bplayer_thread") priv fn body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+pub bundle Host = { Sys, Threads }
+
+@target(os: "linux")
+@c_fn("bplayer_thread")
+pub fn player_thread(state: u64) -> u64 {
+    provide { std.sys.Host } {
+        let bus = desk.bus_address()
+        provide { net.Curl, desk.Dbus, desk.Crypt, desk.BusAddress.At(bus) } {
+            provide {
+                Sys, desk.Keyring.System(desk.Waits {}), app.Wire(true), js.Quick, js.OpSymbols, engine.Ops, drm.Cdm, drm.Pulse, drm.SpeakerThreads
+            } { work(std.hot.box_into_inner<Job>(state)) }
+        }
+    }
+    0
+}
+
+priv fn work(move job: Job)
+    needs {
+        Sys, api.Http, desk.Keyring, js.Quick, js.OpSymbols, engine.Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads
+        std.sys.Clock, std.sys.Fs, std.sys.Stdio
+    } {
+    let Job { stage, source, config } = move job
+    match tokens_of(move source) {
+        .Ok(tokens) => { if stage.report(.Started) { play(stage, tokens, config) } }
+        .Err(why) => { let _ = stage.report(.Refused(why)) }
+    }
+    Stage.free(move stage)
+}
+
+priv fn tokens_of(move source: Source) -> Result<Tokens, StartError> needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Fs } {
+    match move source {
+        .Given(tokens) => .Ok(tokens)
+        .Stored(keys) => {
+            let got = keys.user.with({ u => keys.developer.with({ d => try boot(u, d) }) })
+            Keys.free(move keys)
+            got
+        }
+    }
+}
+
+priv fn play(stage: Stage, tokens: Tokens, config: Config)
+    needs {
+        Sys, js.Quick, js.OpSymbols, engine.Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Stdio
+    } {
+    let secrets: Vec<str> = [tokens.developer.expose().to_owned(), tokens.user.expose().to_owned()]
+    let made = try engine.Engine.new(engine.Options {
+        page: js.PageOptions { net: net.Options { https_only: config.https_only }, redact: secrets.clone() }
+        sink: .Pulse { app_name: config.audio_sink_name.clone(), device: config.output_device.clone(), server: .None }
+        cdm: .Widevine(config.cdm_path.clone())
+    })
+    match move made {
+        .Err(e) => stage.cannot_start(e.text, secrets)
+        .Ok(e) => perform_on(move e, stage, setup_js(tokens, config.musickit_url), secrets, Pace { every_ns: config.snapshot_every_ns, stall_ns: START_STALL_NS })
+    }
+}
+
+priv fn perform_on(move e: engine.Engine, stage: Stage, setup: str, secrets: Vec<str>, pace: Pace)
+    needs { Sys, js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Stdio } {
+    match std.hot.try_box_new<engine.Engine>(move e) {
+        .Ok(id) => {
+            provide { Backend.Live(id) } { perform(stage, setup, secrets, pace) }
+            engine.Engine.free(std.hot.box_into_inner<engine.Engine>(id))
+        }
+        .Err(back) => {
+            engine.Engine.free(move back)
+            stage.cannot_start("no room for the player's engine", secrets)
+        }
+    }
+}
+
+layer Backend.Live(id: u64): Backend needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock } {
+    fn tick() -> f64 {
+        let e = std.hot.box_take<engine.Engine>(id)
+        let wait = e.tick()
+        std.hot.box_put<engine.Engine>(id, move e)
+        wait
+    }
+    fn run_script(name: str, source: str) fails { js.Error } {
+        let e = std.hot.box_take<engine.Engine>(id)
+        let ran = try e.run_script(name, source)
+        std.hot.box_put<engine.Engine>(id, move e)
+        if ran is .Err(why) { fail why.clone() }
+    }
+    fn state() -> str fails { js.Error } {
+        let e = std.hot.box_take<engine.Engine>(id)
+        let read = try e.page.engine.eval("state", std.bytes.of_str("JSON.stringify(__player.state())"))
+        e.page.drain()
+        std.hot.box_put<engine.Engine>(id, move e)
+        match read {
+            .Ok(.Text(state)) => state.clone()
+            .Ok(_) => "{}"
+            .Err(why) => fail why.clone()
+        }
+    }
+    fn applied() -> u64 { std.hot.with_box<engine.Engine, u64>(id) { e => applied_in(e) } }
+    fn item_time() -> Option<f64> { std.hot.with_box<engine.Engine, Option<f64>>(id) { e => e.item_time() } }
+    fn output_failed() -> bool { std.hot.with_box<engine.Engine, bool>(id) { e => e.output_failed() } }
+    fn output_counts() -> [u64; 8] { std.hot.with_box<engine.Engine, [u64; 8]>(id) { e => e.output_counts() } }
+    fn take_dips() -> Vec<str> { std.hot.with_box_mut<engine.Engine, Vec<str>>(id) { mut e => e.take_dips() } }
+}
+
+priv fn applied_in(e: engine.Engine) -> u64 needs { js.Quick } {
+    let read = try e.page.engine.eval("applied", std.bytes.of_str("__player.applied"))
+    if read is .Ok(.Number(n)) { n.to_u64() } else { 0 }
+}
+
+pub fn start(move source: Source, config: Config, bell: Bell) -> Link needs { Sys, Threads } {
+    let (link, stage) = connect(bell)
+    match std.hot.try_box_new_shared<Job>(Job { stage: move stage, source: move source, config: config.clone() }) {
+        .Ok(id) => { if Sys.start(Threads.body(), id) != 0 { give_up(std.hot.box_into_inner<Job>(id)) } }
+        .Err(job) => give_up(move job)
+    }
+    link
+}
+
+priv fn give_up(move job: Job) needs { Sys } {
+    let Job { stage, source, .. } = move job
+    match move source {
+        .Stored(keys) => Keys.free(move keys)
+        .Given(_) => {}
+    }
+    let _ = stage.report(.Refused(.Failed("no thread for the player")))
+    Stage.free(move stage)
+}
+
+fn pinned(config: Config) -> Config needs { std.sys.Env } {
+    let named = std.sys.Env.var("PULSE_SINK") ?? ""
+    Config { output_device: if named.is_empty() { .None } else { .Some(named) }, ..config.clone() }
+}
+
+pub layer Spawner.System(keys: Keys, config: Config, bell: Bell): Spawner needs { Sys, Threads, std.sys.Env } {
+    fn spawn() -> Link { start(.Stored(keys.share()), pinned(config), bell) }
+}
+
+impl std.Show for Config {
+    fn show(c: Self, mut s: str) {
+        s.push("Config { cdm_path: ${c.cdm_path}, audio_sink_name: ${c.audio_sink_name}, output_device: ${c.output_device}, snapshot_every_ns: ${c.snapshot_every_ns} }")
+    }
+}

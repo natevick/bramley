@@ -1,0 +1,77 @@
+namespace player
+
+@target(os: "macos")
+pub shareable extern service Swift {
+    priv fn free(reply: std.ffi.CStr) = "bramley_mk_free"
+    priv fn authorization(ask: bool) -> std.ffi.CStr = "bramley_mk_authorization"
+    priv fn tokens(fresh: bool) -> std.ffi.CStr = "bramley_mk_tokens"
+    priv fn command(json: std.ffi.CStr) -> std.ffi.CStr = "bramley_mk_command"
+    priv fn snapshot(shown: i32, known: bool) -> std.ffi.CStr = "bramley_mk_snapshot"
+}
+
+@target(os: "macos")
+extern service MacThreads {
+    @c_symbol("bplayer_mac_thread") priv fn body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+pub bundle MacHost = { Sys, Swift, MacThreads }
+
+priv fn kept(reply: std.ffi.CStr) -> str needs { Swift } {
+    let read: Option<str> = try reply.to_str()
+    let copy = (read ?? "").clone()
+    Swift.free(reply)
+    copy
+}
+
+pub layer MusicKit.Apple: MusicKit needs { Swift } {
+    fn authorization(ask: bool) -> str { kept(Swift.authorization(ask)) }
+    fn tokens(fresh: bool) -> str { kept(Swift.tokens(fresh)) }
+    fn command(json: str) -> str {
+        provide { std.mem.Arena } {
+            match (try std.ffi.CStr.from_str(json)) {
+                .Ok(text) => kept(Swift.command(text))
+                .Err(_) => "{\"error\":{\"type\":\"Command\",\"message\":\"a zero byte in the command\"}}"
+            }
+        }
+    }
+    fn look(shown: u64, known: bool) -> str { kept(Swift.snapshot(shown.to_i32(), known)) }
+}
+
+pub layer Consent.MusicKit: desk.Native needs { MusicKit } {
+    fn access(ask: bool) -> Option<str> { (try authorization(ask)).ok() }
+    fn issue(fresh: bool) -> Result<desk.Pair, str> {
+        match (try musickit_tokens(fresh)) {
+            .Ok(t) => .Ok(desk.Pair { developer: std.Redacted.new<str>(t.developer.expose().to_owned()), user: std.Redacted.new<str>(t.user.expose().to_owned()) })
+            .Err(e) => .Err(e.why.clone())
+        }
+    }
+}
+
+@target(os: "macos")
+@c_fn("bplayer_mac_thread")
+pub fn mac_thread(state: u64) -> u64 {
+    provide { std.sys.Host, Sys, Swift } {
+        provide { MusicKit.Apple } {
+            let stage = std.hot.box_into_inner<Stage>(state)
+            follow_musickit(stage, MUSICKIT_LOOK_NS)
+            Stage.free(move stage)
+        }
+    }
+    0
+}
+
+priv fn refuse(move stage: Stage) needs { Sys } {
+    let _ = stage.report(.Refused(.Failed("no thread for the player")))
+    Stage.free(move stage)
+}
+
+pub layer Spawner.MusicKit(bell: Bell): Spawner needs { Sys, MacThreads } {
+    fn spawn() -> Link {
+        let (link, stage) = connect(bell)
+        match std.hot.try_box_new_shared<Stage>(move stage) {
+            .Ok(id) => { if Sys.start(MacThreads.body(), id) != 0 { refuse(std.hot.box_into_inner<Stage>(id)) } }
+            .Err(back) => refuse(move back)
+        }
+        link
+    }
+}

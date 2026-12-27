@@ -1,0 +1,92 @@
+namespace engine
+
+priv const ITEM_TIMELINE: str = r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        const sb = await fill(a.ms, a.opened, bytes);
+        await audio.setMediaKeys(await keys());
+        const settled = () => new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        const append = async (offset, data) => { sb.timestampOffset = offset; sb.appendBuffer(data); await settled(); };
+        const length = sb.buffered.end(0);
+        audio.testLength = length; L("ready");
+"#
+
+pub struct Samples { all: Vec<Sample>, length: f64 }
+
+priv fn item_samples(body: str) -> Samples
+    needs { js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Fs }
+    fails { js.Error, std.sys.IoError } {
+    let lab = new_lab()?
+    defer Lab.free(move lab)
+    lab.timeline(body)?
+}
+
+pub fn Lab.timeline(mut lab: Lab, body: str) -> Samples
+    needs { js.Quick, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads, std.sys.Clock, std.sys.Fs } fails { js.Error, std.sys.IoError } {
+    lab.with_media()?
+    let all: Vec<Sample> = []
+    let log = lab.sampled("$ITEM_TIMELINE\n$body", mut all)?
+    assert log.len() == 1
+    Samples { all: move all, length: lab.e.eval_json("audio.testLength")?.as_f64() ?? 0.0 }
+}
+
+priv fn first_at_or_after(s: Samples, raw: f64) -> Sample {
+    for x in s.all { if x.raw >= raw { return x } }
+    Sample { raw: -1.0, item: -1.0 }
+}
+
+test "item time resets at a seamless transition and then advances" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let s = item_samples(r#"
+        await append(length, bytes);
+        a.ms.endOfStream();
+        await audio.play();
+        await new Promise(r => audio.addEventListener("ended", r, { once: true }));
+        "#)?
+        let before = first_at_or_after(s, s.length - 0.5)
+        assert before.raw > 0.0 && near(before.item, before.raw, 0.05)
+        let after = first_at_or_after(s, s.length + 0.5)
+        assert after.raw > 0.0 && near(after.item, 0.5, 0.05)
+        let end = s.all[s.all.len() - 1]
+        assert end.raw > s.length + 1.0 && end.item < s.length + 0.05
+    }
+}
+
+test "item time follows a seek that carries the offset with no transition pending" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let s = item_samples(r#"
+        await append(length, bytes);
+        sb.remove(0, length);
+        await settled();
+        a.ms.endOfStream();
+        await audio.play();
+        audio.currentTime = length + 1.5;
+        await new Promise(r => audio.addEventListener("seeked", r, { once: true }));
+        await later(50);
+        "#)?
+        let x = first_at_or_after(s, s.length + 1.5)
+        assert x.raw > 0.0 && near(x.item, 1.5, 0.2)
+    }
+}
+
+test "item time follows a revert that reappends the current item at offset zero" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let s = item_samples(r#"
+        await append(length, bytes);
+        await audio.play();
+        audio.currentTime = length + 1;
+        await new Promise(r => audio.addEventListener("seeked", r, { once: true }));
+        await later(50);
+        sb.remove(0, Infinity);
+        await settled();
+        await append(0, bytes);
+        a.ms.endOfStream();
+        audio.currentTime = 1.5;
+        await new Promise(r => audio.addEventListener("seeked", r, { once: true }));
+        await later(50);
+        "#)?
+        let last = Sample { raw: -1.0, item: -1.0 }
+        for x in s.all { if x.raw >= 1.5 && x.raw < s.length { last = x } }
+        assert near(last.item, last.raw, 0.05) && near(last.item, 1.5, 0.5)
+    }
+}

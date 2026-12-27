@@ -1,0 +1,270 @@
+namespace drm
+
+linear struct Server { child: std.sys.IoChild, dir: std.r#test.TempDir, address: str }
+
+priv const WANTED: str = "wanted-null"
+priv const OTHER: str = "other-null"
+priv const TENTH: u64 = 4800
+
+priv fn Server.start() -> Server needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("drm-pulse")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    let socket = "${dir.path()}/native"
+    let args: Vec<str> = [
+        "-n", "--daemonize=no", "--exit-idle-time=-1", "--use-pid-file=no", "--log-target=null",
+        "-L", "module-native-protocol-unix socket=$socket auth-anonymous=1 auth-cookie-enabled=0",
+        "-L", "module-null-sink sink_name=$OTHER rate=48000",
+        "-L", "module-null-sink sink_name=$WANTED rate=48000",
+        "-L", "module-rescue-streams",
+    ]
+    let command = std.sys.command("pulseaudio")
+    command.args = move args
+    command.env = .Some(["PATH=/usr/bin:/bin", "HOME=${dir.path()}", "XDG_RUNTIME_DIR=${dir.path()}"])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false })?
+    let s = Server { child, dir, address: "unix:$socket" }
+    let _ = until() { s.pactl(["list", "short", "sinks"]).contains(WANTED) }
+    s
+}
+
+priv fn Server.pactl(s: Server, args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["--server=${s.address}"]
+    for a in args { all.push(a.clone()) }
+    let command = std.sys.command("pactl")
+    command.args = move all
+    let out = try std.sys.Process.run_status(command)
+    match out {
+        .Ok(o) => o.stdout.clone()
+        .Err(_) => ""
+    }
+}
+
+priv fn Server.stop(move s: Server) needs { std.sys.Process, std.sys.Fs } {
+    let Server { child, dir, .. } = move s
+    std.sys.IoChild.abort(move child)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn until(done: () -> bool from { done }) -> bool needs { std.sys.Clock } { within(5000, done) }
+
+priv fn within(ms: u64, done: () -> bool from { done }) -> bool needs { std.sys.Clock } {
+    for _ in 0..ms / 10 {
+        if done() { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn output(s: Server, device: str) -> Output needs { Pulse } fails { AudioError } {
+    Output.new(OutputOptions { app_name: "drm-test", device: .Some(device.clone()), server: .Some(s.address.clone()) })?
+}
+
+priv fn tone(frames: u64) -> Vec<i16> { Vec.filled(frames * 2, 4000) }
+
+test "a drain is acknowledged by the server, reports the clock, and a flush cancels it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            assert o.position_us() is .None
+            o.write(2_000_000, 48000, 2, tone(TENTH))
+            assert !o.drained()
+            o.drain()
+            assert until() { o.drained() || o.failed() }
+            assert !o.failed()
+            assert o.position_us() == .Some(2_100_000) && o.played_frames() == TENTH
+            o.flush()
+            assert !o.drained()
+            o.write(0, 48000, 2, tone(TENTH))
+            o.drain()
+            assert until() { o.drained() }
+            assert o.position_us() == .Some(100_000)
+            o.stop()
+            assert std.tasks.Task.join(move t).is_ok()
+        }
+    }
+}
+
+test "a named sink the server does not have fails, and no stream reaches another sink" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, "missing")?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH * 20))
+            assert until() { o.failed() }
+            assert std.tasks.Task.join(move t).err() == .Some(AudioError { text: "output device missing not found" })
+        }
+        assert o.position_us() is .None && o.played_frames() == 0
+        assert s.pactl(["list", "short", "sink-inputs"]).trim() == ""
+    }
+}
+
+test "a named sink that disappears fails the output instead of moving to another sink" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH * 300))
+            assert until() { s.pactl(["list", "short", "sink-inputs"]).trim() != "" }
+            let module = ""
+            for line in s.pactl(["list", "short", "modules"]).lines() {
+                if line.contains(WANTED) { module = line.split("\t")[0].clone() }
+            }
+            assert module != ""
+            let _ = s.pactl(["unload-module", module])
+            assert until() { o.failed() }
+            assert s.pactl(["list", "short", "sink-inputs"]).trim() == ""
+            o.stop()
+            assert std.tasks.Task.join(move t).is_err()
+        }
+    }
+}
+
+test "a lost server fails the output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH * 300))
+            assert until() { o.played_frames() > 0 }
+            let _ = s.pactl(["exit"])
+            assert until() { o.failed() }
+            assert std.tasks.Task.join(move t).is_err()
+        }
+    }
+}
+
+test "running dry is counted as an underflow and is not a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH * 3))
+            let seen: u64 = 0
+            assert until() {
+                seen += o.take_underflows()
+                seen > 0
+            }
+            assert seen == 1 && !o.failed()
+            o.stop()
+            assert std.tasks.Task.join(move t).is_ok()
+        }
+    }
+}
+
+test "a paused output takes no samples until it is resumed, and stops at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.set_paused(true)
+            o.write(0, 48000, 2, tone(TENTH * 20))
+            assert until() { o.played_frames() > 0 }
+            assert !within(500) { o.played_frames() >= TENTH * 5 }
+            o.set_paused(false)
+            o.drain()
+            assert until() { o.drained() }
+            assert o.played_frames() == TENTH * 20
+            o.stop()
+            assert std.tasks.Task.join(move t).is_ok()
+        }
+    }
+}
+
+test "gain scales samples and clamps at full scale" {
+    let b = std.bytes.Bytes.new()
+    push_scaled(mut b, [1000, -1000, 32767, -32768], 0.5)
+    push_scaled(mut b, [32767, -32768], 2.0)
+    push_scaled(mut b, [-3], 1.0)
+    let got: Vec<i16> = [std.bytes.load_u16_le(b.view_of(), i * 2).to_i16() for i in 0..7]
+    assert got == [500, -500, 16384, -16384, 32767, -32768, -3]
+}
+
+test "a speaker plays on its own thread, opens again after closing, and reports a missing sink" {
+    provide { std.sys.Host, Pulse, PulseCallbacks, SpeakerThreads } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        for rate in [48000u32, 44100] {
+            let speaker = Speaker.open(OutputOptions { app_name: "drm-test", device: .Some(WANTED), server: .Some(s.address.clone()) })?
+            speaker.set_gain(0.5)
+            speaker.write(1_000_000, rate, 2, tone(TENTH))
+            speaker.drain()
+            assert until() { speaker.drained() || speaker.failed() }
+            assert speaker.drained() && speaker.played_frames() == TENTH
+            assert speaker.position_us() == .Some(1_000_000 + (TENTH * 1_000_000 / rate.to_u64()).to_i64())
+            speaker.close()
+        }
+        assert until() { s.pactl(["list", "short", "sink-inputs"]).trim() == "" }
+        let lost = Speaker.open(OutputOptions { app_name: "drm-test", device: .Some("missing"), server: .Some(s.address.clone()) })?
+        lost.write(0, 48000, 2, tone(TENTH))
+        assert until() { lost.failed() }
+        assert lost.played_frames() == 0
+        lost.close()
+    }
+}
+
+test "flush, pause and write never wait on a stalled server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH))
+            assert until() { o.played_frames() > 0 }
+            let stop = std.sys.command("pkill")
+            stop.args = ["-STOP", "-f", s.address[5..].clone()]
+            let _ = try std.sys.Process.run_status(stop)
+            for _ in 0..200 { o.write(0, 48000, 2, tone(TENTH)) }
+            std.time.sleep(std.time.millis(300))
+            let look = std.sys.command("pgrep")
+            look.args = ["-r", "T", "-f", s.address[5..].clone()]
+            assert (try std.sys.Process.run_status(look)) is .Ok(seen) && !seen.stdout.is_empty()
+            let from = std.sys.Clock.now()
+            o.flush()
+            o.set_paused(true)
+            assert std.sys.Clock.now() - from < 500_000_000
+            o.stop()
+            let go = std.sys.command("pkill")
+            go.args = ["-CONT", "-f", s.address[5..].clone()]
+            let _ = try std.sys.Process.run_status(go)
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+}
+
+test "stopping a paused output closes its connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pulse, PulseCallbacks } {
+        let s = Server.start()?
+        defer Server.stop(move s)
+        let o = output(s, WANTED)?
+        defer Output.free(move o)
+        scope {
+            let t: std.tasks.Task<(), AudioError> = fork { o.run()? }
+            o.write(0, 48000, 2, tone(TENTH))
+            o.set_paused(true)
+            assert until() { s.pactl(["list", "clients"]).contains("drm-test") }
+            o.stop()
+            let _ = std.tasks.Task.join(move t)
+            assert until() { !s.pactl(["list", "clients"]).contains("drm-test") }
+        }
+    }
+}

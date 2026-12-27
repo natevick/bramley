@@ -1,0 +1,438 @@
+namespace player
+
+priv const SECRET: str = "sekrit-token-value-123456"
+priv const EVERY_NS: u64 = 5_000_000
+priv const MS: u64 = 1_000_000
+
+struct FakeState {
+    scripts: Vec<str> = []
+    unticked_command: bool = false
+    looked_before_tick: u64 = 0
+    state: str = "{}"
+    applied: u64 = 0
+    time: Option<f64> = .None
+    item_offset: f64 = 0.0
+    output_failed: bool = false
+    read_fails: bool = false
+    output: [u64; 8] = [0; 8]
+    wait_ms: f64 = 1.0
+    lands_in: u64 = 0
+    dips: Vec<str> = []
+    printed: Vec<str> = []
+}
+
+linear struct Fake { state: Shared<Mutex<FakeState>> }
+
+layer Backend.Fake(f: Fake): Backend {
+    fn tick() -> f64 {
+        Shared.with_mutex(f.state, { s =>
+            s.unticked_command = false
+            if s.lands_in > 0 {
+                s.lands_in -= 1
+                if s.lands_in == 0 {
+                    s.applied += 1
+                    s.state = "{\"playbackState\":3,\"applied\":${s.applied}}"
+                    s.wait_ms = 60_000.0
+                }
+            }
+            s.wait_ms
+        })
+    }
+    fn run_script(_name: str, source: str) fails { js.Error } {
+        Shared.with_mutex(f.state, { s =>
+            s.unticked_command = source.starts_with("__player.")
+            s.scripts.push(source.clone())
+        })
+    }
+    fn state() -> str fails { js.Error } {
+        let (fails, text) = Shared.with_mutex(f.state, { s =>
+            if s.unticked_command { s.looked_before_tick += 1 }
+            (s.read_fails, s.state.clone())
+        })
+        if fails { fail js.Error { text: "eval failed: $SECRET", stack: "" } }
+        text
+    }
+    fn applied() -> u64 { Shared.with_mutex(f.state, { s => s.applied }) }
+    fn item_time() -> Option<f64> {
+        Shared.with_mutex(f.state, { s => if s.time is .Some(t) { Option<f64>.Some(t - s.item_offset) } else { Option<f64>.None } })
+    }
+    fn output_failed() -> bool { Shared.with_mutex(f.state, { s => s.output_failed }) }
+    fn output_counts() -> [u64; 8] { Shared.with_mutex(f.state, { s => s.output }) }
+    fn take_dips() -> Vec<str> { Shared.with_mutex(f.state, { s => std.mem.take(mut s.dips) }) }
+}
+
+layer Printed(state: Shared<Mutex<FakeState>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) { Shared.with_mutex(state, { x => x.printed.push(s.clone()) }) }
+    ..
+}
+
+linear struct FakeJob { stage: Stage, fake: Option<Fake>, every_ns: u64, stall_ns: u64 }
+
+extern service FakeThread {
+    @c_symbol("bplayer_fake_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+@c_fn("bplayer_fake_thread")
+pub fn fake_thread(state: u64) -> u64 {
+    provide { std.sys.Host, Sys } {
+        let FakeJob { stage, fake, every_ns, stall_ns } = std.hot.box_into_inner<FakeJob>(state)
+        match move fake {
+            .Some(f) => {
+                provide { Backend.Fake(f), Printed(f.state) } { perform(stage, "setup", [SECRET], Pace { every_ns, stall_ns }) }
+                Fake.free(move f)
+            }
+            .None => stage.cannot_start("no CDM for $SECRET", [SECRET])
+        }
+        Stage.free(move stage)
+    }
+    0
+}
+
+fn Fake.free(move f: Fake) {
+    let Fake { state } = move f
+    Shared.release_mutex(move state)
+}
+
+linear struct Gig { line: Line, fake: Fake, bell: Bell }
+
+priv fn show(every_ns: u64, stall_ns: u64, broken: bool, first: FakeState) -> Gig needs { Sys, FakeThread } {
+    let bell = Bell.new()
+    let (line, stage) = Line.new(bell)
+    let state: Shared<Mutex<FakeState>> = Shared.new_mutex<FakeState>(first.clone())
+    let theirs: Option<Fake> = if broken { .None } else { .Some(Fake { state: state.share() }) }
+    match std.hot.try_box_new_shared<FakeJob>(FakeJob { stage: move stage, fake: move theirs, every_ns, stall_ns }) {
+        .Ok(id) => assert Sys.start(FakeThread.body(), id) == 0
+        .Err(back) => {
+            let FakeJob { stage, fake, .. } = move back
+            Stage.free(move stage)
+            if move fake is .Some(f) { Fake.free(move f) }
+        }
+    }
+    Gig { line: move line, fake: Fake { state: move state }, bell }
+}
+
+priv fn opened(every_ns: u64) -> Gig needs { Sys, FakeThread } { show(every_ns, 60_000 * MS, false, FakeState {}) }
+
+fn Gig.set(s: Gig, state: str, time: Option<f64>) {
+    let applied = whole(std.json.Value.parse(state) ?? .Null, "applied") ?? 0
+    Shared.with_mutex(s.fake.state, { f =>
+        f.state = state.clone()
+        f.applied = applied
+        f.time = time
+    })
+}
+
+fn Gig.send(s: Gig, command: Command) -> bool { s.line.commands.send(command.clone()).is_ok() }
+
+fn Gig.next(s: Gig, within_ns: u64) -> Option<Snapshot> {
+    match s.line.reports.recv_timeout(within_ns) {
+        .Ok(.Shown(snap)) => .Some(snap.clone())
+        _ => .None
+    }
+}
+
+fn Gig.wait_for(s: Gig, wanted: Snapshot -> bool) -> Snapshot needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5000 * MS
+    loop {
+        let left = std.u64.saturating_sub(end, std.sys.Clock.now())
+        let .Some(snap) = s.next(left) else { return Snapshot { title: .Some("no matching snapshot") } }
+        if wanted(snap) { return snap }
+    }
+}
+
+fn Gig.rest(s: Gig) -> Vec<Snapshot> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5000 * MS
+    let out: Vec<Snapshot> = []
+    while s.next(std.u64.saturating_sub(end, std.sys.Clock.now())) is .Some(snap) { out.push(snap.clone()) }
+    assert s.line.reports.is_closed()
+    out
+}
+
+fn Gig.during(s: Gig, ns: u64) -> Vec<Snapshot> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    let out: Vec<Snapshot> = []
+    while s.next(std.u64.saturating_sub(end, std.sys.Clock.now())) is .Some(snap) { out.push(snap.clone()) }
+    out
+}
+
+fn Gig.close(move s: Gig) needs { Sys } {
+    let Gig { line, fake, bell } = move s
+    let _ = line.commands.send(.Shutdown)
+    Line.free(move line)
+    Fake.free(move fake)
+    bell.close()
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn stalled(s: Snapshot) -> bool { s.error == .Some(.Playback(START_STALLED)) }
+
+test "commands run in order after setup and are ticked before a snapshot" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(0)
+        defer Gig.close(move s)
+        let commands: Vec<Command> = [
+            .SetQueue { queue: .Songs(["1", "2"]), start: 1 }, .Play, .Volume(0.5), .Next, .Previous, .Pause, .Shutdown,
+        ]
+        for c in commands {
+            assert s.send(c)
+            nap(8)
+        }
+        let _ = s.rest()
+        let (looked, scripts) = Shared.with_mutex(s.fake.state, { f => (f.looked_before_tick, f.scripts.clone()) })
+        assert looked == 0
+        assert scripts[0] == "setup" && scripts[1].contains("seedUserTokenIntoMusicKitStorage")
+        assert scripts.slice(2, scripts.len()) == [
+            "__player.setQueue({\"songs\":[\"1\",\"2\"],\"startWith\":1});", "__player.play(null);", "__player.volume(0.5);",
+            "__player.next(null);", "__player.previous(null);", "__player.pause(null);",
+        ]
+    }
+}
+
+test "each dip is written to stderr once" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        Shared.with_mutex(s.fake.state, { f => f.dips = ["dip one", "dip two"] })
+        nap(50)
+        Shared.with_mutex(s.fake.state, { f => f.dips = ["dip three"] })
+        nap(50)
+        assert Shared.with_mutex(s.fake.state, { f => f.printed.clone() }) == ["dip one", "dip two", "dip three"]
+    }
+}
+
+test "the bell rings once per snapshot and an unchanged state sends none" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, 60_000 * MS, false, FakeState { state: "{\"playbackState\":2,\"item\":{\"id\":\"1\"}}", time: .Some(1.0) })
+        defer Gig.close(move s)
+        nap(100)
+        s.set("{\"playbackState\":2,\"item\":{\"id\":\"1\"}}", .Some(2.0))
+        nap(100)
+        let _ = s.send(.Shutdown)
+        assert s.rest().len() == 2
+        assert s.bell.answer() == 2 && s.bell.answer() == 0
+    }
+}
+
+test "snapshots use native time and map errors, with the tokens masked" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        s.set("{\"playbackState\":3,\"currentPlaybackTime\":9,\"applied\":3,\"previewOnly\":true,\"item\":{\"id\":\"1\",\"title\":\"T\",\"artistName\":\"A $SECRET\",\"durationInMillis\":354000}}", .Some(9.876))
+        let first = s.wait_for({ x => x.item_id.is_some() })
+        assert first == Snapshot {
+            item_id: .Some("1"), title: .Some("T"), artist: .Some("A <redacted>"), position: .Some(9.876), duration: .Some(354.0)
+            state: .Paused, applied: 3, preview_only: true
+        }
+        Shared.with_mutex(s.fake.state, { f => f.output = [4, 1, 9, 2, 7, 3, 5, 6] })
+        let c = s.wait_for({ x => x.drains_acked > 0 })
+        assert [c.drains_acked, c.drain_timeouts, c.sent_us, c.skipped_us] == [4, 1, 9, 2]
+        assert [c.decrypted_us, c.readiness_dips, c.decrypt_fails, c.output_underflows] == [7, 3, 5, 6]
+        let cases: Vec<(str, Error)> = [
+            ("{\"signInNeeded\":\"401 for $SECRET\"}", .SignInNeeded("401 for <redacted>")),
+            ("{\"playbackError\":\"NOT_FOUND\"}", .Playback("NOT_FOUND")),
+            ("{\"phase\":\"musickit-load-failed\"}", .LoadFailed("musickit-load-failed")),
+            ("{\"phase\":\"configure-failed\"}", .LoadFailed("configure-failed")),
+            ("{\"loadFailed\":\"storefront check failed (503)\"}", .LoadFailed("storefront check failed (503)")),
+        ]
+        for (state, error) in cases {
+            s.set(state, .None)
+            let got = s.wait_for({ x => x.error == .Some(error.clone()) })
+            assert got.error == .Some(error.clone()) && got.applied == 3
+        }
+        Shared.with_mutex(s.fake.state, { f => f.output_failed = true })
+        s.set("{\"playbackState\":2}", .Some(1.0))
+        let output: Error = .Playback(OUTPUT_FAILED)
+        assert s.wait_for({ x => x.error == .Some(output.clone()) }).state == .Playing
+    }
+}
+
+test "the snapshot position is the item's own time, not the element's clock" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, 60_000 * MS, false, FakeState {
+            state: "{\"playbackState\":2,\"item\":{\"id\":\"7\",\"durationInMillis\":139900}}", time: .Some(247.6), item_offset: 244.4
+        })
+        defer Gig.close(move s)
+        let at = s.wait_for({ x => x.item_id.is_some() }).position ?? 0.0
+        assert at > 3.199999 && at < 3.200001
+    }
+}
+
+test "a state read error mid-song is a playback error that clears on the next good read" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        s.set("{\"playbackState\":2,\"item\":{\"id\":\"1\"}}", .Some(30.0))
+        assert s.wait_for({ x => x.state == .Playing }).error.is_none()
+        Shared.with_mutex(s.fake.state, { f => f.read_fails = true })
+        assert s.wait_for({ x => x.error.is_some() }).error == .Some(.Playback("eval failed: <redacted>"))
+        Shared.with_mutex(s.fake.state, { f => f.read_fails = false })
+        let back = s.wait_for({ x => x.state == .Playing })
+        assert back.state == .Playing && back.error.is_none()
+    }
+}
+
+test "the snapshot carries MusicKit's shuffle and repeat modes, off by default" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        s.set("{\"shuffleMode\":1,\"repeatMode\":2}", .None)
+        assert s.wait_for({ x => x.shuffle }).repeat == .All
+        s.set("{\"shuffleMode\":0,\"repeatMode\":1}", .None)
+        let one = s.wait_for({ x => x.repeat == .One })
+        assert one.repeat == .One && !one.shuffle
+        s.set("{\"phase\":\"loading-musickit\"}", .None)
+        assert s.wait_for({ x => x.repeat == .Off }) == Snapshot {}
+    }
+}
+
+test "the snapshot carries the queue window from the current item" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        let items: Vec<str> = ["{\"id\":\"i.$i\",\"title\":\"T $SECRET\",\"durationInMillis\":1500}" for i in 0..QUEUE_SHOWN + 5]
+        items[1] = "{\"id\":null}"
+        s.set("{\"queue\":{\"position\":7,\"length\":300,\"items\":[${std.text.join(items, ",")}]}}", .None)
+        let full = s.wait_for({ x => x.queue_length > 0 })
+        assert full.queue_position == .Some(7) && full.queue_length == 300 && full.queue.len() == QUEUE_SHOWN
+        assert full.queue[0] == QueueItem { id: "i.0", title: .Some("T <redacted>"), duration: .Some(1.5) }
+        assert full.queue[1].id == "" && full.queue[2].id == "i.2"
+        s.set("{\"queue\":{\"position\":-1,\"length\":0,\"items\":[]}}", .None)
+        assert s.wait_for({ x => x.queue_length == 0 }) == Snapshot {}
+    }
+}
+
+test "an engine that cannot start reports a load failure once" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, 60_000 * MS, true, FakeState {})
+        defer Gig.close(move s)
+        let all = s.rest()
+        assert all == [Snapshot { error: .Some(.LoadFailed("no CDM for <redacted>")) }]
+        assert s.bell.answer() == 1
+    }
+}
+
+test "a rise in applied is sent at once, not at the next interval" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(30_000 * MS, 60_000 * MS, false, FakeState { state: "{\"playbackState\":3,\"applied\":0}", time: .Some(1.0) })
+        defer Gig.close(move s)
+        assert s.wait_for({ _ => true }).state == .Paused
+        let raised = std.sys.Clock.now()
+        s.set("{\"playbackState\":3,\"applied\":1}", .Some(1.0))
+        assert s.wait_for({ x => x.applied == 1 }).applied == 1
+        assert std.sys.Clock.now() - raised < 500 * MS
+    }
+}
+
+test "a command that lands is shown before the engine's next long wait" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(30_000 * MS, 60_000 * MS, false, FakeState { state: "{\"playbackState\":3,\"applied\":0}", time: .Some(1.0) })
+        defer Gig.close(move s)
+        assert s.wait_for({ _ => true }).applied == 0
+        let raised = std.sys.Clock.now()
+        Shared.with_mutex(s.fake.state, { f => f.lands_in = 5 })
+        assert s.wait_for({ x => x.applied == 1 }).applied == 1
+        assert std.sys.Clock.now() - raised < 500 * MS
+    }
+}
+
+test "a long engine wait does not hold back the next snapshot" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, 60_000 * MS, false, FakeState { state: "{\"playbackState\":3}", time: .Some(1.0), wait_ms: 60_000.0 })
+        defer Gig.close(move s)
+        assert s.wait_for({ _ => true }).position == .Some(1.0)
+        let changed = std.sys.Clock.now()
+        s.set("{\"playbackState\":3}", .Some(2.0))
+        assert s.wait_for({ x => x.position == .Some(2.0) }).position == .Some(2.0)
+        assert std.sys.Clock.now() - changed < 500 * MS
+    }
+}
+
+test "dropping the command sender stops the player" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let Gig { line, fake, bell } = opened(EVERY_NS)
+        let Line { commands, reports } = move line
+        std.sync.Sink.release(move commands)
+        let end = std.sys.Clock.now() + 5000 * MS
+        while !(reports.recv_timeout(10 * MS) is .Err(.Closed)) { assert std.sys.Clock.now() < end }
+        std.sync.Channel.release(move reports)
+        Fake.free(move fake)
+        bell.close()
+    }
+}
+
+test "an unchanged state is never resent, so an idle player wakes nothing" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        defer Gig.close(move s)
+        assert s.wait_for({ _ => true }) == Snapshot {}
+        nap(1300)
+        let _ = s.send(.Shutdown)
+        assert s.rest().is_empty()
+        assert s.bell.answer() == 1
+    }
+}
+
+test "dropping the snapshot receiver stops the player at its next snapshot" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = opened(EVERY_NS)
+        assert s.wait_for({ _ => true }) == Snapshot {}
+        let Gig { line, fake, bell } = move s
+        let Line { commands, reports } = move line
+        std.sync.Channel.release(move reports)
+        Shared.with_mutex(fake.state, { f =>
+            f.state = "{\"playbackState\":2,\"item\":{\"id\":\"1\"}}"
+            f.time = .Some(1.0)
+        })
+        let end = std.sys.Clock.now() + 5000 * MS
+        while commands.send(.Pause).is_ok() {
+            assert std.sys.Clock.now() < end
+            nap(20)
+        }
+        std.sync.Sink.release(move commands)
+        Fake.free(move fake)
+        bell.close()
+    }
+}
+
+priv const STALL_NS: u64 = 300_000_000
+
+priv fn playing(s: Gig, state: u64, time: f64) { s.set("{\"playbackState\":$state,\"applied\":1}", .Some(time)) }
+
+test "a start whose position never moves raises an error within the bound and clears when it moves" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, STALL_NS, false, FakeState { state: "{\"playbackState\":2,\"applied\":1}", applied: 1, time: .Some(0.0) })
+        defer Gig.close(move s)
+        let sent = std.sys.Clock.now()
+        let _ = s.send(.Play)
+        assert stalled(s.wait_for({ x => stalled(x) }))
+        let took = std.sys.Clock.now() - sent
+        assert took >= STALL_NS && took < STALL_NS + 1000 * MS
+        for t in [0.1f64, 0.2, 0.3] {
+            playing(s, 2, t)
+            nap(30)
+        }
+        let after = s.wait_for({ x => x.position == .Some(0.3) })
+        assert after.position == .Some(0.3) && after.error.is_none()
+    }
+}
+
+test "advancing playback, a pause and a seek after playback started never raise it" {
+    provide { std.sys.Host, Sys, FakeThread } {
+        let s = show(EVERY_NS, STALL_NS, false, FakeState { state: "{\"playbackState\":2,\"applied\":1}", applied: 1, time: .Some(0.0) })
+        defer Gig.close(move s)
+        let _ = s.send(.Play)
+        for i in 1..20 {
+            playing(s, 2, i.to_f64() * 0.05)
+            nap(30)
+        }
+        let _ = s.send(.Seek(120.0))
+        playing(s, 1, 120.0)
+        let moving = s.during(STALL_NS * 3)
+        assert !moving.is_empty() && moving.find_index({ x => stalled(x) }).is_none()
+        let _ = s.send(.Play)
+        let _ = s.send(.Pause)
+        playing(s, 3, 120.0)
+        assert s.during(STALL_NS * 3).find_index({ x => stalled(x) }).is_none()
+    }
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "bramley_dev"
+    entry: "bramley_dev.main"
+    deps: [
+        Dep { name: "bramley", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "api", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "desk", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "player", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "window", caps: [.Env, .Stdio], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bramley_*"], linux: Link { c_sources: ["c/marker.c", "c/snap.c"], c_flags: ["-std=gnu11", "-O2", "-Wall"] } }
+}

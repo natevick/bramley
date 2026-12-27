@@ -1,0 +1,231 @@
+namespace app
+
+priv const SHOWN: u8 = 0
+priv const FRESH: u8 = 1
+priv const DECODERS: u64 = 2
+priv const RETRY_S: [u64; 3] = [5, 30, 60]
+priv const NS_PER_S: u64 = 1_000_000_000
+
+pub enum Loaded {
+    Cover { round: u8, index: u64, id: str, image: image.Image },
+    Missed { round: u8, why: str },
+    Failed { why: str, covers: u64 },
+    Live(u64),
+    Total(u64),
+    Retry(u64),
+    SignInNeeded,
+    DeveloperRejected(str),
+    Empty,
+}
+
+pub fn fetch(source: Source, px: u32, tally: Tally, out: std.sync.Channel<Loaded>) needs { api.Http, api.Hooks, desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    scope {
+        let first = fork { decode_all(jobs, px, tally, out) }
+        let second = fork { decode_all(jobs, px, tally, out) }
+        let loaded = try load_home(source, Target { jobs, px, hold: false }, tally, out)
+        report(source, loaded, out)
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+priv fn tell(out: std.sync.Channel<Loaded>, move loaded: Loaded) { let _ = out.try_send(move loaded) }
+
+priv fn report(source: Source, loaded: Result<Option<(u64, u64)>, Trouble>, out: std.sync.Channel<Loaded>) needs { std.sys.Fs, std.sys.Clock } {
+    match loaded {
+        .Ok(.None) => tell(out, .SignInNeeded),
+        .Ok(.Some((0, 0))) => tell(out, .Empty),
+        .Ok(.Some((emitted, skipped))) => {
+            tell(out, .Total(emitted))
+            if skipped > 0 { tell(out, .Failed { why: "$skipped library albums had no usable artwork", covers: skipped }) }
+        }
+        .Err(.DeveloperRejected) => tell(out, .DeveloperRejected(opened(source.developer.peek()) ?? "")),
+        .Err(e) => {
+            let (status, wait_s): (u16, u64) = if e is .Refused { status, wait_s, .. } { (status, wait_s) } else { (0, 0) }
+            if status != 403 { tell(out, .Retry(wait_s)) }
+            tell(out, .Failed { why: "$e", covers: COUNT })
+        }
+    }
+}
+
+priv fn decode_all(jobs: std.sync.Channel<Job>, px: u32, tally: Tally, out: std.sync.Channel<Loaded>) needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(job) {
+        let got = try cover(tally, job.url, px)
+        match move got {
+            .Ok(found) => tell(out, .Cover { round: job.round, index: job.index, id: job.id.clone(), image: move found }),
+            .Err(e) => tell(out, .Missed { round: job.round, why: "cover ${job.index}: $e" }),
+        }
+    }
+}
+
+priv fn load_home(source: Source, target: Target, tally: Tally, out: std.sync.Channel<Loaded>) -> Option<(u64, u64)> needs { api.Http, api.Hooks, desk.Keyring, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let developer = try { source.developer.wait({ => tally.is_cancelled() })? } catch { e => fail .Other("$e") }
+    let held = try { source.user.load()? } catch { e => fail .Other("$e") }
+    let .Some(user) = held else { return .None }
+    let first = try attempt(source, target, tally, out, developer, user)
+    if first is .Err(.DeveloperRejected) && source.developer.refetch(developer.expose()) {
+        let renewed = try { source.developer.get()? } catch { e => fail .Other("$e") }
+        return attempt(source, target, tally, out, renewed, user)?
+    }
+    first?
+}
+
+priv fn attempt(source: Source, target: Target, tally: Tally, out: std.sync.Channel<Loaded>, developer: std.Redacted<str>, user: std.Redacted<str>) -> Option<(u64, u64)> needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let auth = Auth { api: source.api.clone(), art_prefix: source.art_prefix.clone(), developer: developer.expose().to_owned(), user: user.expose().to_owned() }
+    let loaded: Result<Option<(u64, u64)>, Trouble> = try {
+        let signed = signed_in(tally, auth)?
+        if signed is .Some(body) { Option.Some<(u64, u64)>(home_cached(source, auth, body, target, tally, out)?) } else { Option.None<(u64, u64)> }
+    }
+    match loaded {
+        .Ok(counts) => counts,
+        .Err(e) => fail masked(e, [auth.developer.clone(), auth.user.clone()]),
+    }
+}
+
+priv fn masked(e: Trouble, secrets: [str]) -> Trouble {
+    match e {
+        .DeveloperRejected => .DeveloperRejected,
+        .Refused { status, wait_s, why } => .Refused { status, wait_s, why: api.redact(why, secrets) },
+        .Network(why) => .Network(api.redact(why, secrets)),
+        .Other(why) => .Other(api.redact(why, secrets)),
+    }
+}
+
+priv fn home_cached(source: Source, auth: Auth, signed: [u8], target: Target, tally: Tally, out: std.sync.Channel<Loaded>) -> (u64, u64) needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let .Some(store) = source.cache else {
+        let live = home(tally, auth, signed, target)?
+        return (live.emitted, live.skipped)
+    }
+    let epoch = store.epoch()
+    let cached = store.home(auth.user)
+    if cached is .Some(cells) {
+        let kept = Sent {}
+        let shown: Vec<Album> = [Album { id: c.id.clone(), art: .Some(c.art.clone()), edition: "" } for c in cells]
+        send(mut kept, shown, target, auth.art_prefix)
+        tell(out, .Total(kept.emitted))
+    }
+    let live = home(tally, auth, signed, Target { jobs: target.jobs, px: target.px, hold: cached.is_some() })?
+    if cached != .Some(live.grid.clone()) {
+        store.remember_home(auth.user, live.grid, epoch)
+        if cached.is_some() {
+            for job in live.held { let _ = target.jobs.try_send(Job { round: FRESH, ..job.clone() }) }
+            tell(out, .Live(live.emitted))
+        }
+    }
+    (live.emitted, live.skipped)
+}
+
+pub struct Cell { pub index: u64, pub id: str, pub image: image.Image }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Keep, Stop, Load(u32) }
+
+pub struct Grid {
+    pub cells: Vec<Cell> = []
+    priv px: u32 = 0
+    priv loading: bool = false
+    priv generation: u8 = SHOWN
+    priv fresh: Vec<Cell> = []
+    priv expecting: Option<u64> = .None
+    priv total: Option<u64> = .None
+    priv missed: u64 = 0
+    pub failed: Option<str> = .None
+    pub failures: u64 = 0
+    priv skipped: u64 = 0
+    pub rejected: bool = false
+    pub empty: bool = false
+    pub developer_rejected: Option<str> = .None
+    priv tries: u64 = 0
+    priv retry_at: Option<u64> = .None
+}
+
+pub fn Grid.new() -> Grid { Grid {} }
+
+pub fn Grid.follow(mut g: Grid, signed_in: bool, px: u32) -> Step {
+    if !signed_in {
+        if !g.loading { return .Keep }
+        let blamed = g.developer_rejected.clone()
+        g = Grid { developer_rejected: blamed }
+        return .Stop
+    }
+    if g.px == px { return .Keep }
+    g.start(px, 0)
+}
+
+priv fn Grid.start(mut g: Grid, px: u32, tries: u64) -> Step {
+    g = Grid { px, tries, loading: true }
+    .Load(px)
+}
+
+pub fn Grid.retry_due(g: Grid, visible: bool) -> Option<u64> { if visible { g.retry_at } else { .None } }
+
+pub fn Grid.retry(mut g: Grid, now: u64, visible: bool) -> Step {
+    let .Some(due) = g.retry_due(visible) else { return .Keep }
+    if now < due { return .Keep }
+    let (px, tries) = (g.px, g.tries)
+    g.start(px, tries)
+}
+
+priv fn put(mut cells: Vec<Cell>, move cell: Cell) {
+    let n: u64 = 0
+    while n < cells.len() && cells[n].index < cell.index { n += 1 }
+    if n < cells.len() && cells[n].index == cell.index { cells[n] = move cell } else { best_effort(try cells.insert(n, move cell)) }
+}
+
+pub fn Grid.receive(mut g: Grid, move loaded: Loaded, now: u64) {
+    match move loaded {
+        .Cover { round, index, id, image } => {
+            if round >= g.generation {
+                let cell = Cell { index, id, image }
+                if round == FRESH { put(mut g.fresh, move cell) } else { put(mut g.cells, move cell) }
+            }
+        }
+        .Missed { round, why } => {
+            if round >= g.generation {
+                if g.failed.is_none() { g.failed = .Some(why) }
+                g.failures += 1
+                if round == FRESH { g.missed += 1 }
+            }
+        }
+        .Live(count) => g.expecting = .Some(count),
+        .Total(count) => { if g.expecting.is_none() { g.total = .Some(count) } }
+        .Failed { why, covers } => {
+            if g.failed.is_none() { g.failed = .Some(why) }
+            g.failures += covers
+            g.skipped += covers
+        }
+        .Retry(after_s) => {
+            let wait = std.num.max(RETRY_S[std.num.min(g.tries, RETRY_S.len() - 1)], after_s)
+            g.retry_at = .Some(now + wait * NS_PER_S)
+            g.tries += 1
+        }
+        .SignInNeeded => g.rejected = true,
+        .Empty => g.empty = true,
+        .DeveloperRejected(token) => g.developer_rejected = .Some(token),
+    }
+    if g.expecting is .Some(n) && g.fresh.len() + g.missed >= n {
+        g.cells = std.mem.replace(mut g.fresh, [])
+        g.total = .Some(g.cells.len())
+        g.failures = g.missed + g.skipped
+        g.generation = FRESH
+        g.expecting = .None
+        g.missed = 0
+    }
+}
+
+pub fn Grid.settled(g: Grid) -> bool {
+    g.total is .Some(total) && g.cells.len() + g.failures >= total + g.skipped
+}
+
+pub fn Grid.layout(g: Grid, width: f32) -> HomeLayout {
+    if g.settled() { return home_layout(width, g.cells.len()) }
+    HomeLayout { columns: width_columns(width), cell: COVER_PT, shown: g.cells.len() }
+}
+
+pub fn Grid.heading(g: Grid, width: f32) -> Option<str> {
+    let shown = g.layout(width).shown
+    if g.settled() && shown > 0 { .Some(home_heading(shown)) } else { .None }
+}

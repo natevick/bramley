@@ -1,0 +1,132 @@
+namespace js.gate
+
+priv const MUSICKIT_URL: str = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
+priv const SABOTAGE: str = "--sabotage-truncate"
+
+priv const LOAD: str = "globalThis.musickitScript = null; const script = document.createElement('script'); script.src = 'URL'; script.onload = script.onerror = ev => { globalThis.musickitScript = ev.type; }; document.head.appendChild(script);"
+
+extern service Symbols {
+    @c_symbol("bjs_gate_describe") fn describe() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_gate_refuse") fn refuse() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+}
+
+@target(os: "linux")
+@c_fn("bjs_gate_describe")
+pub fn describe(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { js.Quick } {
+        let args = js.frame_args(f)
+        if args.len() == 2 && args[0] is .Text(name) && args[1] is .Number(n) {
+            return js.answer(f, .Text("Blood got $name and ${n.to_u64()}"))
+        }
+        js.throw(f, "describe wants a string and a number")
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_gate_refuse")
+pub fn refuse(f: std.ffi.MutPtr<u8>) -> i32 {
+    provide { js.Quick } { js.throw(f, "thrown by Blood") }
+}
+
+@derive(Copy)
+priv struct Tally { passed: u64 = 0, failed: u64 = 0 }
+
+priv fn Tally.check(mut t: Tally, name: str, ok: bool, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ok { t.passed += 1 } else { t.failed += 1 }
+    std.sys.Stdio.write_out("${if ok { "PASS" } else { "FAIL" }} $name: $detail\n")?
+}
+
+priv fn shown(move r: Result<js.Value, js.Error>) -> str {
+    match r {
+        .Ok(v) => "$v"
+        .Err(e) => "threw ${e.text}"
+    }
+}
+
+priv fn bridge(mut t: Tally) needs { js.Quick, Symbols, std.sys.Stdio } fails { js.Error, std.sys.IoError } {
+    let e = js.Engine.new(0)?
+    defer js.Engine.free(move e)
+    e.bind("describe", Symbols.describe())?
+    e.bind("refuse", Symbols.refuse())?
+    let _ = e.eval("bridge.js", "globalThis.box = { ask(n) { return describe('from JS', n) + ', JS adds ' + (n + 1); }, caught() { try { refuse(); return 'nothing'; } catch (x) { return (x instanceof Error) + ' ' + x.message; } }, fail() { throw new RangeError('thrown by JS'); } };")?
+    let asked = shown(try e.call("box", "ask", [.Number(41.0)]))
+    t.check("Blood calls JS, JS calls Blood with arguments, both answers return", asked == "${js.Value.Text("Blood got from JS and 41, JS adds 42")}", asked)?
+    let caught = shown(try e.call("box", "caught", []))
+    t.check("an error thrown by Blood is caught in JS", caught == "${js.Value.Text("true thrown by Blood")}", caught)?
+    let thrown = shown(try e.call("box", "fail", []))
+    t.check("an error thrown by JS is caught in Blood", thrown == "threw RangeError: thrown by JS", thrown)?
+}
+
+priv fn pss_kib() -> u64 needs { std.sys.Fs } {
+    try {
+        for line in std.sys.Fs.read_text("/proc/self/smaps_rollup")?.lines() {
+            if line.starts_with("Pss:") { return std.num.parse_u64(line.replace("Pss:", "").replace("kB", "").trim())? }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 0
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn musickit(mut t: Tally, truncate: bool) needs { js.Quick, js.OpSymbols, net.Curl, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { js.Error, std.sys.IoError } {
+    let platform = js.platform_source()
+    let p = js.Page.new(js.PageOptions { truncate_scripts: truncate })?
+    defer js.Page.free(move p)
+    t.check("platform.js is evaluated first, as its own script", p.engine.eval("gate.js", "typeof __platform")? == .Text("object"), "${platform.len()} bytes, sha256 ${js.sha256_hex(platform)}")?
+    let before = pss_kib()
+    p.run_script("load.js", LOAD.replace("URL", MUSICKIT_URL))?
+    p.settle(3000)
+    let log = p.scripts()
+    t.check("one script was fetched", log.len() == 1, "${log.len()} scripts")?
+    for s in log {
+        std.sys.Stdio.write_out("     fetched   ${s.fetched_bytes} bytes, sha256 ${s.fetched_sha256}\n     evaluated ${s.evaluated_bytes} bytes, sha256 ${s.evaluated_sha256}\n")?
+        t.check("the bytes received are the bytes evaluated", s.fetched_bytes > 0 && s.fetched_bytes == s.evaluated_bytes && s.fetched_sha256 == s.evaluated_sha256, s.url)?
+        t.check("musickit.js evaluated without an exception", s.error.is_empty(), if s.error.is_empty() { "no exception" } else { s.error })?
+    }
+    let event = shown(try p.engine.global("musickitScript"))
+    t.check("the script element fired load", event == "${js.Value.Text("load")}", event)?
+    let kind = shown(try p.engine.eval("gate.js", "typeof MusicKit"))
+    t.check("MusicKit is defined", kind == "${js.Value.Text("object")}", "typeof MusicKit is $kind")?
+    let configure = shown(try p.engine.eval("gate.js", "typeof MusicKit.configure"))
+    t.check("MusicKit.configure is a function", configure == "${js.Value.Text("function")}", "typeof MusicKit.configure is $configure")?
+    let uncaught = p.uncaught()?
+    t.check("no uncaught exception", uncaught.is_empty(), "${uncaught.len()} uncaught")?
+    for u in uncaught { std.sys.Stdio.write_out("     $u\n")? }
+    std.sys.Stdio.write_out("INFO unbuilt ops called while loading: ${p.unbuilt_calls().len()} ${p.unbuilt_calls()}\n")?
+    p.engine.run_gc()
+    std.sys.Stdio.write_out("INFO PSS ${before} KiB before musickit.js, ${pss_kib()} KiB after load\n")?
+    let op = shown(try p.engine.eval("gate.js", "document.createElement('audio').canPlayType('audio/mp4')"))
+    t.check("an op that is not built throws its name", op == "threw Error: host op \"can_play_type\" is not built yet", op)?
+}
+
+priv fn run(truncate: bool) -> u64 needs { js.Quick, js.OpSymbols, net.Curl, Symbols, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { js.Error, std.sys.IoError } {
+    let t = Tally {}
+    if truncate { std.sys.Stdio.write_out("SABOTAGE scripts are cut to half their bytes in memory\n")? }
+    bridge(mut t)?
+    musickit(mut t, truncate)?
+    std.sys.Stdio.write_out("${t.passed} passed, ${t.failed} failed\n")?
+    t.failed
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    for a in args {
+        if a != SABOTAGE {
+            std.sys.Stdio.eprintln("usage: gate [$SABOTAGE]")
+            return 2
+        }
+    }
+    provide { js.Quick, js.OpSymbols, net.Curl, Symbols } {
+        try {
+            if run(!args.is_empty())? == 0 { 0 } else { 1 }
+        } catch {
+            js.Error { text, stack } => {
+                std.sys.Stdio.eprintln(js.redact("gate: $text\n$stack", []))
+                1
+            }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

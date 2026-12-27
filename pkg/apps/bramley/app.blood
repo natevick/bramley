@@ -1,0 +1,570 @@
+namespace bramley
+
+pub const VOLUME_EVERY_NS: u64 = 100_000_000
+pub const TICK_NS: u64 = 1_000_000_000
+
+@derive(Eq, Show)
+pub struct Model {
+    pub shown: player.Snapshot = player.Snapshot {}
+    pub started: bool = false
+    pub volume: u64 = 100
+    pub banner: Option<player.Banner> = .None
+    pub notice: Option<str> = .None
+    pub warning: Option<str> = .None
+    pub agent: bool = false
+    pub signed_in: bool = false
+    pub song: Option<str> = .None
+}
+
+pub struct Sight { model: Model, at: str, end: u64 }
+
+pub fn App.sight(a: App, scale: f32) -> Sight {
+    let f = a.frame()
+    let end: u64 = 0
+    for s in Bar.of(f).spots {
+        if s.control is .Position && a.length() > 0.0 { end = std.f32.to_u32_sat((a.position() / a.length()).to_f32() * s.rect.w * scale).to_u64() }
+    }
+    Sight { model: Model { shown: a.model.shown.still(), ..a.model.clone() }, at: clock(a.position()), end }
+}
+
+pub fn Sight.same(s: Sight, o: Sight) -> bool { s.end == o.end && s.at == o.at && s.model == o.model }
+
+pub struct BannerText { pub text: str, pub offer: bool }
+
+pub fn Model.banner_text(m: Model) -> Option<BannerText> {
+    let offer = !m.signed_in
+    match m.banner {
+        .Some(.SigningIn(url)) => .Some(BannerText { text: "Finish signing in to Apple Music in your browser: $url", offer }),
+        .Some(.Error(why)) => .Some(BannerText { text: "Playback error: $why", offer }),
+        .Some(.SignInNeeded) => .Some(BannerText { text: "Sign in needed: Bramley has no Apple Music sign-in it can use.", offer: true }),
+        .None => .None,
+    }
+}
+
+pub fn Model.has_queue(m: Model) -> bool { !m.shown.queue.is_empty() }
+
+pub fn Model.first(m: Model) -> u64 { if m.shown.queue_position.is_some() && m.has_queue() { 1 } else { 0 } }
+
+pub fn Model.ahead(m: Model) -> u64 {
+    let first: u64 = if m.shown.queue_position.is_some() { 1 } else { 0 }
+    std.u64.saturating_sub(m.shown.queue_length + first, (m.shown.queue_position ?? 0) + 1)
+}
+
+pub fn jump(shown: player.Snapshot, row: u64) -> Option<player.Action> {
+    if row >= shown.queue.len() || (row == 0 && shown.queue_position.is_some()) || shown.queue[row].id.is_empty() { return .None }
+    .Some(.JumpTo((shown.queue_position ?? 0) + row, shown.queue[row].id.clone()))
+}
+
+pub fn clock(seconds: f64) -> str {
+    let s = std.f32.to_u32_sat(std.f64.max(seconds, 0.0).to_f32()).to_u64()
+    let rest = s % 60
+    "${s / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+pub fn next_repeat(r: desk.Repeat) -> desk.Repeat {
+    match r {
+        .Off => .All,
+        .All => .One,
+        .One => .Off,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ask { SignIn, SignOut, Dismiss }
+
+pub enum Msg {
+    Nav(core.Nav),
+    Press(Control),
+    Fold,
+    Ask(Ask),
+    Seek { ratio: f32, done: bool },
+    Volume { ratio: f32, done: bool },
+    Cover(u64),
+    Row(u64),
+    Query(str),
+    Item(Source, u64),
+    Letter(u64, u64),
+    PlayAll,
+    ShuffleAll,
+    Playlist(u64),
+    ClosePopup,
+    Queued(bool),
+}
+
+@derive(Copy, Eq, Show)
+priv struct VolumeDrag { percent: u64, sent: u64, at: Option<u64>, dragging: bool }
+
+pub struct App {
+    pub model: Model = Model {}
+    pub screens: core.Screens = core.Screens.new(.None)
+    pub focus: Focus = Focus {}
+    pub keys: Keys = Keys {}
+    pub palette: Palette
+    pub w: f32
+    pub h: f32
+    pub home: Scroller = Scroller {}
+    pub queue: Scroller = Scroller {}
+    pub help: Scroller = Scroller {}
+    pub art: Art = Art {}
+    pub actions: Vec<player.Action> = []
+    pub asks: Vec<Ask> = []
+    pub popup: bool = false
+    pub menu: Option<SongMenu> = .None
+    pub hint: Option<Hovered> = .None
+    pub folded: bool = false
+    pub dirty: bool = true
+    pub field: bool = false
+    pub ringed: Option<ui.Rect> = .None
+    pub page: Page = Page {}
+    pub pages: Pages = Pages {}
+    pub nest: Scroller = Scroller {}
+    still: Option<u64> = .None
+    scale: f32 = 1.0
+    priv edited: bool = false
+    priv navs: Vec<core.Nav> = []
+    priv seek: Option<f64> = .None
+    priv volume: Option<VolumeDrag> = .None
+    priv head: Option<u64> = .None
+    priv covers_at: Cursor = Cursor {}
+    priv queue_at: Cursor = Cursor {}
+    x: f32 = 0.0
+    y: f32 = 0.0
+    priv ticked: u64 = 0
+}
+
+pub fn App.new(palette: Palette, w: f32, h: f32) -> App { App { palette, w, h } }
+
+pub fn App.on_pixels(a: App, offset: f32) -> f32 { std.f32.round(offset * a.scale) / a.scale }
+
+pub fn App.frame(a: App) -> Frame { Frame.of(a.w, a.h, Open { queue: a.screens.shell.queue_open, drawer: a.screens.shell.drawer_open, mac: a.keys.mac }) }
+
+pub fn App.notes(a: App) -> Vec<str> {
+    let all: Vec<str> = []
+    if a.model.notice is .Some(text) { all.push(text.clone()) }
+    if a.model.warning is .Some(text) { all.push(text.clone()) }
+    all
+}
+
+pub fn App.content(a: App, f: Frame) -> Content {
+    let banner = a.model.banner_text()
+    let chars: Option<u64> = if banner is .Some(b) { .Some(b.text.len()) } else { .None }
+    Content.of(f.content, Above { compact: f.compact, banner: chars, offer: banner is .Some(b) && b.offer, notes: a.notes().len(), agent: a.model.agent })
+}
+
+pub fn App.home_notes(a: App) -> Vec<str> {
+    let all: Vec<str> = []
+    if !a.model.signed_in { return all }
+    if a.screens.covers.failed is .Some(why) { all.push("Some covers did not load: $why") }
+    if a.screens.covers.empty { all.push("Your library has no albums yet.") }
+    all
+}
+
+pub fn App.home_view(a: App, body: ui.Rect) -> Option<HomeView> {
+    if !(a.screens.shell.route is .Home) || !a.model.signed_in { return .None }
+    .Some(HomeView.of(body, a.screens.covers, a.home_notes().len()))
+}
+
+pub fn App.queue_panel(a: App, panel: ui.Rect) -> QueuePanel {
+    let first = a.model.first()
+    QueuePanel.of(panel, Rows { playing: first == 1, upcoming: a.model.shown.queue.len() > first })
+}
+
+pub fn App.queue_rows(a: App) -> u64 { a.model.shown.queue.len() - a.model.first() }
+
+pub fn App.position(a: App) -> f64 { std.f64.min(a.seek ?? (a.model.shown.position ?? 0.0), a.length()) }
+
+pub fn App.length(a: App) -> f64 { std.f64.max(a.model.shown.duration ?? 0.0, 0.0) }
+
+pub fn App.volume_shown(a: App) -> u64 { if a.volume is .Some(v) { v.percent } else { std.num.min(a.model.volume, 100) } }
+
+pub fn App.enabled(a: App, c: Control) -> bool {
+    match c {
+        .Previous | .Play | .Next | .Shuffle | .Repeat => a.model.started,
+        .Position => a.model.started && a.length() > 0.0,
+        .Volume | .VolumeMenu | .Queue => true,
+    }
+}
+
+pub fn App.label(a: App, c: Control) -> str {
+    match c {
+        .Previous => "Previous track",
+        .Play => if player.play_or_pause(a.model.shown.state) is .Pause { "Pause" } else { "Play" },
+        .Next => "Next track",
+        .Position => "Position",
+        .Volume => "Volume",
+        .VolumeMenu => "Volume menu",
+        .Shuffle => "Shuffle",
+        .Repeat => match a.model.shown.repeat {
+            .Off => "Repeat off",
+            .All => "Repeat all",
+            .One => "Repeat one",
+        },
+        .Queue => "Queue",
+    }
+}
+
+pub fn App.focused_control(a: App, bar: Bar) -> Option<Control> {
+    if a.focus.lit && a.focus.area is .Player && a.focus.spot < bar.spots.len() { .Some(bar.spots[a.focus.spot].control) } else { .None }
+}
+
+pub fn App.place(a: App) -> Place {
+    let f = a.frame()
+    let at = a.focused_control(Bar.of(f))
+    Place { field: a.field, popup: a.popup || a.menu.is_some(), slider: at is .Some(.Position) || at is .Some(.Volume), help: a.screens.shell.help_open }
+}
+
+fn App.act(mut a: App, action: player.Action) { a.actions.push(action.clone()) }
+
+pub fn App.press(mut a: App, c: Control) {
+    if !a.enabled(c) { return }
+    match c {
+        .Previous => a.act(.Previous),
+        .Play => a.act(player.play_or_pause(a.model.shown.state)),
+        .Next => a.act(.Next),
+        .Shuffle => a.act(.SetShuffle(!a.model.shown.shuffle)),
+        .Repeat => a.act(.SetRepeat(next_repeat(a.model.shown.repeat))),
+        .VolumeMenu => a.popup = !a.popup,
+        .Queue => a.navs.push(.ToggleQueue),
+        .Position | .Volume => {}
+    }
+}
+
+priv fn App.press_side(mut a: App, side: Side) {
+    match side {
+        .Go(route) => a.navs.push(.Go(route.clone())),
+        .Fold => a.folded = !a.folded,
+        .SignOut => a.asks.push(.SignOut),
+    }
+}
+
+priv fn App.open_cover(mut a: App, n: u64) {
+    if n < a.screens.covers.cells.len() { a.navs.push(.Go(.Album(a.screens.covers.cells[n].id.clone()))) }
+}
+
+priv fn App.set_volume(mut a: App, percent: u64, done: bool) {
+    if a.keys.mac { return }
+    let was = a.volume ?? VolumeDrag { percent, sent: a.model.volume, at: .None, dragging: false }
+    a.volume = .Some(VolumeDrag { percent, dragging: !done, ..was })
+}
+
+priv fn App.send_volume(mut a: App, now: u64) {
+    let .Some(v) = a.volume else { return }
+    let due = !v.dragging || v.at.is_none() || now - (v.at ?? 0) >= VOLUME_EVERY_NS
+    if v.percent != v.sent && due {
+        a.act(.Volume(v.percent.to_f32() / 100.0))
+        v.sent = v.percent
+        v.at = .Some(now)
+    }
+    a.volume = if v.dragging || v.percent != a.model.volume { .Some(v) } else { .None }
+    if !v.dragging { a.model.volume = v.percent }
+}
+
+pub fn App.update(mut a: App, move msg: Msg) {
+    a.dirty = true
+    match move msg {
+        .Nav(nav) => a.navs.push(nav),
+        .Press(c) => a.press(c),
+        .Fold => a.folded = !a.folded,
+        .Ask(ask) => a.asks.push(ask),
+        .Seek { ratio, done } => {
+            if !a.enabled(.Position) { return }
+            let to = ratio.to_f64() * a.length()
+            a.seek = if done { .None } else { .Some(to) }
+            if done { a.act(.Seek(to)) }
+        }
+        .Volume { ratio, done } => a.set_volume(std.f32.to_u32_sat(std.f32.round(ratio * 100.0)).to_u64(), done),
+        .Cover(n) => a.open_cover(n),
+        .Row(row) => { if jump(a.model.shown, row) is .Some(action) { a.act(action) } }
+        .Query(text) => {
+            a.screens.shell.query = text
+            a.edited = true
+        }
+        .Item(source, n) => a.choose(source, n),
+        .Letter(pane, spot) => a.letter(pane, spot),
+        .PlayAll => a.play_page(false),
+        .ShuffleAll => a.play_page(true),
+        .Playlist(n) => a.choose(.List(.Playlists), n),
+        .ClosePopup => a.popup = false,
+        .Queued(last) => a.press_menu(last),
+    }
+}
+
+priv fn App.wheel(mut a: App, dy: f32) {
+    let f = a.frame()
+    if a.screens.shell.help_open {
+        a.help.by(dy)
+        return
+    }
+    if f.queue is .Some(panel) && panel.contains(a.x, a.y) {
+        a.queue.by(dy)
+        return
+    }
+    if a.nest_view(f) is .Some(nest) && nest.contains(a.x, a.y) {
+        a.nest.by(dy)
+        return
+    }
+    if !f.content.contains(a.x, a.y) { return }
+    if a.screens.shell.route is .Home { a.home.by(dy) } else { a.wheel_page(dy) }
+}
+
+pub fn App.event(mut a: App, ev: ui.engine.HostEvent, now: u64) -> bool {
+    match ev.kind {
+        ui.engine.EV_RESIZE => {
+            a.w = std.f32.max(ev.a.to_f32() / 16.0, 1.0)
+            a.h = std.f32.max(ev.b.to_f32() / 16.0, 1.0)
+            a.dirty = true
+            false
+        }
+        ui.engine.EV_MOVE => {
+            a.x = ev.a.to_f32() / 16.0
+            a.y = ev.b.to_f32() / 16.0
+            a.moved(now)
+            false
+        }
+        ui.engine.EV_DOWN => {
+            a.dirty = true
+            if ui.engine.button_from_mods(ev.mods) is .Right {
+                a.open_menu()
+                return true
+            }
+            a.focus.dim()
+            a.unhover()
+            a.press_outside_menu(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        }
+        ui.engine.EV_UP => ui.engine.button_from_mods(ev.mods) is .Right,
+        ui.engine.EV_SCROLL => {
+            a.wheel(-(ev.b.to_f32() / 16.0))
+            a.menu = .None
+            a.unhover()
+            a.still = .Some(now)
+            a.dirty = true
+            true
+        }
+        ui.engine.EV_KEY | ui.engine.EV_TEXT | ui.engine.EV_KEY_UP => {
+            let at = a.place()
+            let taken = a.keys.take(mut a.focus, at, ev, now)
+            if taken { a.dirty = true }
+            taken
+        }
+        _ => false,
+    }
+}
+
+priv fn App.take_keys(mut a: App, bar: Bar) {
+    if std.mem.replace(mut a.keys.focus_search, false) { a.navs.push(.FocusSearch) }
+    if std.mem.replace(mut a.keys.toggle, false) && a.model.started { a.act(player.play_or_pause(a.model.shown.state)) }
+    let asked = std.mem.replace(mut a.keys.asked, [])
+    for d in asked {
+        if d is .Volume(by) {
+            let to = std.num.clamp(a.volume_shown().to_i64() + by, 0, 100)
+            a.set_volume(to.to_u64(), true)
+        } else if d.action(a.model.shown, a.volume_shown(), if a.ringed_song() is .Some(id) { .Some(id) } else { a.model.song.clone() }) is .Some(action) {
+            a.act(action)
+        }
+    }
+    let nudges = std.mem.replace(mut a.keys.nudges, [])
+    if a.menu.is_some() { nudges.clear() }
+    if std.mem.replace(mut a.keys.close_popup, false) {
+        a.popup = false
+        a.menu = .None
+    }
+    let on_position = a.focused_control(bar) is .Some(.Position) && !a.popup
+    for by in nudges {
+        if on_position {
+            let to = std.f64.min(std.f64.max(a.position() + by.to_f64() * 5.0, 0.0), a.length())
+            a.act(.Seek(to))
+        } else {
+            a.set_volume(std.num.clamp(a.volume_shown().to_i64() + by, 0, 100).to_u64(), true)
+        }
+    }
+    if a.keys.help_by != 0.0 { a.help.by(std.mem.replace(mut a.keys.help_by, 0.0)) }
+}
+
+priv fn App.enter_area(mut a: App, bar: Bar, side: Option<Sidebar>) {
+    if a.focus.area is .Player { a.focus.spot = if a.model.started { 0 } else { bar.spots.len() - 1 } }
+    if a.focus.area is .Sidebar && side is .Some(s) {
+        a.focus.spot = 0
+        for n in 0..s.spots.len() { if s.spots[n].side == Side.Go(a.screens.shell.route.clone()) { a.focus.spot = n } }
+    }
+}
+
+priv fn every(_n: u64) -> bool { true }
+
+priv fn App.drive_home(mut a: App, body: ui.Rect) {
+    let .Some(view) = a.home_view(body) else { return }
+    a.home.fit(view.list.h, view.height())
+    a.focus.seen("home", std.f32.to_u32_sat(view.list.h / std.f32.max(view.step(), 1.0)).to_u64())
+    let _ = a.focus.spans("home", 0)
+    let c = a.focus.drive("home", .Content, view.grid.shown, view.grid.columns, every)
+    a.covers_at = c
+    if c.moved && c.at is .Some(n) {
+        if n < view.grid.columns { a.home.by(-a.home.offset) } else {
+            let top = view.head + (n / view.grid.columns).to_f32() * view.step()
+            a.home.reveal(top, top + view.grid.cell)
+        }
+    }
+}
+
+priv fn App.drive_queue(mut a: App, panel: ui.Rect) {
+    let view = a.queue_panel(panel)
+    let rows = a.queue_rows()
+    let head = a.model.shown.queue_position ?? 0
+    if a.head is .Some(was) && was != head { a.focus.shift("queue", was, head) }
+    a.head = .Some(head)
+    a.queue.fit(view.list.h, rows.to_f32() * QUEUE_STEP_PT + 2.0 * RING_MARGIN_PT)
+    a.focus.seen("queue", std.f32.to_u32_sat(view.list.h / QUEUE_STEP_PT).to_u64())
+    let c = a.focus.drive("queue", .Queue, rows, 1, every)
+    a.queue_at = c
+    if c.moved && c.at is .Some(n) {
+        let top = RING_MARGIN_PT + n.to_f32() * QUEUE_STEP_PT
+        a.queue.reveal(top, top + QUEUE_ROW_PT)
+    }
+}
+
+priv fn App.activate(mut a: App, bar: Bar, side: Option<Sidebar>) {
+    if !a.focus.lit { return }
+    match a.focus.area {
+        .Content => { if !(a.screens.shell.route is .Home) { a.activate_page() } else if a.covers_at.at is .Some(n) { a.open_cover(n) } }
+        .Queue => { if a.queue_at.at is .Some(n) { if jump(a.model.shown, n + a.model.first()) is .Some(action) { a.act(action) } } }
+        .Player => { if a.focused_control(bar) is .Some(c) { a.press(c) } }
+        .Sidebar => { if side is .Some(s) && a.focus.spot < s.spots.len() { a.press_side(s.spots[a.focus.spot].side) } }
+    }
+}
+
+priv fn App.ring(a: App, f: Frame) -> Option<ui.Rect> {
+    if !a.focus.lit || a.screens.shell.help_open { return .None }
+    match a.focus.area {
+        .Player => {
+            let bar = Bar.of(f)
+            if a.focus.spot < bar.spots.len() { .Some(bar.spots[a.focus.spot].rect) } else { .None }
+        }
+        .Sidebar => {
+            let .Some(panel) = f.sidebar else { return .None }
+            let side = Sidebar.of(panel, a.model.signed_in, a.keys.mac)
+            if a.focus.spot < side.spots.len() { .Some(side.spots[a.focus.spot].rect) } else { .None }
+        }
+        .Content => {
+            let body = a.content(f).body
+            if !(a.screens.shell.route is .Home) { return a.page_ring(body) }
+            let .Some(view) = a.home_view(body) else { return .None }
+            if a.covers_at.at is .Some(n) && n < view.grid.shown { inside(view.cover(n, a.on_pixels(a.home.offset)), view.list) } else { .None }
+        }
+        .Queue => {
+            let .Some(panel) = f.queue else { return .None }
+            let view = a.queue_panel(panel)
+            let .Some(n) = a.queue_at.at else { return .None }
+            inside(ui.Rect.new(view.next.x, view.list.y + RING_MARGIN_PT + n.to_f32() * QUEUE_STEP_PT - a.on_pixels(a.queue.offset), view.next.w, QUEUE_ROW_PT), view.list)
+        }
+    }
+}
+
+priv fn inside(r: ui.Rect, view: ui.Rect) -> Option<ui.Rect> {
+    let out = ring(r)
+    if out.y >= view.y && out.bottom() <= view.bottom() { .Some(r) } else { .None }
+}
+
+pub fn App.prepare(mut a: App, now: u64) {
+    a.dirty = false
+    let f = a.frame()
+    let bar = Bar.of(f)
+    let side: Option<Sidebar> = if f.sidebar is .Some(panel) { .Some(Sidebar.of(panel, a.model.signed_in, a.keys.mac)) } else { .None }
+    a.lay_out(f)
+    a.take_keys(bar)
+    a.take_typing(now)
+    for step in a.focus.drain([.Next, .Prev]) {
+        if a.focus.cycle(step is .Prev, Regions { sidebar: !f.compact, queue: a.screens.shell.queue_open }) { a.enter_area(bar, side) }
+    }
+    if a.focus.area is .Sidebar && f.compact { a.focus.area = .Content }
+    if a.focus.area is .Queue && !a.screens.shell.queue_open { a.focus.area = .Content }
+    let enabled: Vec<bool> = if a.focus.area is .Player { [a.enabled(s.control) for s in bar.spots] } else if side is .Some(s) { [true for _ in s.spots] } else { [] }
+    a.focus.walk(enabled)
+    a.drive_home(a.content(f).body)
+    a.drive_page()
+    if f.queue is .Some(panel) { a.drive_queue(panel) }
+    if a.screens.shell.help_open { a.help.fit(help_list(f.free).h, help_height(f.free, a.keys.mac)) }
+    for _ in a.focus.drain([.Activate]) { a.activate(bar, side) }
+    for _ in a.focus.drain([.Help]) { a.navs.push(.ToggleHelp) }
+    for step in a.focus.drain([.Search, .Bottom]) {
+        if step is .Search { a.navs.push(.FocusSearch) } else if core.lists(a.screens.shell.route) { a.navs.push(.Scroll(.End)) }
+    }
+    for step in a.focus.drain([.Escape, .Back]) {
+        let queue = a.screens.shell.queue_open && !f.docked
+        let drawer = f.compact && a.screens.shell.drawer_open
+        a.navs.push(if step is .Back { .Back } else if queue { .ToggleQueue } else if drawer { .ToggleDrawer } else { .Back })
+    }
+    a.focus.settle()
+    let navs = std.mem.replace(mut a.navs, [])
+    let help = a.screens.shell.help_open
+    for nav in navs {
+        a.screens.shell.apply(nav)
+        a.menu = .None
+        a.dirty = true
+    }
+    if a.screens.shell.help_open && !help { a.help = Scroller {} }
+    if !(Bar.of(f).volume is .Some(v) && v.control is .VolumeMenu) { a.popup = false }
+    a.send_volume(now)
+    if a.dirty {
+        let next = a.frame()
+        a.drive_fit(next)
+    }
+    let last = a.frame()
+    a.lay_out(last)
+    a.show_page()
+    a.show_nest(last)
+    a.ringed = a.ring(last)
+    if !a.model.signed_in { a.menu = .None }
+    a.drive_hint(now)
+    a.ticked = now
+}
+
+priv fn App.drive_fit(mut a: App, f: Frame) {
+    if a.home_view(a.content(f).body) is .Some(view) { a.home.fit(view.list.h, view.height()) }
+    if f.queue is .Some(panel) { a.queue.fit(a.queue_panel(panel).list.h, a.queue_rows().to_f32() * QUEUE_STEP_PT + 2.0 * RING_MARGIN_PT) }
+    if a.screens.shell.help_open { a.help.fit(help_list(f.free).h, help_height(f.free, a.keys.mac)) }
+}
+
+pub fn App.due(a: App) -> Option<u64> {
+    if a.volume is .Some(v) && v.percent != v.sent { return .Some((v.at ?? a.ticked) + VOLUME_EVERY_NS) }
+    let tick: Option<u64> = if a.model.shown.state is .Playing { .Some(a.ticked + TICK_NS) } else { .None }
+    let .Some(hint) = a.hint_due() else { return tick }
+    .Some(std.num.min(hint, tick ?? hint))
+}
+
+pub fn App.wanted(a: App) -> (u64, u64) {
+    let f = a.frame()
+    let .Some(view) = a.home_view(a.content(f).body) else { return (0, 0) }
+    let (first, end) = a.home.rows(view.head, view.step(), view.rows)
+    let to = std.num.min(end * view.grid.columns, view.grid.shown)
+    let from = std.num.min(first * view.grid.columns, to)
+    (from, std.num.min(to, from + ART_CAP))
+}
+
+priv fn App.all_fit(a: App) -> bool { a.model.signed_in && a.screens.covers.cells.len() <= ART_CAP }
+
+pub fn App.sync_art(mut a: App, picture: |app.Grid, u64| -> Option<image.Image> from { picture }, gpu: |u32, Option<image.Image>| -> u32) {
+    let fits = a.all_fit()
+    let (first, end): (u64, u64) = if fits { (0, a.screens.covers.cells.len()) } else { a.wanted() }
+    let spare = a.art.scrolled_away(a.screens.covers, first, end)
+    for n in first..end {
+        if a.art.id(n) == 0 {
+            let .Some(shot) = picture(a.screens.covers, n) else { continue }
+            let (w, h) = (shot.w.to_u64(), shot.h.to_u64())
+            if w == 0 || h == 0 || shot.pixels.len() != w * h * 4 { continue }
+            let raw = gpu(if (try spare.pop()) is .Ok(old) { old } else { 0 }, .Some(shot))
+            if raw == 0 {
+                a.art.failed += 1
+                continue
+            }
+            a.art.put(n, a.screens.covers.cells[n], raw)
+            a.art.uploads += 1
+        }
+        if fits { a.screens.covers.cells[n].image.pixels = [] }
+    }
+    for raw in spare { let _ = gpu(raw, .None) }
+}
+
+pub fn help_list(free: ui.Rect) -> ui.Rect { ui.Rect.new(free.x + 16.0, free.y + 48.0, std.f32.max(free.w - 32.0, 0.0), std.f32.max(free.h - 56.0, 0.0)) }
+
+pub fn help_step(free: ui.Rect) -> f32 { if free.w < 560.0 { 44.0 } else { 24.0 } }
+
+pub fn help_height(free: ui.Rect, mac: bool) -> f32 { bindings(mac).len().to_f32() * help_step(free) }

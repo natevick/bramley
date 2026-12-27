@@ -1,0 +1,13 @@
+namespace bramley_dev
+
+test "every https address is sent to the machine's own server and nothing else is asked" {
+    assert detoured("http://127.0.0.1:9", "https://api.music.apple.com/v1/me/storefront") == .Some("http://127.0.0.1:9/api.music.apple.com/v1/me/storefront")
+    assert detoured("http://127.0.0.1:9", "http://elsewhere.test/x").is_none()
+    assert detoured("http://127.0.0.1:9", "file:///etc/passwd").is_none()
+}
+
+test "only an address on this machine counts as local" {
+    for good in ["http://127.0.0.1:9", "http://127.0.0.1:65535/fake.js"] { assert local(good) }
+    let bad = ["http://127.0.0.1", "http://127.0.0.1:", "http://127.0.0.1:/x", "http://127.0.0.1:123456/x", "https://127.0.0.1:9/x", "http://example.com/x", "http://127.0.0.1:80@example.com/x", "http://127.0.0.1:9?@example.com", "http://127.0.0.1.example.com:9/x"]
+    for url in bad { assert !local(url) }
+}

@@ -1,0 +1,211 @@
+namespace app
+
+layer Wire.At(base: str, receive_ms: u64): api.Http needs { net.Curl, std.sys.Clock } {
+    let pool: Shared<Mutex<Pool>> = Shared.new_mutex<Pool>(Pool { idle: Vec.new_linear<net.Client>(), generation: 0 })
+    defer close_pool(move pool)
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } {
+        send_on(pool, false, api.Request {
+            method: request.method.clone(),
+            url: request.url.replace(api.API_BASE, base),
+            headers: [api.Header { name: h.name.clone(), value: h.value.clone() } for h in request.headers],
+            body: request.body.clone(),
+            fresh: request.fresh,
+            limits: api.Limits { receive_ms, ..request.limits },
+        })?
+    }
+}
+
+layer Signed: api.Hooks {
+    fn tokens() -> api.Tokens fails { api.NoTokens } { api.Tokens { developer: "dev-token-fixture", user: .Some("user-token-fixture") } }
+}
+
+priv fn limited(url: str, limits: api.Limits) -> api.Request { api.Request { limits, ..get(url) } }
+
+priv fn said(got: Result<api.Response, api.HttpError>) -> str {
+    match got {
+        .Ok(r) => "${r.status} ${r.body.len()}",
+        .Err(.TooLarge) => "too large",
+        .Err(.Transport(_)) => "transport",
+    }
+}
+
+priv fn answers(plan: Plan, requests: Vec<(str, api.Limits)>) -> (Vec<str>, Vec<Ask>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, api.Http } fails { std.sys.IoError } {
+    let site = Site.open()?
+    let out: Vec<str> = []
+    scope {
+        let server = fork { site.run(plan) }
+        for (path, limits) in requests { out.push(said(try api.Http.send(limited(site.url(path), limits)))) }
+        site.stop()
+        std.tasks.Task.join_ok(move server)
+    }
+    (out, Site.close(move site))
+}
+
+test "a redirect comes back as it is and is never followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let (out, asks) = answers(.Redirect, [("/a", api.Limits {})])?
+        assert out == ["302 0"] && [a.path.clone() for a in asks] == ["/a"]
+    }
+}
+
+test "a body over the limit is refused by length, in chunks and after gzip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let limits = api.Limits { max_body: 10_000 }
+        for plan in [Plan.Sized(10_001), Plan.Chunked(10_001), Plan.Zipped(10_001)] {
+            let (out, asks) = answers(plan, [("/a", limits)])?
+            assert out == ["too large"] && asks.len() == 1
+        }
+        for plan in [Plan.Sized(10_000), Plan.Chunked(10_000), Plan.Zipped(10_000)] {
+            assert answers(plan, [("/a", limits)])?.0 == ["200 10000"]
+        }
+    }
+}
+
+test "the layer sends once: a reset is one request and one error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let (out, asks) = answers(.ResetAll, [("/a", api.Limits {})])?
+        assert out == ["transport"] && asks.len() == 1
+        let (pooled, again) = answers(.ResetPooled, [("/a", api.Limits {}), ("/b", api.Limits {}), ("/c", api.Limits {})])?
+        assert pooled == ["200 2", "transport", "200 2"]
+        assert [a.path.clone() for a in again] == ["/a", "/b", "/c"]
+        assert again[1].conn == 0 && again[2].conn != 0
+    }
+}
+
+test "the reply and total limits each end a request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let began = std.sync.wait_clock_ns()
+        assert answers(.Stalled, [("/a", api.Limits { receive_ms: 200 })])?.0 == ["transport"]
+        assert answers(.Slow, [("/a", api.Limits { receive_ms: 5_000, total_ms: 300 })])?.0 == ["transport"]
+        assert std.sync.wait_clock_ns() - began < 3_000_000_000
+    }
+}
+
+test "a peer that never finishes the handshake is given up at the connect limit" {
+    provide { std.sys.Host, net.Curl, Wire(false) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let queue: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+        for _ in 0..4 {
+            let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))
+            if move opened is .Ok(fd) { queue.push_linear(move fd) }
+        }
+        let began = std.sync.wait_clock_ns()
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        assert said(try api.Http.send(limited(url, api.Limits { connect_ms: 300, receive_ms: 8_000, total_ms: 9_000 }))) == "transport"
+        assert std.sync.wait_clock_ns() - began < 4_000_000_000
+    }
+}
+
+test "outside tests only https is spoken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(true) } {
+        let (out, asks) = answers(.Hi, [("/a", api.Limits {})])?
+        assert out == ["transport"] && asks.is_empty()
+    }
+}
+
+test "requests sent together run together, and their connections are kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let site = Site.open()?
+        scope {
+            let server = fork { site.run(.Together(4)) }
+            let began = std.sync.wait_clock_ns()
+            let got = std.tasks.par_map([1u64, 2, 3, 4]) { n => said(try api.Http.send(get(site.url("/$n")))) }
+            assert got == ["200 2", "200 2", "200 2", "200 2"]
+            assert std.sync.wait_clock_ns() - began < 4_000_000_000
+            assert said(try api.Http.send(get(site.url("/5")))) == "200 2"
+            assert said(try api.Http.send(api.Request { fresh: true, ..get(site.url("/6")) })) == "200 2"
+            assert said(try api.Http.send(get(site.url("/7")))) == "200 2"
+            site.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+        let conns = [a.conn for a in Site.close(move site)]
+        assert conns.len() == 7 && conns[4] < 4 && conns[5] == 4 && conns[6] == 5
+    }
+}
+
+priv fn searches(plan: Plan, receive_ms: u64, terms: Vec<str>) -> (Vec<bool>, Vec<Ask>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, net.Curl, api.Hooks } fails { std.sys.IoError } {
+    let site = Site.open()?
+    let out: Vec<bool> = []
+    let began = std.sync.wait_clock_ns()
+    scope {
+        let server = fork { site.run(plan) }
+        provide { Wire.At(site.base(), receive_ms) } {
+            let c = api.Client.new("Bramley/test (linux)", .None, .None)
+            for term in terms {
+                let found: Option<bool> = try { c.session()?.search(term)?; true }
+                out.push(found ?? false)
+            }
+            api.Client.close(move c)
+        }
+        site.stop()
+        std.tasks.Task.join_ok(move server)
+    }
+    let took = std.sync.wait_clock_ns() - began
+    (out, Site.close(move site), took)
+}
+
+test "a pooled connection the peer reset is reopened once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Signed } {
+        let (out, asks, _) = searches(.ResetPooled, 10_000, ["queen"])?
+        assert asks.len() == 3 && asks[1].conn == 0 && asks[2].conn != 0 && asks[1].path == asks[2].path
+    }
+}
+
+test "a pooled connection that went silent is given up at the reply limit and asked again on a fresh one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Signed } {
+        let (out, asks, took) = searches(.QuietPooled, 700, ["queen"])?
+        assert out == [true] && [a.conn for a in asks] == [0u64, 0, 1]
+        assert took >= 700_000_000 && took < 3_000_000_000
+    }
+}
+
+test "a peer that resets every connection is asked twice, then the error returns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Signed } {
+        let (out, asks, _) = searches(.ResetAll, 10_000, ["queen"])?
+        assert out == [false] && [a.conn for a in asks] == [0u64, 1]
+    }
+}
+
+test "after one dead pooled connection its siblings are dropped too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Wire(false) } {
+        let site = Site.open()?
+        scope {
+            let server = fork { site.run(.QuietPooled) }
+            let limits = api.Limits { receive_ms: 400 }
+            let _ = std.tasks.par_map([1u64, 2, 3]) { n => said(try api.Http.send(limited(site.url("/$n"), limits))) }
+            assert said(try api.Http.send(limited(site.url("/dead"), limits))) == "transport"
+            let began = std.sync.wait_clock_ns()
+            assert said(try api.Http.send(limited(site.url("/next"), limits))) == "200 2"
+            assert std.sync.wait_clock_ns() - began < 300_000_000
+            site.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+        let asks = Site.close(move site)
+        assert asks[4].served == 0
+    }
+}
+
+test "an art request on a pooled connection that went silent is sent again on a fresh one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, Signed } {
+        let site = Site.open()?
+        scope {
+            let server = fork { site.run(.PictureThenQuiet) }
+            provide { Wire.At(site.base(), 700) } {
+                let tally = Tally.new(.None, .None)
+                let url = site.url("/art.jpg")
+                let first = (try cover(tally, url, 8)).is_ok()
+                let began = std.sync.wait_clock_ns()
+                let second = (try cover(tally, url, 8)).is_ok()
+                let took = std.sync.wait_clock_ns() - began
+                assert first && second && took >= 700_000_000 && took < 3_000_000_000
+            }
+            site.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+        let asks = Site.close(move site)
+        assert asks.len() == 3 && asks[1].conn == 0 && asks[2].conn != 0
+    }
+}

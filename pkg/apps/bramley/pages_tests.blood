@@ -1,0 +1,702 @@
+namespace bramley
+
+pub const ART: str = "https://a1.mzstatic.com/made-up"
+
+pub fn thing(id: str, kind: api.Kind, name: str) -> api.Item {
+    api.Item { id: id.clone(), kind, name: .Some(name.clone()), artist: .Some("The Invented"), duration_ms: .Some(200_000), artwork: .Some("$ART/$id/{w}x{h}bb.jpg"), playable: true }
+}
+
+pub fn made(kind: api.Kind, from: u64, end: u64) -> Vec<api.Item> { [thing("${if kind is .Songs { "" } else { "i." }}${n + 1}", kind, "Row $n") for n in from..end] }
+
+pub fn lettered() -> Vec<api.Item> {
+    let all: Vec<api.Item> = []
+    for l in 0u8..26 {
+        for n in 0..10 {
+            let first = std.text.from_scalar(('A' + l).to_u32())
+            all.push(thing("i.$first$n", .LibraryArtists, "${first}x$n"))
+        }
+    }
+    all
+}
+
+pub fn paged(move items: Vec<api.Item>, next: Option<str>) -> Result<api.Reply, api.Error> { .Ok(.Page(api.Page { items: move items, next: next.clone() })) }
+
+priv fn heard(text: str) -> str { text.replace("…", "???").replace("·", "??") }
+
+priv fn all_of(move items: Vec<api.Item>) -> Result<api.Reply, api.Error> { paged(move items, .None) }
+
+pub fn found(songs: u64, rest: u64) -> api.SearchResults {
+    api.SearchResults { songs: api.Page { items: made(.Songs, 0, songs) }, albums: api.Page { items: made(.Albums, 0, rest) }, artists: api.Page { items: made(.Artists, 0, rest) }, playlists: api.Page { items: made(.Playlists, 0, rest) } }
+}
+
+pub fn answer(id: u64, move result: Result<api.Reply, api.Error>) -> api.Answer { api.Answer { id, refresh: false, result } }
+
+pub fn Rig.jobs(mut r: Rig) -> Vec<api.Job> {
+    let signed_in = r.a.model.signed_in
+    let jobs = r.a.screens.library.tick(r.now, signed_in, mut r.ids)
+    if r.a.screens.search.tick(r.now, signed_in, mut r.ids) is .Some(job) { jobs.push(job) }
+    let route = r.a.screens.shell.route.clone()
+    if r.a.screens.search.recent_job(r.now, signed_in && route is .Search, mut r.ids) is .Some(job) { jobs.push(job) }
+    if r.a.screens.detail.tick(r.now, signed_in, route, mut r.ids) is .Some(job) { jobs.push(job) }
+    jobs
+}
+
+pub fn Rig.land(mut r: Rig, id: u64, move result: Result<api.Reply, api.Error>) {
+    let a = answer(id, move result)
+    let _ = r.a.screens.library.receive(a, r.now) || r.a.screens.search.receive(a, r.now) || r.a.screens.detail.receive(a, r.now)
+    r.settle()
+}
+
+pub fn Rig.reply(mut r: Rig, move result: Result<api.Reply, api.Error>) -> u64 {
+    let jobs = r.jobs()
+    if jobs.len() > 0 { r.land(jobs[0].id, move result) }
+    jobs.len()
+}
+
+fn opened(route: desk.Route, w: f32, h: f32) -> Rig {
+    let a = App.new(Palette.plain(.Dark), w, h)
+    a.model = Model { signed_in: true, started: true }
+    a.folded = true
+    a.screens.shell.apply(.Go(route.clone()))
+    Rig.of(move a)
+}
+
+fn listing(route: desk.Route, move items: Vec<api.Item>) -> Rig {
+    let r = opened(route, 1100.0, 800.0)
+    let _ = r.reply(all_of(move items))
+    r
+}
+
+fn songs(count: u64) -> Rig { listing(.Songs, made(.LibrarySongs, 0, count)) }
+
+fn searched(state: Result<api.Reply, api.Error>) -> Rig {
+    let r = opened(.Search, 1100.0, 800.0)
+    r.a.screens.search.enter("lanterns", 0)
+    for job in r.jobs() { if job.call is .Search(_) { r.land(job.id, state.clone()) } }
+    r
+}
+
+fn album(tracks: u64, w: f32, h: f32) -> Rig {
+    let r = opened(.Album("77"), w, h)
+    let _ = r.reply(.Ok(.Detail(api.Detail { item: thing("77", .Albums, "Made-up Album"), tracks: api.Page { items: made(.Songs, 0, tracks) } })))
+    r
+}
+
+pub fn App.item_id(a: App, source: Source, n: u64) -> Option<ui.Id> {
+    for p in a.page.panes {
+        if p.source != source || n >= p.count { continue }
+        let row = n / p.columns
+        for i in 0..p.lines.len() { if n >= p.lines[i].from && n < p.lines[i].to { row = i } }
+        return .Some(spot_id(p.name).index(row).child("item-$n").child("b"))
+    }
+    .None
+}
+
+pub fn strip_id(name: str, spot: u64) -> ui.Id { ui.Id.root().child("root").child("$name-strip-$spot").child("b") }
+
+pub fn nest_id(n: u64) -> ui.Id { spot_id("side-list").index(n).child("row").child("b") }
+
+fn Rig.redraw(mut r: Rig) {
+    r.w.invalidate()
+    let _ = r.w.step_outline_with(r.a, mut r.sh, ui.OutlineText {}, draw)
+}
+
+fn Rig.row(r: Rig, source: Source, n: u64) -> Option<ui.Rect> {
+    if r.a.item_id(source, n) is .Some(id) { r.w.rect_of(id) } else { .None }
+}
+
+fn Rig.says(r: Rig, source: Source, n: u64) -> str {
+    if r.a.item_id(source, n) is .Some(id) { r.w.a11y.speak(id) } else { "" }
+}
+
+fn Rig.press(mut r: Rig, source: Source, n: u64) -> bool {
+    if r.a.item_id(source, n) is .Some(id) { r.click(id) } else { false }
+}
+
+fn Rig.built(r: Rig, source: Source, count: u64) -> u64 {
+    let built: u64 = 0
+    for n in 0..count { if r.row(source, n).is_some() { built += 1 } }
+    built
+}
+
+fn Rig.caption(r: Rig, key: str) -> str { r.w.a11y.speak(spot_id(key)) }
+
+fn Rig.on_row(r: Rig, source: Source, n: u64) -> bool { r.a.ringed is .Some(ringed) && r.row(source, n) is .Some(at) && close(ringed, at) }
+
+const SONGS: Source = .List(.Songs)
+const ARTISTS: Source = .List(.Artists)
+const ALBUMS: Source = .List(.Albums)
+
+test "five thousand songs build only the rows on screen" {
+    let r = songs(5000)
+    let built = r.built(SONGS, 5000)
+    assert built >= 10 && built <= 20
+    assert r.a.screens.library.status().rows_built == built
+    r.key(END, PLAIN)
+    assert r.built(SONGS, 5000) <= 20 && r.row(SONGS, 4999).is_some() && r.row(SONGS, 0).is_none()
+}
+
+test "the next page is asked for as the list nears its end and not before" {
+    let r = opened(.Songs, 1100.0, 800.0)
+    assert r.reply(paged(made(.LibrarySongs, 0, 100), .Some("songs?offset=100"))) == 1
+    assert r.jobs().is_empty()
+    r.send(point(ui.engine.EV_MOVE, 600.0, 400.0))
+    r.send(point(ui.engine.EV_SCROLL, 0.0, -3200.0))
+    r.settle()
+    let asked = r.jobs()
+    assert asked.len() == 1 && asked[0].call == .Next("songs?offset=100")
+    r.land(asked[0].id, paged(made(.LibrarySongs, 100, 130), .None))
+    assert r.a.screens.library.items(.Songs).len() == 130 && r.jobs().is_empty()
+}
+
+test "enter plays the ringed song and nothing else moves the player" {
+    let r = songs(200)
+    for _ in 0..30 { r.key(DOWN, PLAIN) }
+    assert r.actions() == [] && r.on_row(SONGS, 29)
+    r.key(ENTER, PLAIN)
+    let sent = r.actions()
+    assert sent.len() == 1 && sent[0] is .PlayIn(.Songs(ids), 0) && ids[0] == "i.30" && ids.len() == 100
+    r.send(pressed(ENTER, REPEAT))
+    r.settle()
+    assert r.actions() == []
+}
+
+test "a clicked row plays that row" {
+    let r = songs(40)
+    assert r.says(SONGS, 3) == heard("Play Row 3 · The Invented, button")
+    assert r.press(SONGS, 3)
+    let sent = r.actions()
+    assert sent.len() == 1 && sent[0] is .PlayIn(.Songs(ids), 0) && ids[0] == "i.4" && ids.len() == 37
+}
+
+test "home, end and page keys move by list and viewport with the whole ring in view" {
+    let r = songs(100)
+    let page = std.f32.to_u32_sat(r.a.page.panes[0].rect.h / r.a.page.panes[0].step).to_u64()
+    for (code, at) in [(END, 99u64), (HOME, 0), (PAGE_DOWN, page), (PAGE_UP, 0)] {
+        r.key(code, PLAIN)
+        assert r.on_row(SONGS, at)
+    }
+    for _ in 0..24 {
+        r.key(DOWN, PLAIN)
+        assert r.a.ringed is .Some(at) && ring(at).y >= r.a.page.panes[0].rect.y && ring(at).bottom() <= r.a.page.panes[0].rect.bottom()
+    }
+    assert r.actions() == []
+}
+
+test "nothing from the library, search or an open album is drawn in the frame signing out arrives" {
+    let rigs = [songs(40), searched(.Ok(.Search(found(3, 2)))), album(9, 1100.0, 800.0), listing(.Artists, lettered())]
+    for r in mut rigs {
+        assert r.w.a11y.speak(r.a.item_id(r.a.page.panes[0].source, 0) ?? ui.Id.none()).contains("x0") || r.w.a11y.speak(r.a.item_id(r.a.page.panes[0].source, 0) ?? ui.Id.none()).contains("Row 0")
+        let ids: Vec<ui.Id> = [r.a.item_id(r.a.page.panes[0].source, n) ?? ui.Id.none() for n in 0..3]
+        r.a.model.signed_in = false
+        r.redraw()
+        for id in ids { assert r.w.rect_of(id).is_none() }
+        assert r.w.rect_of(spot_id("title")).is_some() && r.w.rect_of(spot_id("page-name")).is_none()
+        r.step()
+        assert r.a.page.panes.is_empty() && r.a.page.captions.is_empty()
+        r.a.choose(SONGS, 0)
+        assert r.actions() == []
+    }
+}
+
+test "results are grouped as artists, songs, albums and playlists, and each row says what it does" {
+    let r = searched(.Ok(.Search(found(2, 1))))
+    let tops: Vec<f32> = []
+    for (n, says) in [(0u64, "Open artist Row 0 · The Invented, button"), (1, "Play Row 0 · The Invented, button"), (2, "Play Row 1 · The Invented, button"), (3, "Open album Row 0 · The Invented, button"), (4, "Open playlist Row 0 · The Invented, button")] {
+        assert r.says(.Found, n) == heard(says)
+        if r.row(.Found, n) is .Some(at) { tops.push(at.y) }
+    }
+    assert tops.len() == 5
+    for i in 1..5 { assert tops[i - 1] < tops[i] }
+    for (line, name) in [(0u64, "Artists"), (2, "Songs"), (5, "Albums"), (7, "Playlists")] { assert r.w.a11y.speak(spot_id("results").index(line).child("group").child("t")) == "$name, text" }
+}
+
+test "a song result plays and the other results open their page" {
+    for (n, want) in [(0u64, desk.Route.Artist("i.1")), (3, .Album("i.1")), (4, .Playlist("i.1"))] {
+        let r = searched(.Ok(.Search(found(2, 1))))
+        assert r.press(.Found, n) && r.a.screens.shell.route == want
+        assert r.actions() == []
+    }
+    let r = searched(.Ok(.Search(found(2, 1))))
+    assert r.press(.Found, 2) && r.actions() == [.PlaySong("2")]
+    r.key(DOWN, PLAIN)
+    r.key(DOWN, PLAIN)
+    assert r.on_row(.Found, 1)
+    r.key(ENTER, SHIFT)
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.PlayNext("1"), .PlaySong("1")]
+}
+
+test "a search says when it is running, finds nothing or fails, without the term" {
+    let r = opened(.Search, 1100.0, 800.0)
+    r.a.screens.search.enter("lanterns", 0)
+    let jobs = r.jobs()
+    r.settle()
+    assert r.caption("page-note") == heard("Searching…, text")
+    for job in jobs { if job.call is .Search(_) { r.land(job.id, .Ok(.Search(found(0, 0)))) } }
+    assert r.caption("page-note") == "No results., text"
+    let failed = searched(.Err(.Network("lanterns at 10.0.0.1")))
+    assert failed.caption("page-note") == "Search failed: Apple Music could not be reached, text"
+}
+
+test "typing searches after a pause, enter searches at once, and signed out does neither" {
+    let r = opened(.Search, 1100.0, 800.0)
+    let _ = r.jobs()
+    r.text('/')
+    let word: Vec<u8> = ['t', 'i', 'n']
+    for ch in word { r.text(ch) }
+    assert r.a.screens.shell.query == "tin" && r.jobs().is_empty()
+    assert r.a.screens.search.due() == .Some(core.DEBOUNCE_NS)
+    r.key(ENTER, PLAIN)
+    assert !r.a.field
+    let jobs = r.jobs()
+    assert jobs.len() == 1 && jobs[0].call == .Search("tin")
+    let out = Rig.new(Model {}, 1100.0, 800.0)
+    out.text('/')
+    out.text('t')
+    out.key(ENTER, PLAIN)
+    assert out.a.screens.shell.query == "t" && out.a.screens.search.due().is_none() && !out.a.dirty
+}
+
+test "new results start at the top with no row ringed" {
+    let r = searched(.Ok(.Search(found(25, 25))))
+    r.key(END, PLAIN)
+    assert r.on_row(.Found, 99) && r.a.offset("results") > 0.0
+    r.a.screens.search.enter("rain", 0)
+    let jobs = r.jobs()
+    r.settle()
+    for job in jobs { r.land(job.id, .Ok(.Search(found(25, 25)))) }
+    assert r.a.offset("results") == 0.0 && r.a.ringed.is_none() && r.row(.Found, 0).is_some()
+}
+
+test "an empty search shows recently played albums and hides them while typing" {
+    let r = opened(.Search, 1100.0, 800.0)
+    let _ = r.reply(paged(made(.Albums, 0, 12), .None))
+    assert r.caption("page-name") == "Recently played, text" && r.says(.Recent, 4) == "Open album Row 4, button"
+    r.a.screens.shell.query = "t"
+    r.settle()
+    assert r.row(.Recent, 4).is_none()
+    r.a.screens.shell.query = ""
+    r.settle()
+    assert r.press(.Recent, 4) && r.a.screens.shell.route == .Album("i.5")
+}
+
+test "an album page shows its cover, totals, buttons and tracks" {
+    let r = album(9, 1100.0, 800.0)
+    assert r.caption("page-name") == "Made-up Album, text" && r.caption("page-total") == "9 songs, 30 min, text"
+    assert r.says(.Album, 0) == "Play Row 0, button"
+    assert r.click(spot_id("play-all")) && r.actions() == [.PlayIn(.Album("77"), 0)]
+    assert r.click(spot_id("shuffle-all")) && r.actions() == [.Shuffle(.Album("77"))]
+    assert r.press(.Album, 4) && r.actions() == [.PlayIn(.Album("77"), 4)]
+    r.key(DOWN, PLAIN)
+    r.key(DOWN, PLAIN)
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.PlayIn(.Album("77"), 1)]
+}
+
+test "the cursor skips tracks that cannot play" {
+    let r = opened(.Album("77"), 1100.0, 800.0)
+    let items = made(.Songs, 0, 4)
+    items[0].playable = false
+    items[2].playable = false
+    let _ = r.reply(.Ok(.Detail(api.Detail { item: thing("77", .Albums, "Made-up Album"), tracks: api.Page { items } })))
+    assert r.says(.Album, 0) == "Play Row 0, text, dimmed"
+    for want in [1u64, 3, 3] {
+        r.key(DOWN, PLAIN)
+        assert r.on_row(.Album, want)
+    }
+}
+
+test "down arrows ring album tracks and play nothing" {
+    let r = album(40, 1100.0, 800.0)
+    for _ in 0..8 { r.key(DOWN, PLAIN) }
+    assert r.on_row(.Album, 7) && r.actions().is_empty()
+}
+
+test "a second album walks from its own first row" {
+    let r = album(9, 1100.0, 800.0)
+    for _ in 0..5 { r.key(DOWN, PLAIN) }
+    r.a.screens.shell.apply(.Go(.Album("78")))
+    r.settle()
+    let _ = r.reply(.Ok(.Detail(api.Detail { item: thing("78", .Albums, "Other"), tracks: api.Page { items: made(.Songs, 0, 9) } })))
+    r.key(DOWN, PLAIN)
+    assert r.on_row(.Album, 0)
+}
+
+test "an album that is loading or failed says so" {
+    let r = opened(.Album("77"), 1100.0, 800.0)
+    let jobs = r.jobs()
+    r.settle()
+    assert r.caption("page-note") == heard("Loading…, text")
+    r.land(jobs[0].id, .Err(.Http { status: 500, why: "secret" }))
+    assert r.caption("page-note") == "Could not load: Apple Music answered HTTP 500, text"
+}
+
+test "a narrow header stacks the cover above the title with its buttons inside the window" {
+    for w in [360.0f32, 400.0, 475.0, 700.0] {
+        let r = album(3, w, 600.0)
+        let .Some(head) = r.a.page.header else { return assert false }
+        let name = r.rect("page-name")
+        assert (name.y >= head.art.bottom()) == (r.a.content(r.a.frame()).body.w < 460.0)
+        for key in ["play-all", "shuffle-all", "page-name"] { assert r.rect(key).x >= 0.0 && r.rect(key).right() <= w }
+        assert name.w > 60.0 && r.row(.Album, 0) is .Some(at) && at.right() <= w && at.y >= r.rect("play-all").bottom()
+    }
+}
+
+priv fn artist(albums: u64) -> Rig {
+    let r = opened(.Artist("r.1"), 1100.0, 800.0)
+    for _ in 0..40 {
+        let jobs = r.jobs()
+        if jobs.is_empty() { break }
+        for job in jobs {
+            let result: Result<api.Reply, api.Error> = match job.call {
+                .LibraryArtist(_) => all_of([thing("r.1", .LibraryArtists, "The Invented")]),
+                .ArtistAlbums(_) => paged(made(.LibraryAlbums, 0, albums), .None),
+                .AlbumTracks(id) if id == "i.2" => .Err(.Http { status: 404, why: "" }),
+                .AlbumTracks(id) => all_of([thing("$id.$n", .LibrarySongs, "Song $n") for n in 0..5]),
+                _ => paged([], .None),
+            }
+            r.land(job.id, move result)
+        }
+    }
+    r
+}
+
+test "an artist page names the artist, counts the albums it could not read and lists albums then songs" {
+    let r = artist(3)
+    assert r.caption("page-name") == "The Invented, text" && r.caption("page-skipped") == "1 album couldn't be read., text"
+    let (covers, tracks): (Source, Source) = (.List(.ArtistAlbums), .List(.ArtistSongs))
+    assert r.row(covers, 0) is .Some(top) && r.row(tracks, 0) is .Some(below) && top.bottom() < below.y
+    assert r.press(covers, 2) && r.actions() == [.PlayIn(.Album("i.3"), 0)]
+    r.key(DOWN, PLAIN)
+    assert r.on_row(covers, 0)
+    r.key(TAB, PLAIN)
+    r.key(DOWN, PLAIN)
+    assert r.on_row(tracks, 0)
+    r.key(ENTER, PLAIN)
+    let sent = r.actions()
+    assert sent.len() == 1 && sent[0] is .PlayIn(.Songs(ids), 0) && ids[0] == "i.1.0"
+}
+
+test "a small window keeps room for both of an artist's lists" {
+    let r = artist(9)
+    r.send(point(ui.engine.EV_RESIZE, 360.0, 480.0))
+    r.settle()
+    assert r.a.page.panes[0].rect.h >= 180.0 && r.a.page.panes[1].rect.h >= 80.0
+    assert r.a.page.panes[1].rect.bottom() <= r.a.frame().bar.y
+}
+
+test "a playlist opens from its row and an artist from its name" {
+    let r = listing(.Playlists, made(.LibraryPlaylists, 0, 5))
+    assert r.press(.List(.Playlists), 1) && r.a.screens.shell.route == .Playlist("i.2")
+    let names = listing(.Artists, lettered())
+    assert names.says(ARTISTS, 1) == "Open artist Ax1, button"
+    names.key(DOWN, PLAIN)
+    names.key(ENTER, PLAIN)
+    assert names.a.screens.shell.route == .Artist("i.A0") && names.actions() == []
+}
+
+test "the strip jumps to a letter by click" {
+    let r = listing(.Artists, lettered())
+    let .Some(strip) = r.a.page.panes[0].strip else { return assert false }
+    assert strip.spans.len() == 26 && r.w.a11y.speak(strip_id("list-artists", 7)) == "Jump to H, button"
+    assert r.click(strip_id("list-artists", 7))
+    assert r.row(ARTISTS, 70) is .Some(at) && at.y < r.a.page.panes[0].rect.y + 10.0
+    assert listing(.Songs, made(.LibrarySongs, 0, 9)).a.page.panes[0].strip.is_none()
+}
+
+test "a letter a thin strip hides jumps through its neighbour" {
+    let r = listing(.Artists, [thing("i.${n % 2}$n", .LibraryArtists, "${if n < 10 { "A" } else { "D" }}x$n") for n in 0..20])
+    r.send(point(ui.engine.EV_RESIZE, 1100.0, 300.0))
+    r.settle()
+    let .Some(strip) = r.a.page.panes[0].strip else { return assert false }
+    let hidden: Option<u64> = .None
+    let d: u32 = 'D'
+    for n in 0..strip.spans.len() { if strip.spans[n].letters.contains(d) && strip.spans[n].shown != d { hidden = .Some(n) } }
+    let .Some(n) = hidden else { return assert false }
+    assert r.click(strip_id("list-artists", n))
+    assert r.row(ARTISTS, 10) is .Some(at) && at.y < r.a.page.panes[0].rect.y + 10.0
+}
+
+test "typing a prefix jumps, a bare j moves, and a started prefix takes every letter" {
+    let r = listing(.Artists, lettered())
+    r.text('j')
+    assert r.on_row(ARTISTS, 0)
+    r.now = 5_000_000_000
+    r.text('m')
+    assert r.row(ARTISTS, 120).is_some() && r.row(ARTISTS, 0).is_none()
+    r.now += 100_000_000
+    r.text('x')
+    r.text('j')
+    assert r.a.screens.library.typing_until() == r.now + 1_000_000_000
+    r.now += 9_000_000_000
+    r.key(HOME, PLAIN)
+    r.text('j')
+    assert r.on_row(ARTISTS, 1)
+}
+
+test "typing on albums jumps the grid and typing on songs does nothing" {
+    let r = listing(.Albums, lettered())
+    r.now = 5_000_000_000
+    r.text('m')
+    assert r.row(ALBUMS, 120) is .Some(at) && at.y < r.a.page.panes[0].rect.y + 10.0
+    let plain = songs(200)
+    plain.now = 5_000_000_000
+    plain.text('m')
+    assert plain.a.offset("list-songs") == 0.0 && plain.a.screens.library.typing_until() == 0
+}
+
+test "right past the last column enters the strip, enter jumps, and left or escape leaves it" {
+    let r = listing(.Artists, lettered())
+    r.key(DOWN, PLAIN)
+    r.key(RIGHT, PLAIN)
+    let .Some(strip) = r.a.page.panes[0].strip else { return assert false }
+    let (first, eighth) = (strip.spot(0), strip.spot(7))
+    assert r.a.ringed is .Some(at) && close(at, first)
+    for _ in 0..7 { r.key(DOWN, PLAIN) }
+    assert r.a.ringed is .Some(at) && close(at, eighth)
+    r.key(ENTER, PLAIN)
+    assert r.row(ARTISTS, 70).is_some() && r.row(ARTISTS, 0).is_none() && r.actions() == [] && r.a.screens.shell.route == .Artists
+    r.key(ESCAPE, PLAIN)
+    assert r.a.screens.shell.route == .Artists && r.on_row(ARTISTS, 0)
+    r.key(RIGHT, PLAIN)
+    r.key(LEFT, PLAIN)
+    assert r.on_row(ARTISTS, 0)
+    r.key(RIGHT, PLAIN)
+    r.key(TAB, PLAIN)
+    r.key(TAB, SHIFT)
+    r.key(DOWN, PLAIN)
+    assert r.on_row(ARTISTS, 1)
+}
+
+test "a letter not loaded yet pages on until it arrives" {
+    let r = opened(.Artists, 1100.0, 800.0)
+    let all = lettered()
+    let _ = r.reply(paged(all.slice(0, 100), .Some("artists?offset=100")))
+    assert r.jobs().is_empty()
+    r.now = 5_000_000_000
+    r.text('z')
+    let asked = r.jobs()
+    assert asked.len() == 1 && asked[0].call == .Next("artists?offset=100")
+    r.land(asked[0].id, paged(all.slice(100, 260), .None))
+    assert r.row(ARTISTS, 250).is_some()
+}
+
+test "scroll end pages in the whole list, rings its last row and lets go, and a wheel lets go too" {
+    let r = opened(.Playlist("p.1"), 1100.0, 800.0)
+    let tracks: Source = .List(.Tracks)
+    let _ = r.reply(paged(made(.LibrarySongs, 0, 100), .Some("t?offset=100")))
+    r.text('G')
+    assert r.a.screens.shell.scroll == .Some(.End)
+    assert r.reply(paged(made(.LibrarySongs, 100, 200), .Some("t?offset=200"))) == 1
+    assert r.a.screens.shell.scroll == .Some(.End)
+    assert r.reply(paged(made(.LibrarySongs, 200, 250), .None)) == 1
+    assert r.a.screens.shell.scroll.is_none() && r.on_row(tracks, 249) && !r.a.dirty
+    r.a.screens.shell.apply(.Scroll(.Top))
+    r.settle()
+    assert r.a.screens.shell.scroll.is_none() && r.row(tracks, 0).is_some()
+    let pinned = opened(.Songs, 1100.0, 800.0)
+    let _ = pinned.reply(paged(made(.LibrarySongs, 0, 100), .Some("t?offset=100")))
+    pinned.a.screens.shell.apply(.Scroll(.End))
+    pinned.settle()
+    pinned.send(point(ui.engine.EV_MOVE, 600.0, 400.0))
+    pinned.send(point(ui.engine.EV_SCROLL, 0.0, 60.0))
+    assert pinned.a.screens.shell.scroll.is_none()
+}
+
+test "a library that is loading, empty or failing says so" {
+    let r = opened(.Songs, 1100.0, 800.0)
+    assert r.caption("page-note") == heard("Loading…, text")
+    let _ = r.reply(paged([], .None))
+    assert r.caption("page-note") == "Your library has no songs yet., text"
+    let bad = opened(.Songs, 1100.0, 800.0)
+    let _ = bad.reply(.Err(.Network("down")))
+    assert bad.caption("page-failed") == "Your library could not load; retrying., text"
+}
+
+priv struct Shop { live: Vec<u32> = [], next: u32 = 1, most: u64 = 0 }
+
+priv fn Shop.call(mut s: Shop, raw: u32, shot: Option<image.Image>) -> u32 {
+    if shot.is_none() {
+        s.live.retain({ id => id != raw })
+        return 0
+    }
+    s.live.push(s.next)
+    s.next += 1
+    s.most = std.num.max(s.most, s.live.len())
+    s.next - 1
+}
+
+fn Rig.covers(mut r: Rig, mut s: Shop) -> u64 {
+    let wants: Vec<core.Want> = []
+    r.a.sync_covers(r.now, 1.0, { _lane, art => wants.append_cloned(art.flush()) }, { raw, shot => s.call(raw, shot) })
+    let asked = wants.len()
+    for w in wants { r.a.painted(core.Painted { lane: w.lane, set: w.set, key: w.key.clone(), picture: .Some(flat()) }, r.now) }
+    r.a.sync_covers(r.now, 1.0, { _lane, art => { let _ = art.flush() } }, { raw, shot => s.call(raw, shot) })
+    asked
+}
+
+test "each row on screen asks for its cover once and shows it, and rows that leave give it back" {
+    let r = songs(5000)
+    let s = Shop {}
+    let built = r.built(SONGS, 5000)
+    assert r.covers(mut s) == built && s.live.len() == built && r.covers(mut s) == 0
+    for raw in r.a.page.panes[0].raws { assert raw != 0 && s.live.contains(raw) }
+    for _ in 0..100 {
+        r.send(point(ui.engine.EV_MOVE, 600.0, 400.0))
+        r.send(point(ui.engine.EV_SCROLL, 0.0, -700.0))
+        r.settle()
+        let _ = r.covers(mut s)
+    }
+    assert s.next > 1000 && s.most <= core.ART_CAP + 20 && s.live.len() == r.a.covers_held()
+}
+
+test "artists are built only where visible, as names without art" {
+    let r = listing(.Artists, made(.Artists, 0, 250))
+    let s = Shop {}
+    let built = r.built(ARTISTS, 250)
+    assert built > 0 && built < 40
+    assert r.covers(mut s) == 0 && s.live.is_empty()
+}
+
+test "every cover is given back when the page changes and when signed out" {
+    let s = Shop {}
+    let r = songs(50)
+    let _ = r.covers(mut s)
+    assert s.live.len() > 0
+    r.a.screens.shell.apply(.Go(.Search))
+    r.settle()
+    let _ = r.covers(mut s)
+    assert s.live.is_empty() && r.a.covers_held() == 0
+    let open = album(9, 1100.0, 800.0)
+    let _ = open.covers(mut s)
+    assert s.live.len() == 1 && open.a.page.header is .Some(h) && h.raw == s.live[0]
+    open.a.model.signed_in = false
+    open.step()
+    let _ = open.covers(mut s)
+    assert s.live.is_empty()
+}
+
+test "recently played albums show the covers they asked for" {
+    let r = opened(.Search, 1100.0, 800.0)
+    let _ = r.reply(paged(made(.Albums, 0, 6), .None))
+    let s = Shop {}
+    let wants = r.covers(mut s)
+    assert wants == 6 && s.live.len() == 6 && r.a.page.panes[0].raws.len() == 6
+    for raw in r.a.page.panes[0].raws { assert s.live.contains(raw) }
+}
+
+test "a cover asked for before signing out never lands after it" {
+    let r = songs(50)
+    let s = Shop {}
+    let wants: Vec<core.Want> = []
+    r.a.sync_covers(0, 1.0, { _lane, art => wants.append_cloned(art.flush()) }, { raw, shot => s.call(raw, shot) })
+    r.a.model.signed_in = false
+    r.step()
+    let _ = r.covers(mut s)
+    for w in wants { r.a.painted(core.Painted { lane: w.lane, set: w.set, key: w.key.clone(), picture: .Some(flat()) }, 0) }
+    let _ = r.covers(mut s)
+    assert wants.len() > 5 && s.next == 1 && r.a.covers_held() == 0
+}
+
+test "hundreds of playlists stay above the footer, scroll, and open" {
+    for h in [360.0f32, 420.0, 720.0] {
+        let r = Rig.with(50, started(5), 1100.0, h)
+        let jobs = r.jobs()
+        for job in jobs { if job.call == .Library(.Playlists) { r.land(job.id, all_of(made(.LibraryPlaylists, 0, 300))) } }
+        let side = Sidebar.of(ui.Rect.new(0.0, 0.0, SIDEBAR_PT, r.a.frame().bar.y), true, r.a.keys.mac)
+        let shown: u64 = 0
+        for n in 0..300 {
+            if r.w.rect_of(nest_id(n)) is .Some(at) {
+                shown += 1
+                assert at.y < side.account.y
+            }
+        }
+        assert (shown > 0) == (side.nest.h >= NEST_ROW_PT) && shown < 40
+        if shown == 0 { continue }
+        assert r.click(nest_id(0)) && r.a.screens.shell.route == .Playlist("i.1")
+        r.send(point(ui.engine.EV_SCROLL, 0.0, -220.0))
+        r.settle()
+        assert r.w.rect_of(nest_id(0)).is_none() && r.w.rect_of(nest_id(10)).is_some()
+    }
+}
+
+test "no page's controls overlap from the smallest window to a wide one" {
+    for (w, h) in [(360.0f32, 480.0f32), (640.0, 480.0), (1100.0, 800.0), (1920.0, 1080.0)] {
+        let rigs = [songs(60), searched(.Ok(.Search(found(6, 6)))), album(20, 1100.0, 800.0), artist(6), listing(.Albums, lettered())]
+        for r in mut rigs {
+            r.send(point(ui.engine.EV_RESIZE, w, h))
+            r.settle()
+            let bar = r.a.frame().bar.y
+            let page = r.a.page_of(r.a.frame())
+            for p in page.panes {
+                assert p.rect.bottom() <= bar + 0.01 && p.rect.x >= 0.0 && p.rect.right() <= w + 6.0
+                for q in page.panes { if p.source != q.source { assert !overlaps(p.rect, q.rect) } }
+                for c in page.captions { assert !overlaps(p.rect, c.rect) }
+                if p.strip is .Some(s) { assert s.rect.x >= p.rect.right() }
+            }
+        }
+    }
+}
+
+test "the strip fits any height, keeps a and z, and thins to fewer letters" {
+    for (h, all) in [(720.0f32, true), (480.0, true), (300.0, true), (200.0, false), (120.0, false)] {
+        let s = Strip.of(ui.Rect.new(0.0, 0.0, core.STRIP_PT, h))
+        let last = s.spans.len() - 1
+        assert s.spans[0].shown == 'A' && s.spans[last].shown == 'Z' && (s.spans.len() == 26) == all
+        assert s.spot(last).bottom() <= h + 0.5
+        for n in 0..last { assert s.spot(n).bottom() <= s.spot(n + 1).y + 0.5 }
+    }
+}
+
+test "j, k and the arrows walk the strip clamped at both ends" {
+    let r = listing(.Artists, lettered())
+    r.key(DOWN, PLAIN)
+    r.key(RIGHT, PLAIN)
+    let .Some(strip) = r.a.page.panes[0].strip else { return assert false }
+    let (first, second, last, before) = (strip.spot(0), strip.spot(1), strip.spot(25), strip.spot(24))
+    r.text('k')
+    assert r.a.ringed is .Some(at) && close(at, first)
+    r.text('j')
+    assert r.a.ringed is .Some(at) && close(at, second)
+    for _ in 0..34 { r.text('j') }
+    assert r.a.ringed is .Some(at) && close(at, last)
+    r.key(UP, PLAIN)
+    assert r.a.ringed is .Some(at) && close(at, before)
+}
+
+test "enter on albums plays the ringed album once and a held enter plays nothing" {
+    let r = listing(.Albums, lettered())
+    r.key(DOWN, PLAIN)
+    r.key(RIGHT, PLAIN)
+    assert r.actions() == [] && r.on_row(ALBUMS, 1)
+    let .Some(item) = r.a.item(ALBUMS, 1) else { return assert false }
+    let id = item.id.clone()
+    r.key(ENTER, PLAIN)
+    assert r.actions() == [.PlayIn(.Album(id), 0)]
+    r.send(pressed(ENTER, REPEAT))
+    r.settle()
+    assert r.actions() == []
+}
+
+test "the artists list takes neither space nor ctrl l as typing" {
+    let r = listing(.Artists, lettered())
+    r.now = 5_000_000_000
+    r.key(SPACE, PLAIN)
+    r.text(' ')
+    r.key(KEY_L, CTRL)
+    assert r.a.screens.library.typing_until() == 0 && r.a.screens.shell.route is .Search
+}
+
+test "result rows all have the full width whatever their names" {
+    let r = searched(.Ok(.Search(found(6, 6))))
+    let wide = r.a.page.panes[0].cell.w
+    let seen: u64 = 0
+    for n in 0..r.a.page.panes[0].count {
+        if r.row(.Found, n) is .Some(at) {
+            seen += 1
+            assert std.f32.abs(at.w - wide) < 0.01
+        }
+    }
+    assert seen > 5 && wide > 800.0
+}

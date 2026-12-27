@@ -1,0 +1,4 @@
+/.blood/
+/.vendor.*/
+/build/
+/pkg/

@@ -1,0 +1,449 @@
+namespace engine
+
+test "loading a new src while playing does not reject the next play" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await fill(a.ms, a.opened, bytes);
+        a.ms.endOfStream();
+        await audio.play();
+        await later(30);
+
+        const b = fresh();
+        audio.src = URL.createObjectURL(b.ms);
+        L("paused-after-load:" + audio.paused);
+        const r = outcome("second-play", audio.play());
+        await fill(b.ms, b.opened, bytes);
+        b.ms.endOfStream();
+        await r;
+        "#)?
+        assert count(log, "second-play:ok") == 1 && count(log, "paused-after-load:true") == 1
+        assert count(log, "ev:pause") == 0
+    }
+}
+
+test "pausing before a new src lets the next play resolve" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await fill(a.ms, a.opened, bytes);
+        a.ms.endOfStream();
+        await audio.play();
+        await later(30);
+        audio.pause(); await next(audio, "pause");
+        const b = fresh();
+        audio.src = URL.createObjectURL(b.ms);
+        L("paused-after-load:" + audio.paused);
+        const r = outcome("second-play", audio.play());
+        await fill(b.ms, b.opened, bytes);
+        b.ms.endOfStream();
+        await r;
+        "#)?
+        assert count(log, "second-play:ok") == 1
+    }
+}
+
+test "a playing play queued before a load does not resolve the new play" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await fill(a.ms, a.opened, bytes);
+        await audio.play();
+        outcome("replayed", audio.play());
+        const b = fresh();
+        audio.src = URL.createObjectURL(b.ms);
+        let settled = false;
+        audio.play().then(() => { settled = true; }, () => { settled = true; });
+        await later(30);
+        L("new-play-settled-without-data:" + settled);
+        "#)?
+        assert count(log, "replayed:AbortError") == 1 && count(log, "new-play-settled-without-data:false") == 1
+    }
+}
+
+test "a valid src clears the error of an unsupported one" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        audio.src = "https://example.invalid/preview.m4a";
+        await later(10);
+        L("error-after-bad-src:" + (audio.error && audio.error.code));
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        L("error-after-good-src:" + (audio.error && audio.error.code));
+        const r = outcome("play-after-good-src", audio.play());
+        await fill(a.ms, a.opened, bytes);
+        a.ms.endOfStream();
+        await r;
+        "#)?
+        assert count(log, "error-after-bad-src:4") == 1 && count(log, "error-after-good-src:null") == 1
+        assert count(log, "play-after-good-src:ok") == 1
+    }
+}
+
+test "an append error before metadata is a src not supported error" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await a.opened;
+        const r = outcome("play", audio.play());
+        const sb = a.ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+        sb.appendBuffer(mediaOnly);
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        await r;
+        await later(20);
+        L("ms:" + a.ms.readyState + " error:" + (audio.error && audio.error.code));
+        "#)?
+        assert count(log, "ev:error") == 1 && count(log, "play:NotSupportedError") == 1
+        assert count(log, "ms:ended error:4") == 1
+    }
+}
+
+test "a corrupt segment mid playback is a decode error, not the end" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        const sb = await fill(a.ms, a.opened, bytes);
+        await audio.play();
+        const bx = (t, ...parts) => { const body = parts.flatMap(x => Array.from(x)); const n = body.length + 8; return [n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255, ...Array.from(t, c => c.charCodeAt(0)), ...body]; };
+        const tfhd = bx("tfhd", [0,0,0,0, 0,0,0,1]);
+        const trun = bx("trun", [0,0,2,1, 0,0,0,1, 0x7f,0xff,0xff,0x00, 0,0,0,10]);
+        sb.appendBuffer(new Uint8Array([...bx("moof", bx("traf", tfhd, trun)), ...bx("mdat", new Array(10).fill(0))]));
+        await new Promise(r => audio.addEventListener("error", r, { once: true }));
+        await later(200);
+        L("error:" + audio.error.code + " ended:" + audio.ended);
+        "#)?
+        assert count(log, "error:3 ended:false") == 1 && count(log, "ev:ended") == 0
+    }
+}
+
+test "abort cancels a queued append" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await a.opened;
+        const sb = a.ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+        const seen = [];
+        for (const t of ["updatestart", "update", "abort", "updateend"]) sb.addEventListener(t, () => seen.push(t));
+        sb.appendBuffer(bytes);
+        sb.abort();
+        L("updating-after-abort:" + sb.updating);
+        await later(30);
+        L(seen.join(",") + " buffered:" + sb.buffered.length);
+        "#)?
+        assert count(log, "updating-after-abort:false") == 1
+        assert count(log, "updatestart,abort,updateend buffered:0") == 1
+    }
+}
+
+test "HE-AAC is not advertised" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        for (const c of ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29"]) {
+            L(c + ":" + MediaSource.isTypeSupported('audio/mp4; codecs="' + c + '"') + ":" + (document.createElement("audio").canPlayType('audio/mp4; codecs="' + c + '"') || "no"));
+        }
+        "#)?
+        assert log == ["mp4a.40.2:true:probably", "mp4a.40.5:false:no", "mp4a.40.29:false:no"]
+    }
+}
+
+test "detach removes source buffers, and unreachable objects release native state" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let log = lab.run(r#"
+        for (let i = 0; i < 3; i++) {
+            const a = fresh();
+            const url = URL.createObjectURL(a.ms);
+            audio.src = url;
+            URL.revokeObjectURL(url);
+            await fill(a.ms, a.opened, bytes);
+            await audio.setMediaKeys(await keys());
+        }
+        audio.removeAttribute("src");
+        audio.load();
+        await audio.setMediaKeys(null);
+        await later(10);
+        "#)?
+        assert log == [] && lab.e.live().sourceBuffers == 0
+        lab.e.run_script("drop.js", "audio = null")?
+        lab.e.run_gc()
+        let _ = lab.e.tick()
+        assert lab.e.live() == Live { medias: 0, mediaSources: 0, sourceBuffers: 0, cdms: 0 }
+    }
+}
+
+test "source buffer setters follow MSE validation, and the window filters appends" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        const sb = await fill(a.ms, a.opened, bytes);
+        const t = (name, f) => { try { f(); L(name + ":ok"); } catch (err) { L(name + ":" + err.name); } };
+        t("start-negative", () => { sb.appendWindowStart = -1; });
+        t("end-nan", () => { sb.appendWindowEnd = NaN; });
+        t("end-3", () => { sb.appendWindowEnd = 3; });
+        t("start-at-end", () => { sb.appendWindowStart = 3; });
+        t("start-1", () => { sb.appendWindowStart = 1; });
+        t("end-below-start", () => { sb.appendWindowEnd = 0.5; });
+        a.ms.duration = 10;
+        sb.remove(0, Infinity);
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        sb.appendBuffer(bytes);
+        t("offset-while-updating", () => { sb.timestampOffset = 5; });
+        t("window-while-updating", () => { sb.appendWindowEnd = 9; });
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        const b = sb.buffered;
+        L("buffered:" + (b.start(0) >= 1 && b.end(b.length - 1) <= 3));
+        sb.abort();
+        L("reset:" + sb.appendWindowStart + "," + sb.appendWindowEnd);
+        t("offset-idle", () => { sb.timestampOffset = 5; });
+        t("offset-nan", () => { sb.timestampOffset = NaN; });
+        t("offset-infinite", () => { sb.timestampOffset = Infinity; });
+        L("offset:" + sb.timestampOffset);
+        "#)?
+        assert log == [
+            "start-negative:TypeError",
+            "end-nan:TypeError",
+            "end-3:ok",
+            "start-at-end:TypeError",
+            "start-1:ok",
+            "end-below-start:TypeError",
+            "offset-while-updating:InvalidStateError",
+            "window-while-updating:InvalidStateError",
+            "buffered:true",
+            "reset:0,Infinity",
+            "offset-idle:ok",
+            "offset-nan:TypeError",
+            "offset-infinite:TypeError",
+            "offset:5"
+        ]
+    }
+}
+
+test "media elements get a native player only once a source attaches" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let log = lab.run(r#"
+        globalThis.pool = [];
+        for (let i = 0; i < 50; i++) { const el = document.createElement(i % 2 ? "video" : "audio"); el.load(); el.volume = 0.5; pool.push(el); }
+        L("no-native");
+        "#)?
+        assert log == ["no-native"] && lab.e.live().medias == 0
+        let _ = lab.run(r#"
+        const ms = new MediaSource();
+        pool[0].src = URL.createObjectURL(ms);
+        await new Promise(r => ms.addEventListener("sourceopen", r, { once: true }));
+        L("attached");
+        "#)?
+        assert lab.e.live().medias == 1 && (lab.e.status().opCounts.get("media_set_gain") ?? 0) == 1
+    }
+}
+
+test "unknown globals and host properties are logged" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.e.run_script("diagnostics.js", std.sys.Fs.read_text("pkg/engine/js/diagnostics.js")?)?
+        let log = lab.run(r#"
+        L(typeof NoSuchGlobal + typeof window.AlsoMissing + ("inProbe" in window));
+        L(String(navigator.noSuchProp) + document.createElement("audio").webkitNoSuch + typeof document.body.appendChild);
+        "#)?
+        let unknown = lab.e.eval_json("JSON.parse(__platform.statusJson()).unknown")?
+        for key in ["window.NoSuchGlobal", "window.AlsoMissing", "window.inProbe", "navigator.noSuchProp", "HTMLAudioElement.webkitNoSuch"] {
+            assert unknown.get_view(key) is .Some(n) && n.as_f64() == .Some(1.0)
+        }
+        assert unknown.get_view("HTMLBodyElement.appendChild").is_none() && log.len() == 2
+    }
+}
+
+test "misses are not logged unless diagnostics are loaded" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        L(typeof NoSuchGlobal);
+        "#)?
+        assert log == ["undefined"]
+        assert lab.e.eval_json("JSON.parse(__platform.statusJson()).unknown === undefined")?.as_bool() == .Some(true)
+        assert lab.e.eval_json("Object.getPrototypeOf(globalThis) === Object.prototype")?.as_bool() == .Some(true)
+    }
+}
+
+test "appending a document fragment moves its children" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        const f = document.createDocumentFragment();
+        const d = document.createElement("div");
+        d.id = "mk-dialog";
+        f.appendChild(d);
+        f.appendChild(document.createElement("div"));
+        document.body.appendChild(f);
+        L(f.childNodes.length + ":" + document.body.childNodes.length + ":" + (document.querySelector('#mk-dialog') === d) + ":" + f.nodeType);
+        const g = document.createDocumentFragment();
+        const a = document.createElement("a"), b = document.createElement("b");
+        g.appendChild(a); g.appendChild(b);
+        document.body.insertBefore(g, d);
+        L(document.body.childNodes.map(n => n.localName).join(","));
+        "#)?
+        assert log == ["0:2:true:11", "a,b,div,div"]
+    }
+}
+
+test "video answers maybe on both elements, but video source buffers fail loudly" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        const avc = 'video/mp4;codecs="avc1.42E01E"';
+        for (const tag of ["video", "audio"]) L(tag + ":" + document.createElement(tag).canPlayType(avc) + ":" + (document.createElement(tag).canPlayType('video/mp4;codecs="hev1.1.6.L93.B0"') || "no"));
+        L("mse:" + MediaSource.isTypeSupported(avc));
+        const ms = new MediaSource();
+        document.createElement("audio").src = URL.createObjectURL(ms);
+        await new Promise(r => ms.addEventListener("sourceopen", r, { once: true }));
+        for (const t of [avc, "video/mp4", 'video/webm;codecs="vp9"']) { try { ms.addSourceBuffer(t); L("added"); } catch (err) { L(err.name); } }
+        "#)?
+        assert log == ["video:maybe:no", "audio:maybe:no", "mse:false", "NotSupportedError", "NotSupportedError", "NotSupportedError"]
+    }
+}
+
+test "the first init segment sets a NaN duration, so remove works" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.addEventListener("durationchange", () => L("durationchange"));
+        audio.src = URL.createObjectURL(a.ms);
+        const sb = await fill(a.ms, a.opened, bytes);
+        await later(5);
+        L("duration-set:" + !isNaN(a.ms.duration));
+        sb.remove(0, 1);
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        L("removed:" + sb.buffered.start(0).toFixed(1));
+        "#)?
+        assert log == ["durationchange", "duration-set:true", "removed:1.0"]
+    }
+}
+
+test "host objects are ordinary objects by default" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        L(String([window, navigator, document.createElement("audio"), new MediaSource()].every(o => o instanceof Object && Object.prototype.isPrototypeOf(o))));
+        "#)?
+        assert log == ["true"]
+    }
+}
+
+test "appended media past the mvhd duration extends it" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let all = segments()?.all
+        let at = std.bytes.find(all, 0, all.len(), std.bytes.of_str("mvhd")) + 4
+        for i in 0..4 { all[at + 16 + i] = all[at + 12 + i] }
+        lab.with_bytes(all)?
+        let log = lab.run(r#"
+        const ms = new MediaSource();
+        const audio = document.createElement("audio");
+        audio.src = URL.createObjectURL(ms);
+        await new Promise(r => ms.addEventListener("sourceopen", r, { once: true }));
+        const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+        sb.appendBuffer(bytes);
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        const end = sb.buffered.end(0);
+        L("duration-is-end:" + (ms.duration === end && end > 4));
+        sb.remove(1.5, 2);
+        await new Promise(r => sb.addEventListener("updateend", r, { once: true }));
+        L("removed");
+        "#)?
+        assert log == ["duration-is-end:true", "removed"]
+    }
+}
+
+test "endpoint logging records only the scheme of data URLs" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+        await fetch("data:text/plain;base64,c2VjcmV0LXBheWxvYWQ="); L("fetched");
+        "#)?
+        assert log == ["fetched"]
+        assert lab.e.eval_json("Object.keys(JSON.parse(__platform.statusJson()).xhr.endpoints).join()")?.as_str() == .Some("GET data:")
+    }
+}
+
+test "drain acks count across tracks and outlive the element that played them" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", ELEMENT_EVENTS)?
+        let log = lab.run(r#"
+        const a = fresh();
+        audio.src = URL.createObjectURL(a.ms);
+        await fill(a.ms, a.opened, bytes);
+        a.ms.endOfStream();
+        const ended = new Promise(r => audio.addEventListener("ended", r, { once: true }));
+        await audio.play();
+        await ended;
+        audio.removeAttribute("src");
+        audio.load();
+        await later(10);
+        "#)?
+        assert count(log, "ev:ended") == 1
+        assert lab.e.output_counts()[0] == 1 && lab.e.output_counts()[1] == 0
+        for id in lab.sink_ids() { std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.underflows = 2 } }
+        lab.e.run_script("drop.js", "audio = null")?
+        lab.e.run_gc()
+        let _ = lab.e.tick()
+        assert lab.e.live().medias == 0
+        assert lab.e.output_counts()[0] == 1 && lab.e.output_counts()[1] == 0 && lab.e.output_counts()[7] == 2
+    }
+}

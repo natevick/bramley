@@ -1,0 +1,2 @@
+#!/bin/sh
+exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/opt/wgpu-native/include -L/opt/wgpu-native/lib -Wl,-rpath,/opt/wgpu-native/lib "$@"

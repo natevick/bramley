@@ -1,0 +1,44 @@
+namespace app
+
+test "only https mzstatic artwork is fetched unless dev names the exact origin" {
+    assert allowed_art("https://is1-ssl.mzstatic.com/image/thumb/x/96x96bb.jpg", .None)
+    for bad in [
+        "http://is1-ssl.mzstatic.com/x.jpg",
+        "https://mzstatic.com.evil.example/x.jpg",
+        "https://evil.example/x.jpg#.mzstatic.com",
+        "https://a.mzstatic.com@evil.example/x.jpg",
+        "https://a.mzstatic.com:8443/x.jpg",
+        "https://evil.example/?h=.mzstatic.com",
+        "https://evil.example\\.mzstatic.com/x.jpg",
+        "https://evil.example\t.mzstatic.com/x.jpg",
+        "https:///x.mzstatic.com",
+        "not a url",
+        "",
+    ] { assert !allowed_art(bad, .None) }
+    let base: Option<str> = .Some("http://127.0.0.1:9")
+    assert allowed_art("http://127.0.0.1:9/art/1.jpg", base) && !allowed_art("http://127.0.0.1:9/art/1.jpg", .None)
+    for bad in ["http://127.0.0.1:9000/a.jpg", "http://127.0.0.1:9@evil.example/a.jpg", "https://127.0.0.1:9/a.jpg"] {
+        assert !allowed_art(bad, base)
+    }
+}
+
+pub fn picture(side: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..side { for x in 0..side { pixels.push_bytes([(x & 255).to_u8(), (y & 255).to_u8(), 90u8, 255u8]) } }
+    image.jpeg_encode(image.Image { w: side, h: side, pixels }, 90) ?? []
+}
+
+test "a cover decodes up to twice its size, and bad bytes are an error at every cut" {
+    let good = picture(64)
+    assert decode(good, 32)?.w == 64 && decode(good, 64)?.pixels.len() == 64 * 64 * 4
+    assert (try decode(good, 31)) is .Err(.Other(why)) && why == "64x64 is over 62 pixels a side"
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [1u8, 2, 3, 255] }) ?? []
+    assert (try decode(png, 32)) is .Err(.Other(kind)) && kind == "not a JPEG"
+    for n in 0..good.len() {
+        let _ = try decode(good[..n], 64)
+        let bent: Vec<u8> = [b for b in good]
+        bent[n] = bent[n] ^ 0x5a
+        let _ = try decode(bent, 64)
+    }
+    assert (try decode([], 32)).is_err() && (try decode(good, 0)).is_err()
+}

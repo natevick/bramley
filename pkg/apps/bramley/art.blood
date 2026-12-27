@@ -1,0 +1,35 @@
+namespace bramley
+
+pub const ART_CAP: u64 = 240
+
+@derive(Eq, Show)
+priv struct Held { index: u64, id: str, w: u32, h: u32, raw: u32 }
+
+priv fn Held.stands_for(h: Held, cell: app.Cell) -> bool { h.id == cell.id && h.w == cell.image.w && h.h == cell.image.h }
+
+priv fn Held.place(h: Held, covers: app.Grid) -> Option<u64> {
+    if h.index < covers.cells.len() && h.stands_for(covers.cells[h.index]) { return .Some(h.index) }
+    for n in 0..covers.cells.len() { if h.stands_for(covers.cells[n]) { return .Some(n) } }
+    .None
+}
+
+pub struct Art { priv held: Vec<Held> = [], pub failed: u64 = 0, pub uploads: u64 = 0, pub keep_all: bool = false }
+
+pub fn Art.live(a: Art) -> u64 { a.held.len() }
+
+pub fn Art.id(a: Art, index: u64) -> u32 {
+    for h in a.held { if h.index == index { return h.raw } }
+    0
+}
+
+fn Art.put(mut a: Art, index: u64, cell: app.Cell, raw: u32) { a.held.push(Held { index, id: cell.id.clone(), w: cell.image.w, h: cell.image.h, raw }) }
+
+fn Art.scrolled_away(mut a: Art, covers: app.Grid, first: u64, end: u64) -> Vec<u32> {
+    let gone: Vec<u32> = []
+    let was = std.mem.replace(mut a.held, [])
+    for h in move was {
+        let at = h.place(covers)
+        if at is .Some(n) && a.id(n) == 0 && (a.keep_all || (n >= first && n < end)) { a.held.push(Held { index: n, ..h }) } else { gone.push(h.raw) }
+    }
+    gone
+}

@@ -1,0 +1,187 @@
+namespace app
+
+pub const SIGN_IN_LIFETIME_NS: u64 = 600_000_000_000
+pub const NO_DEVELOPER_TOKEN: str = "Bramley's developer token is still being fetched; try sign-in again shortly"
+pub const SIGN_IN_EXPIRED: str = "the sign-in page expired; sign in again"
+
+priv const MAX_SIGN_IN_TOKEN: u64 = 8_192
+priv const MAX_REQUEST: u64 = 24_576
+priv const CONNECTION_NS: u64 = 5_000_000_000
+priv const POLL_NS: u64 = 50_000_000
+priv const MARK: str = "x-bramley-sign-in"
+
+pub struct SignIn {
+    pub url: str
+    priv listener: std.os.Fd
+    priv host: str
+    priv home: str
+    priv post: str
+    priv page: str
+    priv csp: str
+    priv expires: u64
+    priv accepted: std.sync.Atomic<bool>
+    priv used: std.sync.Atomic<bool>
+    priv stopped: std.sync.Atomic<bool>
+}
+
+priv struct Reply { status: str, body: str = "", kept: bool = false }
+
+priv struct Posted { method: str, path: str, host: Option<str>, marked: bool, body: std.Redacted<str> }
+
+priv fn nonce() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "" } }
+    std.enc.hex_str(bytes)
+}
+
+pub fn SignIn.open(developer: std.Redacted<str>, lifetime_ns: u64) -> SignIn needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let script = nonce()?
+    let path = nonce()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let embedded = std.json.encode(developer.expose().to_owned()).replace("</", "<\\/")
+    SignIn {
+        url: "http://$host/$path/",
+        listener: move listener,
+        home: "/$path/",
+        post: "/$path/token",
+        page: PAGE.replace("__CSP_NONCE__", script).replace("__DEV_TOKEN__", embedded),
+        csp: "script-src 'self' 'nonce-$script' https://js-cdn.music.apple.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        expires: std.sync.wait_clock_ns() + lifetime_ns,
+        host,
+        accepted: std.sync.Atomic.new(false),
+        used: std.sync.Atomic.new(false),
+        stopped: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn SignIn.close(move s: SignIn) needs { std.sys.Net } {
+    let SignIn { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn SignIn.stop(s: SignIn) { s.stopped.store(true, .SeqCst) }
+pub fn SignIn.done(s: SignIn) -> bool { s.used.load(.SeqCst) }
+priv fn SignIn.expired(s: SignIn) -> bool { std.sync.wait_clock_ns() >= s.expires }
+
+pub fn SignIn.serve(s: SignIn, keep: std.Redacted<str> -> Option<str>) needs { std.sys.Net, std.sys.Poll } {
+    while !s.stopped.load(.SeqCst) && !s.expired() {
+        if !desk.ready(s.listener, .Readable, .Some(std.num.min(s.expires, std.sync.wait_clock_ns() + POLL_NS))) { continue }
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(s.listener)
+        let .Ok(sock) = move accepted else { continue }
+        s.accepted.store(true, .SeqCst)
+        s.answer(sock, keep)
+        std.sys.Net.close_quiet(move sock)
+    }
+}
+
+pub fn SignIn.serve_into(s: SignIn, user: desk.Credentials, current: () -> bool) needs { desk.Keyring, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    s.serve { token =>
+        match (try user.save(token, { => current() })) {
+            .Ok(_) => Option.None<str>,
+            .Err(e) => Option.Some("$e"),
+        }
+    }
+}
+
+priv fn SignIn.answer(s: SignIn, sock: std.os.Fd, keep: std.Redacted<str> -> Option<str>) needs { std.sys.Net, std.sys.Poll } {
+    let asked = read_request(sock, std.sync.wait_clock_ns() + CONNECTION_NS)
+    let reply = if asked is .Some(r) { s.route(r, keep) } else { Reply { status: "400 Bad Request" } }
+    let wipe = if reply.kept { "Clear-Site-Data: \"storage\"\r\n" } else { "" }
+    let head = "HTTP/1.1 ${reply.status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${reply.body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: ${s.csp}\r\nX-Content-Type-Options: nosniff\r\n${wipe}Connection: close\r\n\r\n"
+    best_effort(try desk.send_all(sock, "$head${reply.body}", std.sync.wait_clock_ns() + CONNECTION_NS))
+}
+
+priv fn SignIn.route(s: SignIn, r: Posted, keep: std.Redacted<str> -> Option<str>) -> Reply {
+    if r.host != .Some(s.host.clone()) { return Reply { status: "403 Forbidden" } }
+    if r.path != s.home && r.path != s.post { return Reply { status: "404 Not Found" } }
+    if s.done() || s.expired() { return Reply { status: "410 Gone" } }
+    if r.method == "GET" && r.path == s.home { return Reply { status: "200 OK", body: s.page.clone() } }
+    if r.method == "POST" && r.path == s.post {
+        if !r.marked { return Reply { status: "403 Forbidden" } }
+        let token = r.body.expose().trim()
+        if token.is_empty() || !graphic(token) { return Reply { status: "400 Bad Request" } }
+        if keep(std.Redacted.new<str>(token.clone())) is .Some(why) { return Reply { status: "500 Internal Server Error", body: why.clone() } }
+        s.used.store(true, .SeqCst)
+        return Reply { status: "200 OK", kept: true }
+    }
+    Reply { status: if r.method == "GET" || r.method == "POST" { "400 Bad Request" } else { "405 Method Not Allowed" } }
+}
+
+priv fn graphic(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) > '~' { return false } }
+    true
+}
+
+priv fn receive_some(sock: std.os.Fd, mut rx: std.bytes.Bytes, most: u64, until: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if most == 0 || !desk.ready(sock, .Readable, .Some(until)) { return false }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sock, mut rx, most)
+    got is .Ok(n) && n > 0
+}
+
+priv fn read_request(sock: std.os.Fd, until: u64) -> Option<Posted> needs { std.sys.Net, std.sys.Poll } {
+    let rx = std.bytes.Bytes.new()
+    let method = ""
+    let path = ""
+    let host: Option<str> = .None
+    let length: u64 = 0
+    let marked = false
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(rx, start, rx.len(), '\n')
+        if end >= rx.len() {
+            if !receive_some(sock, mut rx, MAX_REQUEST - rx.len(), until) { return .None }
+            continue
+        }
+        let .Ok(raw) = (try rx.to_str_range(start, end)) else { return .None }
+        let line = raw.trim().clone()
+        start = end + 1
+        if method.is_empty() {
+            let words = std.text.split_whitespace(line)
+            if words.len() < 2 { return .None }
+            method = words[0].clone()
+            path = words[1].clone()
+            continue
+        }
+        if line.is_empty() { break }
+        let .Ok(colon) = (try line.find(":")) else { return .None }
+        let name = std.text.ascii_lower_str(line[..colon].trim())
+        let value = line[colon + 1..].trim().clone()
+        if name == "host" {
+            if host.is_some() { return .None }
+            host = .Some(value)
+        } else if name == "content-length" {
+            let parsed_length: Option<u64> = try std.num.parse_u64(value)
+            let .Some(n) = parsed_length else { return .None }
+            if n > MAX_SIGN_IN_TOKEN { return .None }
+            length = n
+        } else if name == MARK {
+            marked = value == "1"
+        }
+    }
+    let whole = start + length
+    if whole > MAX_REQUEST { return .None }
+    while rx.len() < whole { if !receive_some(sock, mut rx, whole - rx.len(), until) { return .None } }
+    let .Ok(body) = (try rx.to_str_range(start, whole)) else { return .None }
+    .Some(Posted { method, path, host, marked, body: std.Redacted.new<str>(body) })
+}
+
+pub fn redirect_file(dir: str, url: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "bramley-sign-in.html")
+    let page = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=$url\"><a href=\"$url\">Continue to Bramley sign-in</a>\n"
+    api.write_private(path, std.bytes.of_str(page))?
+    path
+}
+
+pub fn redirect_dir(user: desk.Credentials) -> str needs { std.sys.Env } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? user.dir() }
+
+pub fn open_browser(page: str) needs { std.sys.Process } { launch("xdg-open", page) }
+
+priv fn launch(program: str, page: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "\"$$1\" \"$$2\" </dev/null >/dev/null 2>&1 &", "sh", program.clone(), page.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    best_effort(try std.sys.Process.run_status(cmd))
+}

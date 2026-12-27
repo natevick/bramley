@@ -1,0 +1,600 @@
+namespace core
+
+test "sign-out answers only when the stored sign-in is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert ask(mut c, mut s, h, "play 1").contains("Playing")
+            World.shut_keys(true)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let line = desk.wire(["sign-out"])
+            scope {
+                let caller = fork { call(h.slot, line, answers) }
+                assert until(mut c, mut s, h.bell, { _, _ => World.knocks() > 0 })
+                rest_awhile(mut c, mut s, h.bell)
+                assert answers.len() == 0 && !c.signed_in() && Deck.sent(0).contains(.Shutdown)
+                World.shut_keys(false)
+                assert until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                std.tasks.Task.join_ok(move caller)
+            }
+            assert answers.try_recv() is .Ok(reply) && field(reply, "signInReason") == "\"user-sign-out\"" && field(reply, "error") == "absent"
+            std.sync.Channel.release(move answers)
+            assert World.secret().is_none()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a sign-out that outlasts its request says it is still clearing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.shut_keys(true)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let line = short_wire(["sign-out"], 600)
+            scope {
+                let caller = fork { call(h.slot, line, answers) }
+                assert until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                std.tasks.Task.join_ok(move caller)
+            }
+            assert answers.try_recv() is .Ok(reply) && field(reply, "error") == std.json.encode(STILL_CLEARING)
+            std.sync.Channel.release(move answers)
+            World.shut_keys(false)
+            assert until(mut c, mut s, h.bell, { _, _ => World.secret().is_none() })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a sign-out the keyring refuses says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.break_keys(true)
+            assert field(ask(mut c, mut s, h, "sign-out"), "error") != "absent" && c.notice.is_some()
+            World.break_keys(false)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "an answer that lands after sign-out is neither shown nor kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.hold(SONGS)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, _ => World.waiting() })
+            c.sign_out(mut s)
+            assert until(mut c, mut s, h.bell, { core, _ => !core.clearing })
+            World.hold("")
+            assert until(mut c, mut s, h.bell, { _, _ => World.done(SONGS) > 0 })
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            rest_awhile(mut c, mut s, h.bell)
+            assert s.library.status().songs.loaded == 0 && !c.signed_in()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        assert !on_disk("${h.root}/cache/api", "Copper Rain")?
+    }
+}
+
+test "an answer for the last account is not shown to the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.hold(SONGS)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, _ => World.waiting() })
+            World.shut_keys(true)
+            c.sign_out(mut s)
+            c.playback.signed_in()
+            World.hold("")
+            assert until(mut c, mut s, h.bell, { _, _ => World.done(SONGS) > 0 })
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.signed_in() && s.library.status().songs.loaded == 0
+            World.shut_keys(false)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        assert !on_disk("${h.root}/cache/api", "Copper Rain")?
+    }
+}
+
+test "a search waiting across sign-out is refused at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.hold("/search?")
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let line = desk.wire(["search", "lanterns"])
+            scope {
+                let caller = fork { call(h.slot, line, answers) }
+                assert until(mut c, mut s, h.bell, { _, _ => World.waiting() })
+                c.sign_out(mut s)
+                assert until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                World.hold("")
+                std.tasks.Task.join_ok(move caller)
+            }
+            assert answers.try_recv() is .Ok(reply) && field(reply, "refused") == "\"sign in needed\""
+            std.sync.Channel.release(move answers)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "sign-out wipes the API cache and keeps the art cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, screens => screens.library.status().songs.loaded == 1 })
+            let kept = "${h.root}/cache"
+            assert files_in("$kept/api") > 0
+            assert keep_art(h.root)
+            let _ = ask(mut c, mut s, h, "sign-out")
+            assert files_in("$kept/api") == 0 && files_in("$kept/art") == 1
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "play then sign-out before the next pass leaves nothing playing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.act(mut s, .PlaySong("1"))
+            c.sign_out(mut s)
+            rest_awhile(mut c, mut s, h.bell)
+            assert !c.started() && !c.signed_in() && Deck.sent(0) == [.Shutdown]
+            assert field(ask(mut c, mut s, h, "play 1"), "refused") != "absent" && Deck.spawned() == 1
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "signing in through the page keeps the token and signs in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let first = ask(mut c, mut s, h, "sign-in")
+            let url = c.waiting_url() ?? ""
+            assert !url.is_empty() && field(first, "signInUrl") == std.json.encode(url) && field(first, "banner").contains("SigningIn")
+            assert field(ask(mut c, mut s, h, "sign-in"), "signInUrl") == std.json.encode(url)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            scope {
+                let visitor = fork { post_token(url, "fresh-user-token", answers) }
+                assert until(mut c, mut s, h.bell, { core, _ => core.signed_in() })
+                std.tasks.Task.join_ok(move visitor)
+            }
+            assert answers.try_recv() is .Ok(reply) && reply.contains("200 OK")
+            std.sync.Channel.release(move answers)
+            assert World.secret() == .Some("fresh-user-token") && c.waiting_url().is_none() && c.banner(s).is_none()
+            assert until(mut c, mut s, h.bell, { core, _ => core.page.is_none() })
+            assert c.notice.is_none()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a token that finishes arriving after a sign-out is refused and never kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let _ = ask(mut c, mut s, h, "sign-in")
+            let url = c.waiting_url() ?? ""
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let rest: std.sync.Channel<bool> = std.sync.Channel.new(0)
+            scope {
+                let visitor = fork { post_slowly(url, "late-user-token", rest, answers) }
+                rest_awhile(mut c, mut s, h.bell)
+                c.sign_out(mut s)
+                assert until(mut c, mut s, h.bell, { core, _ => !core.clearing })
+                let _ = rest.send(true)
+                assert until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                std.tasks.Task.join_ok(move visitor)
+            }
+            assert answers.try_recv() is .Ok(reply) && reply.contains("500 ") && reply.contains("signed out while")
+            std.sync.Channel.release(move rest)
+            std.sync.Channel.release(move answers)
+            assert World.secret().is_none() && !c.signed_in()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a cover loaded for the last account is dropped even when it was already waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let old = h.office.current_round()
+            c.sign_out(mut s)
+            for round in [old, h.office.current_round()] {
+                let cover = image.Image { w: 1, h: 1, pixels: std.bytes.of_str("abcd") }
+                let _ = h.office.loaded.send(Arrival { round, loaded: .Cover { round: 9, index: round, id: "a", image: move cover } })
+            }
+            let _ = step(mut c, mut s, h.bell)
+            assert [cell.index for cell in s.covers.cells] == [h.office.current_round()]
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a token being saved during a sign-out is not kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let _ = ask(mut c, mut s, h, "sign-in")
+            let url = c.waiting_url() ?? ""
+            World.shut_keys(true)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            scope {
+                let visitor = fork { post_token(url, "late-user-token", answers) }
+                assert until(mut c, mut s, h.bell, { _, _ => World.knocks() > 0 })
+                c.sign_out(mut s)
+                World.shut_keys(false)
+                assert until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                std.tasks.Task.join_ok(move visitor)
+            }
+            std.sync.Channel.release(move answers)
+            assert until(mut c, mut s, h.bell, { core, _ => !core.clearing })
+            assert World.secret().is_none() && !c.signed_in()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "without a developer token sign-in says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.remove("${dir.path()}/developer-token")?
+        let h = House.at(dir.path(), .File, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert field(ask(mut c, mut s, h, "sign-in"), "error") == std.json.encode(app.NO_DEVELOPER_TOKEN)
+            c.sign_in()
+            assert c.notice == .Some(app.NO_DEVELOPER_TOKEN)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "no developer token anywhere is a banner" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.remove("${dir.path()}/developer-token")?
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { core, screens => core.banner(screens) is .Some(.Error(_)) })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "until the startup check answers, play is refused and no banner shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .Keyring, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.shut_keys(true)
+            c.check_sign_in()
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.banner(s).is_none() && !c.signed_in()
+            assert field(ask(mut c, mut s, h, "play 1"), "refused") != "absent" && Deck.spawned() == 0
+            World.shut_keys(false)
+            assert until(mut c, mut s, h.bell, { core, _ => core.signed_in() })
+            assert field(ask(mut c, mut s, h, "now"), "tokenStorage") == "\"keyring\""
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "the startup check records why it left the user signed out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.remove("${dir.path()}/music-user-token")?
+        let h = House.at(dir.path(), .Keyring, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            World.keep(.None)
+            c.check_sign_in()
+            assert until(mut c, mut s, h.bell, { core, _ => core.playback.sign_in_reason() == .Some("boot-no-token") })
+            assert c.banner(s) == .Some(.SignInNeeded) && c.notice.is_none()
+            World.break_keys(true)
+            c.check_sign_in()
+            assert until(mut c, mut s, h.bell, { core, _ => core.playback.sign_in_reason() == .Some("keyring-unavailable") })
+            assert c.notice.is_some()
+            World.break_keys(false)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a refused storefront signs the user out and hides the covers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        World.route(STOREFRONT, 403, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { core, _ => !core.signed_in() })
+            assert c.playback.sign_in_reason() == .Some("covers-403") && s.covers.cells.is_empty()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a refused library page signs the user out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.signed_in()
+            s.library.denied = true
+            let _ = step(mut c, mut s, h.bell)
+            assert !c.signed_in() && c.playback.sign_in_reason() == .Some("library-denied")
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a rejected developer token is a banner that still offers sign-in, and fails a search" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        World.route("/v1/", 401, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { core, screens => core.banner(screens) == .Some(.Error(app.DEVELOPER_REJECTED)) })
+            assert field(ask(mut c, mut s, h, "search lanterns"), "error") != "absent"
+            c.act(mut s, .PlaySong("7"))
+            Deck.show(0, player.Snapshot { applied: 99, error: .Some(.Playback("no such song")) })
+            assert until(mut c, mut s, h.bell, { core, screens => core.banner(screens) == .Some(.Error("no such song")) })
+            Deck.show(0, player.Snapshot { applied: 99 })
+            assert until(mut c, mut s, h.bell, { core, screens => core.banner(screens) == .Some(.Error(app.DEVELOPER_REJECTED)) })
+            let replaced: Result<(), std.sys.IoError> = try std.sys.write_text("${h.root}/developer-token", "renewed-token")
+            assert replaced is .Ok(_) && c.banner(s).is_none()
+            c.sign_out(mut s)
+            assert until(mut c, mut s, h.bell, { core, _ => !core.clearing })
+            assert field(ask(mut c, mut s, h, "sign-in"), "signInUrl").contains("http://")
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a refused storefront that clears on retry leaves the user signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        World.route(STOREFRONT, 403, "{}")
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert until(mut c, mut s, h.bell, { _, _ => World.done(STOREFRONT) > 0 })
+            World.route(STOREFRONT, 200, r#"{"data":[{"id":"us","type":"storefronts"}]}"#)
+            assert until(mut c, mut s, h.bell, { core, _ => World.done("/v1/me/library/albums") > 0 || !core.signed_in() })
+            rest_awhile(mut c, mut s, h.bell)
+            assert c.signed_in()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a search without a stored sign-in is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.remove("${dir.path()}/music-user-token")?
+        World.keep(.None)
+        let h = House.at(dir.path(), .Keyring, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert field(ask(mut c, mut s, h, "search lanterns"), "refused") == "\"sign in needed\"" && World.done("/search?") == 0
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+priv struct MacState { status: str = "notDetermined", answer: str = "authorized", asked: u64 = 0 }
+
+pub shareable service MacAccess {
+    fn asked() -> u64
+    fn answer(status: str)
+}
+
+pub layer MacAccess.Fake: MacAccess, desk.Native {
+    let state: Shared<Mutex<MacState>> = Shared.new_mutex<MacState>(MacState {})
+    fn access(ask: bool) -> Option<str> {
+        Shared.with_mutex(state, { s =>
+            if ask {
+                s.asked += 1
+                s.status = s.answer.clone()
+            }
+            .Some(s.status.clone())
+        })
+    }
+    fn issue(_fresh: bool) -> Result<desk.Pair, str> { .Ok(desk.Pair { developer: std.Redacted.new<str>(DEVELOPER.clone()), user: std.Redacted.new<str>(USER.clone()) }) }
+    fn asked() -> u64 { Shared.with_mutex(state, { s => s.asked }) }
+    fn answer(status: str) { Shared.with_mutex(state, { s => s.answer = status.clone() }) }
+}
+
+test "the Mac's sign-in button asks macOS, signs in without a page, and signing out forgets the tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None), MacAccess.Fake } { provide { desk.Keyring.Native } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .MusicKit, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.check_sign_in()
+            assert until(mut c, mut s, h.bell, { core, _ => core.playback.sign_in_reason() == .Some("boot-no-token") })
+            assert c.banner(s) == .Some(.SignInNeeded) && MacAccess.asked() == 0
+            assert field(ask(mut c, mut s, h, "sign-in"), "error") == "absent"
+            assert until(mut c, mut s, h.bell, { core, _ => core.signed_in() })
+            assert c.waiting_url().is_none() && c.notice.is_none() && c.banner(s).is_none() && MacAccess.asked() == 1
+            assert field(ask(mut c, mut s, h, "now"), "tokenStorage") == "\"musickit\""
+            assert until(mut c, mut s, h.bell, { _, _ => h.developer.peek().is_some() })
+            c.sign_out(mut s)
+            assert !c.signed_in() && h.developer.peek().is_none()
+            assert until(mut c, mut s, h.bell, { core, _ => !core.clearing })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        assert std.sys.Fs.read_text("${dir.path()}/music-user-token")? == USER
+    } }
+}
+
+test "a sign-in macOS denies leaves the user signed out and says where to allow it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None), MacAccess.Fake } { provide { desk.Keyring.Native } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .MusicKit, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            MacAccess.answer("denied")
+            c.sign_in()
+            assert until(mut c, mut s, h.bell, { core, _ => core.notice.is_some() })
+            assert c.notice == .Some(desk.ACCESS_DENIED) && c.banner(s) == .Some(.SignInNeeded) && !c.signed_in()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    } }
+}

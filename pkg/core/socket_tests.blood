@@ -1,0 +1,271 @@
+namespace core
+
+test "play, search and library commands are answered over the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert field(ask(mut c, mut s, h, "now"), "state") == "\"Stopped\""
+            let played = ask(mut c, mut s, h, "play 6781024437")
+            assert field(played, "state") == "\"Playing\"" && field(played, "engineStarted") == "true"
+            let _ = step(mut c, mut s, h.bell)
+            assert Deck.spawned() == 1 && Deck.sent(0).contains(.Play)
+            assert ask(mut c, mut s, h, "search paper lanterns").contains("Paper Lanterns")
+            assert field(ask(mut c, mut s, h, "library playlists"), "refused") == std.json.encode(desk.LIBRARY_VIA_MCP)
+            assert !c.agent_notice && World.done("/library/playlists") == 0
+            assert agent_ask(mut c, mut s, h, "library playlists").contains("Road Songs")
+            assert c.agent_notice && s.shell.route == .Search
+            assert field(ask(mut c, mut s, h, "library playlists"), "refused") == std.json.encode(desk.LIBRARY_VIA_MCP)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "each command is acknowledged with its number, and status follows the player" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let before = ask(mut c, mut s, h, "now")
+            assert field(before, "shuffleMode") == "\"off\"" && field(before, "repeatMode") == "\"off\"" && field(before, "seq") == "0"
+            let first = std.num.parse_u64(field(ask(mut c, mut s, h, "play 1"), "seq")) ?? 0
+            let second = std.num.parse_u64(field(ask(mut c, mut s, h, "pause"), "seq")) ?? 0
+            assert first > 0 && second == first + 1
+            Deck.show(0, player.Snapshot { shuffle: true, repeat: .All, applied: second, sent_us: 5_000, skipped_us: 3_000, decrypted_us: 7_000, drains_acked: 4, drain_timeouts: 5, readiness_dips: 6, decrypt_fails: 8, output_underflows: 9, state: .Paused })
+            rest_awhile(mut c, mut s, h.bell)
+            let after = ask(mut c, mut s, h, "now")
+            assert field(after, "shuffleMode") == "\"on\"" && field(after, "repeatMode") == "\"all\"" && field(after, "applied") == "$second"
+            assert field(after, "sentMs") == "5" && field(after, "skippedMs") == "3" && field(after, "decryptedMs") == "7"
+            assert field(after, "drainsAcked") == "4" && field(after, "drainTimeouts") == "5" && field(after, "readinessDips") == "6"
+            assert field(after, "decryptFails") == "8" && field(after, "outputUnderflows") == "9"
+            Deck.show(0, player.Snapshot { applied: second, error: .Some(.LoadFailed("no such song")) })
+            rest_awhile(mut c, mut s, h.bell)
+            let failed = ask(mut c, mut s, h, "now")
+            assert field(failed, "loadFailReason") == "\"no such song\"" && field(failed, "banner") == std.json.encode("Error(\"no such song\")")
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a volume set over the socket shows at once and is on disk after an immediate quit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert field(ask(mut c, mut s, h, "volume 40"), "volume") == "40" && c.volume() == 40
+            c.act(mut s, .Volume(0.25))
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        assert std.sys.Fs.read_text("${h.root}/volume")? == "25\n"
+        let again = Core.open(h.office, h.user, h.developer)
+        assert again.volume() == 25
+        Core.close(move again, Screens.new(.None))
+    }
+}
+
+test "play is refused while signed out and starts no player" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, true)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let told = ask(mut c, mut s, h, "play 1")
+            assert field(told, "refused") != "absent" && Deck.spawned() == 0
+            assert field(told, "banner") == "\"SignInNeeded\"" && field(told, "signInReason") == "\"boot-unchecked\""
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a command or search that waits past its deadline is never applied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let stall = std.sync.WaitFlag.new()
+            for text in ["play 1", "search copper"] {
+                let line = short_wire(words_of(text), 200)
+                scope {
+                    let caller = fork { call(h.slot, line, answers) }
+                    let _ = stall.wait_timeout(400 * MS)
+                    let _ = until(mut c, mut s, h.bell, { _, _ => answers.len() > 0 })
+                    std.tasks.Task.join_ok(move caller)
+                }
+                assert answers.try_recv() is .Ok(reply) && field(reply, "error") == std.json.encode(desk.LATE)
+            }
+            std.sync.Channel.release(move answers)
+            std.sync.WaitFlag.close(move stall)
+            rest_awhile(mut c, mut s, h.bell)
+            assert Deck.spawned() == 0 && s.shell.route == .Home && s.shell.query.is_empty() && World.done("/search?") == 0
+            assert field(ask(mut c, mut s, h, "play 1"), "engineStarted") == "true"
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a search from the command line opens the Search page and an agent's search does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert agent_ask(mut c, mut s, h, "search copper rain").contains("Paper Lanterns")
+            assert s.shell.route == .Home && s.shell.query.is_empty()
+            assert ask(mut c, mut s, h, "search copper rain").contains("Paper Lanterns")
+            assert s.shell.route == .Search && s.shell.query == "copper rain"
+            assert until(mut c, mut s, h.bell, { _, screens => screens.search.status().songs == 1 })
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "search terms and the storefront check stay out of the disk cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.nav(mut s, .Go(.Songs))
+            s.library.near(.Songs, 0)
+            assert until(mut c, mut s, h.bell, { _, screens => screens.library.status().songs.loaded == 1 })
+            assert ask(mut c, mut s, h, "search lanterns").contains("Paper Lanterns")
+            rest_awhile(mut c, mut s, h.bell)
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+        let kept = "${h.root}/cache/api"
+        assert World.done("/search?") >= 1 && on_disk(kept, "Copper Rain")?
+        for text in ["lanterns", "Lanterns", "storefronts"] { assert !on_disk(kept, text)? }
+    }
+}
+
+test "open and scroll work like a click, and scroll is refused outside a list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            assert field(ask(mut c, mut s, h, "scroll end"), "error") == std.json.encode(NOT_A_LIST)
+            assert field(ask(mut c, mut s, h, "open songs"), "route") == std.json.encode(title(.Songs))
+            assert field(ask(mut c, mut s, h, "scroll end"), "error") == "absent"
+            assert s.shell.route == .Songs
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "the show request raises the window once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let answers: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let raised: u64 = 0
+            scope {
+                let line = desk.wire([])
+                let caller = fork { call(h.slot, line, answers) }
+                let end = std.sys.Clock.now() + WAIT_NS
+                while answers.len() == 0 && std.sys.Clock.now() < end { if step(mut c, mut s, h.bell).raise { raised += 1 } }
+                std.tasks.Task.join_ok(move caller)
+            }
+            for _ in 0..5 { if step(mut c, mut s, h.bell).raise { raised += 1 } }
+            std.sync.Channel.release(move answers)
+            assert raised == 1
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "an agent's request raises the notice and only dismissing it records that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            let _ = agent_ask(mut c, mut s, h, "now")
+            assert c.agent_notice && !there("${h.root}/${mcp.DISCLOSED}")
+            let _ = ask(mut c, mut s, h, "now")
+            assert c.agent_notice
+            c.dismiss_agent_notice()
+            assert !c.agent_notice && there("${h.root}/${mcp.DISCLOSED}")
+            let _ = agent_ask(mut c, mut s, h, "now")
+            assert !c.agent_notice
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}
+
+test "a request to queue before anything plays says to play first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, desk.BusPort, World.Fake, Deck.Fake, desk.BusAddress.At(.None) } {
+        let dir = furnished()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = House.at(dir.path(), .File, false)?
+        defer House.close(move h)
+        scope {
+            let crew = fork { h.work() }
+            let c = h.core()
+            let s = Screens.new(.None)
+            c.act(mut s, .QueueAdd("7"))
+            assert c.notice == .Some(QUEUE_FIRST)
+            c.act(mut s, .PlaySong("7"))
+            assert c.notice.is_none()
+            Core.close(move c, s)
+            std.tasks.Task.join_ok(move crew)
+        }
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "window"
+    entry: "window.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

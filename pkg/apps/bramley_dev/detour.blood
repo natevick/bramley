@@ -1,0 +1,35 @@
+namespace bramley_dev
+
+pub const BASE: str = "http://127.0.0.1:"
+
+priv const PORT_DIGITS: u64 = 5
+
+pub fn local(url: str) -> bool {
+    if !url.starts_with(BASE) { return false }
+    let rest = url[BASE.len()..].clone()
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' { digits += 1 }
+    digits > 0 && digits <= PORT_DIGITS && (digits == rest.len() || rest.byte(digits) == '/')
+}
+
+pub fn detoured(base: str, url: str) -> Option<str> {
+    if !url.starts_with("https://") { return .None }
+    .Some("$base/${url["https://".len()..]}")
+}
+
+pub layer Detour(base: str): api.Http needs { api.Http } {
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } {
+        if base.is_empty() { return api.Http.send(request)? }
+        let .Some(url) = detoured(base, request.url) else { fail .Transport("not an address this build may ask") }
+        api.Http.send(api.Request { url, ..request.clone() })?
+    }
+}
+
+pub layer Mute(bell: player.Bell): player.Spawner needs { player.Sys } {
+    fn spawn() -> player.Link {
+        let (link, stage) = player.connect(bell)
+        let _ = stage.report(.Refused(.Failed("this build has no player")))
+        player.Stage.free(move stage)
+        link
+    }
+}

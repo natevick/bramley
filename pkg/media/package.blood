@@ -1,0 +1,7 @@
+/// Fragmented MP4 demuxing and AAC-LC decoding in pure Blood, for untrusted input.
+Package {
+    name: "media"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    test_deps: [Dep { name: "flac", source: .Blood }]
+}

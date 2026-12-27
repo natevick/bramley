@@ -1,0 +1,19 @@
+namespace combined
+
+priv const MUSICKIT_URL: str = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
+priv const LOAD: str = "const script = document.createElement('script'); script.src = 'URL'; document.head.appendChild(script);"
+
+pub fn hold_musickit(seconds: f64) needs { js.Quick, js.OpSymbols, net.Curl, std.sys.Clock, std.sys.Stdio } fails { js.Error } {
+    let begun = std.sys.Clock.now()
+    let page = js.Page.new(js.PageOptions {})?
+    defer js.Page.free(move page)
+    page.run_script("load.js", LOAD.replace("URL", MUSICKIT_URL))?
+    page.settle(3000)
+    let kind = page.engine.eval("gate.js", "typeof MusicKit")?
+    page.engine.run_gc()
+    std.sys.Stdio.eprintln("MUSICKIT typeof MusicKit is $kind")
+    while (std.sys.Clock.now() - begun).to_f64() < seconds * 1.0e9 {
+        let _ = page.tick()
+        std.time.sleep(std.time.millis(50))
+    }
+}

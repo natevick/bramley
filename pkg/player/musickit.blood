@@ -1,0 +1,220 @@
+namespace player
+
+pub const MUSICKIT_LOOK_NS: u64 = 250_000_000
+const MUSICKIT_REST_NS: u64 = 400_000_000
+const MUSICKIT_REST_AFTER: u64 = 40
+const MUSICKIT_SAME: str = "same"
+pub const NOTHING_PLAYABLE: str = "Bramley couldn't find those songs on Apple Music. Pick another song or playlist."
+pub const NOT_STARTED: str = "Bramley couldn't start that song on Apple Music. Try playing it again."
+pub const CANT_PLAY: str = "Bramley couldn't play that on Apple Music. Try another song."
+
+priv const BATCH: u64 = 100
+priv const AUTHORIZED: str = "authorized"
+
+pub shareable service MusicKit {
+    fn authorization(ask: bool) -> str
+    fn tokens(fresh: bool) -> str
+    fn command(json: str) -> str
+    fn look(shown: u64, known: bool) -> str
+}
+
+@derive(Eq, Show)
+pub struct Fault { pub why: str }
+
+priv fn fault_in(error: std.json.Value) -> Fault { Fault { why: api.redact("${text(error, "type") ?? "Unknown"}: ${text(error, "message") ?? ""}", []) } }
+
+pub fn answered(reply: str) -> std.json.Value fails { Fault } {
+    let read = std.json.Value.parse(reply) ?? .Null
+    if read.get_view("error") is .Some(error) { fail fault_in(error) }
+    if read is .Null { fail Fault { why: "MalformedReply: not JSON" } }
+    read
+}
+
+pub fn authorization(ask: bool) -> str needs { MusicKit } fails { Fault } {
+    let .Some(status) = text(answered(MusicKit.authorization(ask))?, "status") else { fail Fault { why: "MalformedReply: no status" } }
+    status
+}
+
+pub fn authorized() -> bool needs { MusicKit } fails { Fault } { authorization(false)? == AUTHORIZED }
+
+pub fn musickit_tokens(fresh: bool) -> Tokens needs { MusicKit } fails { Fault } {
+    let pair = answered(MusicKit.tokens(fresh))?
+    let (developer, user) = (text(pair, "developer") ?? "", text(pair, "user") ?? "")
+    if developer.is_empty() || user.is_empty() { fail Fault { why: "MalformedReply: no tokens" } }
+    Tokens { developer: std.Redacted.new<str>(developer), user: std.Redacted.new<str>(user) }
+}
+
+pub fn friendly(raw: str) -> str {
+    if raw.contains("no playable items for the queue") { return NOTHING_PLAYABLE }
+    if raw.contains("MPMusicPlayerControllerErrorDomain") && has_code_one(raw) { NOT_STARTED } else { CANT_PLAY }
+}
+
+priv fn has_code_one(raw: str) -> bool {
+    let rest = raw.clone()
+    while (try rest.find("Code=1")) is .Ok(at) {
+        let after = at + 6
+        if after >= rest.len() || rest.byte(after) < '0' || rest.byte(after) > '9' { return true }
+        rest = rest[after..].clone()
+    }
+    false
+}
+
+pub fn is_library(id: str) -> bool { id.starts_with("i.") || id.starts_with("l.") || id.starts_with("p.") }
+
+priv fn batches_json(ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for library in [true, false] {
+        let kind: Vec<str> = [id.clone() for id in ids if is_library(id) == library]
+        let at: u64 = 0
+        while at < kind.len() {
+            let end = std.num.min(at + BATCH, kind.len())
+            let some: Vec<str> = [kind[i].clone() for i in at..end]
+            out.push("{\"library\":$library,\"ids\":${std.json.encode(some)}}")
+            at = end
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn items_json(queue: Queue) -> str {
+    match queue {
+        .Songs(ids) => "\"kind\":\"songs\",\"ids\":${std.json.encode(ids)},\"batches\":${batches_json(ids)}"
+        .Album(id) => "\"kind\":\"album\",\"id\":${std.json.encode(id)},\"library\":${is_library(id)}"
+        .Playlist(id) => "\"kind\":\"playlist\",\"id\":${std.json.encode(id)},\"library\":${is_library(id)}"
+    }
+}
+
+fn musickit_json(command: Command) -> Option<str> {
+    let body: str = match command {
+        .SetQueue { queue, start } => "\"setQueue\",${items_json(queue)},\"start\":$start"
+        .Play => "\"play\""
+        .Pause => "\"pause\""
+        .Seek(at) => "\"seek\",\"seconds\":${std.json.encode(at)}"
+        .Next => "\"next\""
+        .Previous => "\"previous\""
+        .Shuffle(on) => "\"shuffle\",\"on\":$on"
+        .Repeat(mode) => "\"repeat\",\"mode\":${match mode { .Off => "\"off\"", .All => "\"all\"", .One => "\"one\"" }}"
+        .PlayLater(queue) => "\"append\",${items_json(queue)}"
+        .TopUp(queue) => "\"append\",${items_json(queue)}"
+        .PlayNext(queue) => "\"playNext\",${items_json(queue)}"
+        .JumpTo { index, id } => "\"jump\",\"index\":$index,\"id\":${std.json.encode(id)}"
+        .Volume(_) | .Shutdown => return .None
+    }
+    .Some("{\"cmd\":$body}")
+}
+
+priv fn real(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+
+priv fn rows(v: std.json.Value) -> Vec<QueueItem> {
+    let out: Vec<QueueItem> = []
+    let .Some(items) = v.get_view("queue") else { return out }
+    for i in 0..std.num.min(items.len(), QUEUE_SHOWN) {
+        if items.at_view(i) is .Some(row) { out.push(QueueItem { id: text(row, "id") ?? "", title: text(row, "title"), duration: real(row, "duration") }) }
+    }
+    out
+}
+
+fn musickit_snapshot(reply: str) -> Snapshot fails { Fault } {
+    let v = answered(reply)?
+    Snapshot {
+        item_id: text(v, "itemId")
+        title: text(v, "title")
+        artist: text(v, "artist")
+        position: real(v, "position")
+        duration: real(v, "duration")
+        state: match text(v, "state") ?? "" {
+            "playing" => .Playing
+            "paused" => .Paused
+            "loading" => .Loading
+            _ => .Stopped
+        }
+        queue: rows(v)
+        queue_position: whole(v, "queuePosition")
+        queue_length: whole(v, "queueLength") ?? 0
+        shuffle: if v.get_view("shuffle") is .Some(x) { x.as_bool() == .Some(true) } else { false }
+        repeat: match text(v, "repeat") ?? "" {
+            "one" => .One
+            "all" => .All
+            _ => .Off
+        }
+    }
+}
+
+priv struct Doing { applied: u64 = 0, background: u64 = 0, queue_failed: bool = false, error: Option<Error> = .None, read: Option<Snapshot> = .None }
+
+priv fn Doing.permits(mut d: Doing, command: Command) -> bool { !(command is .Play) || !std.mem.replace(mut d.queue_failed, false) }
+
+priv fn Doing.run(mut d: Doing, command: Command) needs { MusicKit, std.sys.Stdio } {
+    let quiet = command is .TopUp(_)
+    if quiet { d.background += 1 } else { d.applied += 1 }
+    let .Some(json) = musickit_json(command) else { return }
+    if !d.permits(command) { return }
+    let ran = try answered(MusicKit.command(json))
+    if quiet { return }
+    if command is .SetQueue { .. } { d.queue_failed = ran.is_err() }
+    d.error = .None
+    if ran is .Err(e) {
+        std.sys.Stdio.eprintln("bramley: a MusicKit command failed: ${e.why}")
+        d.error = .Some(.Playback(friendly(e.why)))
+    }
+}
+
+priv fn Doing.read_again(mut d: Doing) -> Snapshot needs { MusicKit } {
+    let reply = MusicKit.look(QUEUE_SHOWN, d.read.is_some())
+    if reply == MUSICKIT_SAME && d.read is .Some(before) { return before.clone() }
+    let read = try musickit_snapshot(reply)
+    d.read = match read {
+        .Ok(s) => .Some(s.clone())
+        .Err(_) => .None
+    }
+    match read {
+        .Ok(s) => s.clone()
+        .Err(e) => Snapshot { error: .Some(.Playback(friendly(e.why))) }
+    }
+}
+
+priv fn Doing.look(mut d: Doing) -> Snapshot needs { MusicKit } {
+    let snap = d.read_again()
+    snap.applied = d.applied
+    snap.background_done = d.background
+    if snap.error.is_none() { snap.error = d.error.clone() }
+    snap
+}
+
+fn look_again_in(still: u64, every_ns: u64) -> u64 { if still < MUSICKIT_REST_AFTER { every_ns } else { std.num.max(every_ns, MUSICKIT_REST_NS) } }
+
+fn follow_musickit(stage: Stage, every_ns: u64) needs { MusicKit, Sys, std.sys.Stdio } {
+    match (try authorized()) {
+        .Ok(true) => {}
+        .Ok(false) => {
+            let _ = stage.report(.Refused(.SignedOut))
+            return
+        }
+        .Err(e) => {
+            let _ = stage.report(.Refused(.Failed(e.why.clone())))
+            return
+        }
+    }
+    if !stage.report(.Started) { return }
+    let doing = Doing {}
+    let last: Option<Snapshot> = .None
+    let still: u64 = 0
+    loop {
+        match stage.commands.recv_timeout(look_again_in(still, every_ns)) {
+            .Ok(.Shutdown) | .Err(.Closed) => return
+            .Ok(command) => {
+                still = 0
+                doing.run(command)
+            }
+            .Err(.Timeout) => {}
+        }
+        let snap = doing.look()
+        if last == .Some(snap.clone()) {
+            still += 1
+            continue
+        }
+        still = 0
+        if !stage.report(.Shown(snap.clone())) { return }
+        last = .Some(move snap)
+    }
+}

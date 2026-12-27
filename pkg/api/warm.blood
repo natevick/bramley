@@ -1,0 +1,177 @@
+namespace api
+
+priv const DAY_NS: u64 = 86_400_000_000_000
+priv const VISIBLE: u64 = 24
+priv const RESERVE: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Complete,
+    Budget,
+    RateLimited,
+    ServerError,
+    Refused,
+    AppRunning,
+    Network,
+    Backoff,
+    NoToken,
+    Keyring,
+    Busy,
+}
+
+pub fn Stop.name(s: Stop) -> str {
+    match s {
+        .Complete => "complete",
+        .Budget => "budget",
+        .RateLimited => "rate-limited",
+        .ServerError => "server-error",
+        .Refused => "refused",
+        .AppRunning => "app-running",
+        .Network => "network",
+        .Backoff => "backoff",
+        .NoToken => "no-token",
+        .Keyring => "keyring",
+        .Busy => "busy",
+    }
+}
+
+@derive(Copy)
+priv struct Spent { left: u64, requests: u64, last: Option<u64>, stop: Option<Stop>, wait_s: u64 }
+
+pub struct Limiter { priv pace_ns: u64, priv spent: Mutex<Spent> }
+
+pub fn Limiter.new(budget: u64, pace_ns: u64) -> Limiter {
+    Limiter { pace_ns, spent: Mutex.new(Spent { left: budget, requests: 0, last: .None, stop: .None, wait_s: 0 }) }
+}
+
+pub fn Limiter.close(move l: Limiter) {
+    let Limiter { pace_ns: _, spent } = move l
+    let _ = Mutex.into_inner(move spent)
+}
+
+priv fn halt(mut spent: Spent) -> Option<Stop> needs { Hooks } {
+    if spent.stop.is_none() && Hooks.halted() { spent.stop = .Some(.AppRunning) }
+    spent.stop
+}
+
+pub fn Limiter.check(l: Limiter) -> Option<Stop> needs { Hooks } { l.spent.with { spent => halt(mut spent) } }
+
+pub fn Limiter.spend(l: Limiter, paced: bool) -> Option<Stop> needs { Hooks, std.sys.Clock } {
+    l.spent.with { spent =>
+        if paced && spent.last is .Some(last) {
+            let since = std.u64.saturating_sub(std.sys.Clock.now(), last)
+            std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_sub(l.pace_ns, since)))
+        }
+        if halt(mut spent).is_none() && spent.left == 0 { spent.stop = .Some(.Budget) }
+        if spent.stop.is_none() {
+            spent.left -= 1
+            spent.requests += 1
+            if paced { spent.last = .Some(std.sys.Clock.now()) }
+        }
+        spent.stop
+    }
+}
+
+pub fn Limiter.observe(l: Limiter, status: u16, wait_s: u64) {
+    let stop: Stop = if status == 429 { .RateLimited } else if status >= 500 && status < 600 { .ServerError } else if status == 401 || status == 403 { .Refused } else { return }
+    l.stop(stop)
+    l.spent.with { spent => spent.wait_s = wait_s }
+}
+
+pub fn Limiter.stop(l: Limiter, stop: Stop) {
+    l.spent.with { spent => if spent.stop.is_none() { spent.stop = .Some(stop) } }
+}
+
+pub fn Limiter.stopped(l: Limiter) -> Option<Stop> { l.spent.with { spent => spent.stop } }
+pub fn Limiter.requests(l: Limiter) -> u64 { l.spent.with { spent => spent.requests } }
+pub fn Limiter.retry_after(l: Limiter) -> u64 { l.spent.with { spent => spent.wait_s } }
+priv fn Limiter.remaining(l: Limiter) -> u64 { l.spent.with { spent => spent.left } }
+
+@derive(Copy)
+pub struct Sizes { pub cell: u32, pub row: u32, pub home: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Report { pub requests: u64, pub skipped: u64, pub stop: Stop }
+
+pub fn Report.line(r: Report) -> str { "requests=${r.requests} skipped=${r.skipped} stopped=${r.stop.name()}" }
+
+pub fn warm(c: Client, limiter: Limiter, sizes: Option<Sizes>, art: (str, u32) -> ()) -> Report needs { Http, Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let skipped: u64 = 0
+    let ended = try { pass(c, limiter, sizes, mut skipped, art)?; Stop.Complete } catch { stop => stop }
+    Report { requests: limiter.requests(), skipped, stop: ended }
+}
+
+priv fn settle<T>(limiter: Limiter, mut skipped: u64, move got: Result<T, Error>) -> Option<T> needs { Hooks } fails { Stop } {
+    match move got {
+        .Ok(found) => .Some(found),
+        .Err(e) => {
+            if e is .Network(_) | .Config(_) { fail limiter.stopped().unwrap_or(.Network) }
+            if limiter.check() is .Some(stop) { fail stop }
+            skipped += 1
+            .None
+        }
+    }
+}
+
+priv fn every(api: Session, limiter: Limiter, mut skipped: u64, move first: Option<Page>) -> Vec<Item> needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let .Some(page) = first else { return [] }
+    let found = settle(limiter, mut skipped, try api.all(move page))?
+    match move found {
+        .Some(walk) => walk.0,
+        .None => [],
+    }
+}
+
+priv fn tracks_of(kind: Kind) -> str { if kind is .LibraryAlbums { "albums" } else { "playlists" } }
+
+@derive(Copy)
+priv struct Due { row: u64, age: u64 }
+
+priv fn pass(c: Client, limiter: Limiter, sizes: Option<Sizes>, mut skipped: u64, art: (str, u32) -> ()) needs { Http, Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let api = try { c.session()? } catch { _ => fail .Network }
+    api.reuse_ns = .Some(DAY_NS)
+    let first_albums = settle(limiter, mut skipped, try api.library(.Albums))?
+    let _ = settle(limiter, mut skipped, try api.library(.Artists))?
+    let songs = settle(limiter, mut skipped, try api.library(.Songs))?
+    let first_playlists = settle(limiter, mut skipped, try api.library(.Playlists))?
+    let albums = every(api, limiter, mut skipped, move first_albums)?
+    let playlists = every(api, limiter, mut skipped, move first_playlists)?
+    api.reuse_ns = .None
+
+    let rows: Vec<Item> = albums.clone()
+    rows.append_cloned(playlists)
+    let due: Vec<Due> = []
+    for i in 0..rows.len() {
+        if !(rows[i].kind is .LibraryAlbums | .LibraryPlaylists) { continue }
+        let age = tracks_age(api, tracks_of(rows[i].kind), rows[i].id) ?? std.u64.MAX
+        if age >= DAY_NS { due.push(Due { row: i, age }) }
+    }
+    due.sort_by { a, b => b.age.cmp(a.age) }
+
+    let seen: std.SecureMap<str, ()> = try { std.SecureMap.new()? } catch { std.sys.IoError { .. } => fail .Network }
+    for d in due {
+        if limiter.check() is .Some(stop) { fail stop }
+        if limiter.remaining() < RESERVE { fail .Budget }
+        let got = try related(api, tracks_of(rows[d.row].kind), rows[d.row].id, "tracks")
+        if settle(limiter, mut skipped, move got)? is .Some(page) && sizes is .Some(px) {
+            covers(limiter, page.items, px.row, mut seen, art)?
+        }
+    }
+    let .Some(px) = sizes else { return }
+    covers(limiter, albums, px.cell, mut seen, art)?
+    covers(limiter, albums, px.home, mut seen, art)?
+    covers(limiter, playlists, px.row, mut seen, art)?
+    if songs is .Some(page) { covers(limiter, page.items, px.row, mut seen, art)? }
+}
+
+priv fn covers(limiter: Limiter, items: [Item], px: u32, mut seen: std.SecureMap<str, ()>, art: (str, u32) -> ()) needs { Hooks } fails { Stop } {
+    for i in 0..std.num.min(items.len(), VISIBLE) {
+        let .Some(template) = items[i].artwork else { continue }
+        if limiter.check() is .Some(stop) { fail stop }
+        let .Some(url) = art_url(template, px) else { continue }
+        if seen.contains(url) { continue }
+        art(url, px)
+        seen.insert(url, ())
+    }
+    if limiter.check() is .Some(stop) { fail stop }
+}

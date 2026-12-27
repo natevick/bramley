@@ -1,0 +1,24 @@
+namespace bramley_mac
+
+pub bundle Mac = { ui.WindowHost, bramley.Shell, std.os.Libc, player.MacHost, std.tasks.PoolTasks, net.Curl, desk.BusPort }
+
+pub fn main() -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+    } {
+    let args: Vec<str> = [a.clone() for a in std.os.args()]
+    let config = (try app.config_dir()).ok() ?? ""
+    let keys = player.Keys.new(desk.Credentials.new(.Some(.MusicKit), desk.DEFAULT_SERVICE, config), desk.DeveloperToken.musickit())
+    defer player.Keys.free(move keys)
+    provide { Mac, desk.BusAddress.At(.None), app.Wire(true), bramley.Extra.Bare } {
+        provide { player.MusicKit.Apple } {
+            provide { player.Consent.MusicKit } {
+                provide { desk.Keyring.Native } {
+                    let bell = player.Bell.new()
+                    defer bell.close()
+                    provide { player.Spawner.MusicKit(bell) } { bramley.program(args, keys, bell) }
+                }
+            }
+        }
+    }
+}

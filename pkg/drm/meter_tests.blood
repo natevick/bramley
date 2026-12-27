@@ -1,0 +1,40 @@
+namespace drm
+
+priv fn feed(mut m: Meter, frames: u64, v: f32) {
+    for _ in 0..frames { m.push([v, 0.0 - v]) }
+}
+
+test "the meter times sound, silence and level per frame" {
+    let m = Meter.new(1000, 2)
+    feed(mut m, 500, 0.0)
+    feed(mut m, 1000, 0.5)
+    feed(mut m, 101, 0.0)
+    feed(mut m, 1000, 0.5)
+    feed(mut m, 7000, 0.0)
+    let r = m.report()
+    assert r.frames == 9601
+    assert r.first_ms == .Some(500.0)
+    assert r.span_ms == 2101.0
+    assert r.gap_ms == 101.0
+    let expected = std.f64.sqrt(2000.0 * 0.25 / 2101.0)
+    assert (r.rms - expected).abs() < 0.000001
+}
+
+test "one loud channel is sound, and silence alone has no span, gap or level" {
+    let m = Meter.new(1000, 2)
+    m.push([0.0, 0.00001, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0])
+    assert m.report().gap_ms == 2.0 && m.report().span_ms == 4.0
+    let quiet = Meter.new(1000, 2)
+    feed(mut quiet, 400, 0.0)
+    assert quiet.report() == MeterReport { frames: 400, first_ms: .None, span_ms: 0.0, gap_ms: 0.0, rms: 0.0 }
+}
+
+test "samples split across reads are put back together" {
+    let m = Meter.new(1000, 2)
+    let raw = std.bytes.Bytes.new()
+    for v in [0.5f32, 0.5, 0.0, 0.0, 0.5, 0.5] { raw.push_u32_le(v.to_bits()) }
+    let rest = std.bytes.Bytes.new()
+    for i in 0..raw.len() { m.push_raw(mut rest, raw.view_of()[i..i + 1]) }
+    assert rest.is_empty()
+    assert m.report().frames == 3 && m.report().gap_ms == 1.0
+}

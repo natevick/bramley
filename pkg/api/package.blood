@@ -1,0 +1,5 @@
+Package {
+    name: "api"
+    caps: [.Clock, .Env, .Fs, .Random]
+    test_caps: [.Scheduler, .Stdio]
+}

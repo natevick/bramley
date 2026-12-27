@@ -1,0 +1,145 @@
+namespace core
+
+priv fn memory_only(key: str) -> bool {
+    match key {
+        "title" | "artist" | "queue" | "queuePosition" | "queueLength" => true,
+        _ => false,
+    }
+}
+
+@derive(std.Json)
+priv struct QueueRow { id: str, duration: Option<f64> }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CacheCounts { art_hits: u64, art_misses: u64, api_hits: u64, api_misses: u64, api_revalidations: u64, home_hits: u64 }
+
+priv struct Fields { rows: Vec<(str, str)> = [] }
+
+priv fn Fields.put<T: std.Json>(mut f: Fields, key: str, value: T) { f.raw(key, std.json.encode(value)) }
+
+priv fn Fields.raw(mut f: Fields, key: str, text: str) {
+    f.rows.retain({ row => row.0 != key })
+    f.rows.push((key.clone(), text.clone()))
+}
+
+priv fn Fields.text(f: Fields) -> str { "{${std.text.join(["${std.json.encode(row.0)}:${row.1}" for row in f.rows], ",")}}" }
+
+priv fn state_name(state: player.PlayState) -> str {
+    match state {
+        .Stopped => "Stopped",
+        .Loading => "Loading",
+        .Playing => "Playing",
+        .Paused => "Paused",
+    }
+}
+
+priv fn repeat_name(mode: desk.Repeat) -> str {
+    match mode {
+        .Off => "off",
+        .All => "all",
+        .One => "one",
+    }
+}
+
+priv fn banner_name(banner: player.Banner) -> str {
+    match banner {
+        .SignInNeeded => "SignInNeeded",
+        .SigningIn(url) => "SigningIn(${std.json.encode(url)})",
+        .Error(why) => "Error(${std.json.encode(why)})",
+    }
+}
+
+priv fn Core.cache_counts(c: Core) -> CacheCounts {
+    let art = if c.art is .Some(store) { store.counts() } else { api.Counts {} }
+    let kept = if c.cache is .Some(store) { store.counts() } else { api.Counts {} }
+    CacheCounts { art_hits: art.hits, art_misses: art.misses, api_hits: kept.hits, api_misses: kept.misses, api_revalidations: kept.revalidations, home_hits: kept.home_hits }
+}
+
+priv fn Core.fields(c: Core, s: Screens) -> Fields needs { std.sys.Clock, std.sys.Fs } {
+    let shown = c.shown()
+    let f = Fields {}
+    f.put("pid", c.pid)
+    f.put("engineStarted", c.started())
+    f.put("state", state_name(shown.state))
+    f.put("itemId", shown.item_id)
+    f.put("title", shown.title)
+    f.put("artist", shown.artist)
+    f.put("position", shown.position)
+    f.put("duration", shown.duration)
+    let rows: Vec<QueueRow> = [QueueRow { id: q.id.clone(), duration: q.duration } for q in shown.queue]
+    f.put("queue", rows)
+    f.put("queuePosition", shown.queue_position)
+    f.put("queueLength", shown.queue_length)
+    f.put("applied", shown.applied)
+    f.put("drainsAcked", shown.drains_acked)
+    f.put("drainTimeouts", shown.drain_timeouts)
+    f.put("sentMs", shown.sent_us / 1000)
+    f.put("skippedMs", shown.skipped_us / 1000)
+    f.put("decryptedMs", shown.decrypted_us / 1000)
+    f.put("readinessDips", shown.readiness_dips)
+    f.put("decryptFails", shown.decrypt_fails)
+    f.put("outputUnderflows", shown.output_underflows)
+    f.put("seq", c.playback.seq())
+    f.put("engine", c.playback.engine())
+    f.put("instanceGuarded", c.guarded)
+    let banner: Option<str> = if c.banner(s) is .Some(b) { .Some(banner_name(b)) } else { .None }
+    f.put("banner", banner)
+    f.put("signInUrl", c.waiting_url())
+    f.put("notice", c.notice)
+    f.put("agentNotice", c.agent_notice)
+    f.put("tokenStorage", c.storage)
+    c.screen_fields(s, mut f)
+    f.put("signInReason", c.playback.sign_in_reason())
+    f.put("shuffleMode", if shown.shuffle { "on" } else { "off" })
+    f.put("repeatMode", repeat_name(shown.repeat))
+    f.put("volume", c.volume())
+    f.put("windowHidden", c.sight.hidden)
+    f.put("windowParked", c.sight.parked)
+    let why: Option<str> = if shown.error is .Some(.LoadFailed(text)) { .Some(text.clone()) } else { .None }
+    f.put("loadFailReason", why)
+    for row in c.said { f.raw(row.0, row.1) }
+    f
+}
+
+priv fn Core.screen_fields(c: Core, s: Screens, mut f: Fields) {
+    let kept: u64 = 0
+    for cell in s.covers.cells { kept += cell.image.pixels.len() }
+    f.put("texturesUploaded", 0u64)
+    f.put("decodedInFlight", c.office.loaded.len())
+    f.put("decodedBytesKept", kept)
+    f.put("coversRequested", c.office.covers_requested())
+    f.put("coversFailed", s.covers.failures)
+    f.put("coversError", s.covers.failed)
+    f.put("route", title(s.shell.route))
+    f.put("queueOpen", s.shell.queue_open)
+    f.put("search", s.search.status())
+    f.put("library", s.library.status())
+    f.put("detail", s.detail.status())
+    f.put("cache", c.cache_counts())
+    let token = std.json.decode<std.json.Value>(c.developer.status()) ?? .Null
+    for key in ["devTokenDaysLeft", "devTokenSource", "devTokenWarning"] { if token.get_view(key) is .Some(value) { f.raw(key, std.json.encode(value)) } }
+}
+
+pub fn Core.say(mut c: Core, key: str, json: str) {
+    c.said.retain({ row => row.0 != key })
+    c.said.push((key.clone(), json.clone()))
+}
+
+pub fn Core.status_json(c: Core, s: Screens) -> str needs { std.sys.Clock, std.sys.Fs } { c.fields(s).text() }
+
+fn Core.status_for_file(c: Core, s: Screens) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let f = c.fields(s)
+    f.rows.retain({ row => !memory_only(row.0) })
+    f.text()
+}
+
+fn Core.answer_text(c: Core, s: Screens, outcome: mcp.Outcome) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let f = c.fields(s)
+    match outcome {
+        .Taken => {}
+        .Error(why) => f.put("error", why),
+        .Refused(why) => f.put("refused", why),
+    }
+    f.text()
+}

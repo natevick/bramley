@@ -1,0 +1,22 @@
+namespace core
+
+pub const LOCAL: str = "http://127.0.0.1:9"
+pub const MS: u64 = 1_000_000
+
+pub fn thing(id: str, kind: api.Kind) -> api.Item {
+    api.Item { id: id.clone(), kind, name: .Some("$kind $id"), artist: .Some("Test Artist"), artwork: .Some("$LOCAL/$id/{w}x{h}bb.jpg"), playable: true }
+}
+
+pub fn things(kind: api.Kind, ids: [str]) -> api.Page { api.Page { items: [thing(id, kind) for id in ids] } }
+
+pub fn found(songs: [str]) -> api.SearchResults {
+    api.SearchResults { songs: things(.Songs, songs), albums: api.Page {}, artists: api.Page {}, playlists: api.Page {} }
+}
+
+pub fn reply_to(id: u64, move result: Result<api.Reply, api.Error>) -> api.Answer { api.Answer { id, refresh: false, result } }
+
+pub fn fresh_for(id: u64, move result: Result<api.Reply, api.Error>) -> api.Answer { api.Answer { id, refresh: true, result } }
+
+pub fn dot() -> image.Image { image.Image { w: 1, h: 1, pixels: [9u8, 9, 9, 255] } }
+
+pub fn painted(want: Want, move picture: Option<image.Image>) -> Painted { Painted { lane: want.lane, set: want.set, key: want.key.clone(), picture } }

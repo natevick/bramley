@@ -1,0 +1,320 @@
+namespace bramley
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Up,
+    Down,
+    Left,
+    Right,
+    First,
+    Last,
+    PageUp,
+    PageDown,
+    Next,
+    Prev,
+    Escape,
+    Back,
+    Search,
+    Bottom,
+    Help,
+    Activate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Region { Sidebar, Content, Queue, Player }
+
+pub fn Step.of(code: i32) -> Option<Step> {
+    match code {
+        UP => .Some(.Up),
+        DOWN => .Some(.Down),
+        LEFT => .Some(.Left),
+        RIGHT => .Some(.Right),
+        HOME => .Some(.First),
+        END => .Some(.Last),
+        PAGE_UP => .Some(.PageUp),
+        PAGE_DOWN => .Some(.PageDown),
+        _ => .None,
+    }
+}
+
+priv fn Step.moves(s: Step) -> bool {
+    match s {
+        .Next | .Prev | .Escape | .Back | .Search | .Bottom | .Help | .Activate => false,
+        _ => true,
+    }
+}
+
+priv fn less(a: u64, b: u64) -> u64 { std.u64.saturating_sub(a, b) }
+
+@derive(Copy)
+priv struct Shape { last: u64, columns: u64, page: u64 }
+
+priv fn Step.from(s: Step, at: Option<u64>, shape: Shape) -> u64 {
+    let now = at ?? 0
+    let (last, columns) = (shape.last, shape.columns)
+    match s {
+        .Up => if now >= columns { now - columns } else { now },
+        .Down => if at.is_none() { 0 } else if now / columns < last / columns { std.num.min(now + columns, last) } else { now },
+        .Left => less(now, 1),
+        .Right => std.num.min(now + 1, last),
+        .First => 0,
+        .Last => last,
+        .PageUp => less(now, shape.page),
+        .PageDown => std.num.min(now + shape.page, last),
+        _ => now,
+    }
+}
+
+priv fn Step.onward(s: Step) -> Step {
+    match s {
+        .First | .PageDown => .Down,
+        .Last | .PageUp => .Up,
+        _ => s,
+    }
+}
+
+priv fn Step.land(s: Step, at: Option<u64>, shape: Shape, enabled: (u64) -> bool) -> Option<u64> {
+    let to = s.from(at, shape)
+    while !enabled(to) {
+        let next = s.onward().from(.Some(to), shape)
+        if next == to { return at }
+        to = next
+    }
+    .Some(to)
+}
+
+priv struct Slot {
+    id: str
+    at: Option<u64> = .None
+    strip: Option<u64> = .None
+    spans: u64 = 0
+    seen: u64 = 0
+    follow: bool = false
+    drawn: u64 = 0
+}
+
+pub struct Focus {
+    pub area: Region = .Content
+    pub lit: bool = false
+    pub spot: u64 = 0
+    priv steps: Vec<Step> = []
+    priv slots: Vec<Slot> = []
+    priv stop: u64 = 0
+    priv stops: u64 = 0
+    priv counted: u64 = 0
+    priv frame: u64 = 0
+    priv ringed: bool = false
+    priv shown: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cursor { pub at: Option<u64> = .None, pub strip: Option<u64> = .None, pub moved: bool = false }
+
+priv fn Focus.slot(mut f: Focus, id: str) -> u64 {
+    for n in 0..f.slots.len() { if f.slots[n].id == id { return n } }
+    f.slots.push(Slot { id: id.clone() })
+    f.slots.len() - 1
+}
+
+pub fn Focus.push(mut f: Focus, step: Step) { f.steps.push(step) }
+
+pub fn Focus.dim(mut f: Focus) { f.lit = false }
+
+pub fn Focus.settle(mut f: Focus) {
+    f.steps.clear()
+    f.stops = f.counted
+    f.counted = 0
+    f.frame += 1
+    f.shown = f.ringed
+    f.ringed = false
+}
+
+pub fn Focus.drain(mut f: Focus, wanted: [Step]) -> Vec<Step> {
+    let taken: Vec<Step> = []
+    let kept: Vec<Step> = []
+    for step in f.steps {
+        let mine = false
+        for w in wanted { if w == step { mine = true } }
+        if mine { taken.push(step) } else { kept.push(step) }
+    }
+    f.steps = move kept
+    taken
+}
+
+@derive(Copy)
+pub struct Regions { pub sidebar: bool, pub queue: bool }
+
+pub fn Focus.cycle(mut f: Focus, back: bool, regions: Regions) -> bool {
+    for slot in mut f.slots { slot.strip = .None }
+    if f.area is .Content && f.stops > 0 && !(f.shown && f.lit) {
+        f.steps.push(.First)
+        f.lit = true
+        return false
+    }
+    let last = less(f.stops, 1)
+    if f.area is .Content && !back && f.stop < last {
+        f.stop += 1
+        return false
+    }
+    if f.area is .Content && back && f.stop > 0 {
+        f.stop -= 1
+        return false
+    }
+    let open: Vec<Region> = []
+    if regions.sidebar { open.push(.Sidebar) }
+    open.push(.Content)
+    if regions.queue { open.push(.Queue) }
+    open.push(.Player)
+    let at: u64 = 0
+    for n in 0..open.len() { if open[n] == f.area { at = n } }
+    f.area = open[(if back { at + open.len() - 1 } else { at + 1 }) % open.len()]
+    f.stop = if back { last } else { 0 }
+    f.lit = true
+    for slot in mut f.slots { if slot.at.is_some() { slot.follow = true } }
+    true
+}
+
+pub fn Focus.walk(mut f: Focus, enabled: [bool]) {
+    let (back, forth) = match f.area {
+        .Sidebar => (Step.Up, Step.Down),
+        .Player => (Step.Left, Step.Right),
+        _ => return,
+    }
+    for step in f.drain([back, forth]) {
+        f.lit = true
+        let to = f.spot
+        loop {
+            if step == back {
+                if to == 0 { break }
+                to -= 1
+            } else {
+                to += 1
+            }
+            if to >= enabled.len() { break }
+            if enabled[to] {
+                f.spot = to
+                break
+            }
+        }
+    }
+}
+
+pub fn Focus.spans(mut f: Focus, id: str, count: u64) -> Option<u64> {
+    let n = f.slot(id)
+    f.slots[n].spans = count
+    f.slots[n].strip
+}
+
+pub fn Focus.shift(mut f: Focus, id: str, was: u64, now: u64) {
+    let queued = f.area is .Queue
+    let n = f.slot(id)
+    if f.slots[n].at is .Some(at) {
+        f.slots[n].at = .Some(less(at + was, now))
+        f.slots[n].follow = queued
+    }
+}
+
+pub fn Focus.seen(mut f: Focus, id: str, rows: u64) {
+    let n = f.slot(id)
+    f.slots[n].seen = rows
+}
+
+pub fn Focus.drive(mut f: Focus, id: str, area: Region, len: u64, columns: u64, enabled: (u64) -> bool) -> Cursor {
+    let stop = f.counted
+    if area is .Content && len > 0 { f.counted += 1 }
+    let mine = f.area == area && (!(area is .Content) || f.stop == stop)
+    let n = f.slot(id)
+    let on_strip = f.slots[n].strip.is_some()
+    let steps: Vec<Step> = []
+    if mine && len > 0 {
+        let kept: Vec<Step> = []
+        for step in f.steps { if step.moves() || (on_strip && step is .Escape) { steps.push(step) } else { kept.push(step) } }
+        f.steps = move kept
+    }
+    let slot = std.mem.replace(mut f.slots[n], Slot { id: "" })
+    if mine && slot.at.is_some() && f.frame > slot.drawn + 1 { slot.follow = true }
+    slot.drawn = f.frame
+    let shape = Shape { last: less(len, 1), columns, page: std.num.max(slot.seen, 1) * columns }
+    let left = false
+    for step in steps {
+        let now = slot.at ?? 0
+        let last_column = (now + 1) % columns == 0 || now + 1 == len
+        let sideways = step is .Left || step is .Right
+        if slot.strip is .Some(i) {
+            match step {
+                .Up => slot.strip = .Some(less(i, 1)),
+                .Down => slot.strip = .Some(std.num.min(i + 1, less(slot.spans, 1))),
+                .Left | .Escape => {
+                    slot.strip = .None
+                    left = true
+                }
+                _ => {}
+            }
+        } else if sideways && slot.at.is_none() {
+            slot.at = Step.First.land(.None, shape, enabled)
+        } else if step is .Right && slot.spans > 0 && last_column {
+            slot.strip = .Some(0)
+        } else if columns > 1 || !sideways {
+            slot.at = step.land(slot.at, shape, enabled)
+        }
+    }
+    slot.at = if len == 0 { .None } else if slot.at is .Some(at) { .Some(std.num.min(at, len - 1)) } else { .None }
+    slot.strip = if slot.spans == 0 { .None } else if slot.strip is .Some(i) { .Some(std.num.min(i, slot.spans - 1)) } else { .None }
+    let follow = std.mem.replace(mut slot.follow, false) && mine
+    let moved = left || follow || (!steps.is_empty() && slot.strip.is_none())
+    if moved { f.lit = true }
+    if mine && slot.at.is_some() { f.ringed = true }
+    let c = Cursor { at: slot.at, strip: slot.strip, moved }
+    f.slots[n] = move slot
+    c
+}
+
+pub fn Focus.peek(f: Focus, id: str) -> Cursor {
+    for slot in f.slots { if slot.id == id { return Cursor { at: slot.at, strip: slot.strip } } }
+    Cursor {}
+}
+
+pub fn Focus.forget(mut f: Focus, id: str) { f.slots.retain({ slot => slot.id != id }) }
+
+pub fn Focus.on(f: Focus, area: Region, c: Cursor, index: u64) -> bool { f.lit && f.area == area && c.at == .Some(index) }
+
+pub fn Focus.on_spot(f: Focus, area: Region, spot: u64) -> bool { f.lit && f.area == area && f.spot == spot }
+
+pub const RING_GAP_PT: f32 = 2.0
+pub const RING_PT: f32 = 2.5
+pub const RING_MARGIN_PT: f32 = 6.0
+
+pub fn ring(around: ui.Rect) -> ui.Rect {
+    let out = RING_GAP_PT + RING_PT
+    ui.Rect.new(around.x - out, around.y - out, around.w + 2.0 * out, around.h + 2.0 * out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Scroller { pub offset: f32 = 0.0, pub view: f32 = 0.0, pub content: f32 = 0.0 }
+
+pub fn Scroller.fit(mut s: Scroller, view: f32, content: f32) {
+    s.view = view
+    s.content = content
+    s.by(0.0)
+}
+
+pub fn Scroller.by(mut s: Scroller, dy: f32) {
+    if !std.f32.is_finite(dy) { return }
+    let most = std.f32.max(s.content - s.view, 0.0)
+    s.offset = std.f32.min(std.f32.max(s.offset + dy, 0.0), most)
+}
+
+pub fn Scroller.reveal(mut s: Scroller, top: f32, bottom: f32) {
+    if top - RING_MARGIN_PT < s.offset {
+        s.by(top - RING_MARGIN_PT - s.offset)
+    } else if bottom + RING_MARGIN_PT > s.offset + s.view {
+        s.by(bottom + RING_MARGIN_PT - s.offset - s.view)
+    }
+}
+
+pub fn Scroller.rows(s: Scroller, head: f32, step: f32, count: u64) -> (u64, u64) {
+    if count == 0 || !(step > 0.0) { return (0, 0) }
+    let first = std.f32.to_u32_sat(std.f32.max(s.offset - head, 0.0) / step).to_u64()
+    let end = std.f32.to_u32_sat(std.f32.ceil(std.f32.max(s.offset + s.view - head, 0.0) / step)).to_u64()
+    (std.num.min(first, count), std.num.min(end, count))
+}

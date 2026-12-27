@@ -1,0 +1,24 @@
+namespace core
+
+@derive(Copy)
+pub struct Ids { priv last: u64 = 0 }
+
+pub fn Ids.new() -> Ids { Ids {} }
+
+pub fn Ids.next(mut i: Ids) -> u64 {
+    i.last += 1
+    i.last
+}
+
+@derive(Eq, Show)
+pub enum Click { Play(player.Action), Open(desk.Route) }
+
+priv fn after(now: u64, wait_ns: u64) -> u64 { std.u64.saturating_add(now, wait_ns) }
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, _) => b,
+    }
+}

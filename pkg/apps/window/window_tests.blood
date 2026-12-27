@@ -1,0 +1,37 @@
+namespace window
+
+test "no two of the 1,000 pictures are alike" {
+    let seen = Set.new<u64>()
+    let px: Vec<u8> = []
+    for row in 0..ROWS {
+        paint_art(row, mut px)
+        assert px.len() == ART_BYTES
+        let _ = seen.insert(digest(px.view_of()))
+    }
+    assert seen.len() == ROWS
+}
+
+test "the scroll goes from the first row to the last and back" {
+    let far = 1000.0
+    assert scroll_at(0, 10, far) == 0.0
+    assert scroll_at(5, 10, far) == 500.0
+    assert scroll_at(10, 10, far) == 1000.0
+    assert scroll_at(15, 10, far) == 500.0
+    assert scroll_at(20, 10, far) == 0.0
+    assert scroll_at(25, 10, far) == 500.0
+}
+
+test "the cache holds at most its cap and lets the least recently shown row go first" {
+    let c = Art.new(3)
+    assert c.claim(0) is .None
+    c.put(0, 10)
+    c.put(1, 11)
+    c.put(2, 12)
+    assert c.live() == 3
+    assert c.touch(0) == 10
+    assert c.claim(3) is .Some(11)
+    c.put(3, 13)
+    assert c.live() == 3
+    assert c.touch(1) == 0
+    assert c.touch(0) == 10
+}

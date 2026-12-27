@@ -1,0 +1,215 @@
+namespace engine
+
+pub const FIXTURE_PATH: str = "pkg/media/testdata/clear-aac.mp4"
+
+pub struct Segments { pub all: Vec<u8>, pub init: Vec<u8>, pub media: Vec<Vec<u8>> }
+
+pub fn segments() -> Segments needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read(FIXTURE_PATH)?
+    let init: Vec<u8> = []
+    let parts: Vec<Vec<u8>> = []
+    let tops = media.boxes(all, 0, all.len())
+    let i: u64 = 0
+    while i < tops.len() {
+        if tops[i].is_type("moof") && i + 1 < tops.len() {
+            parts.push(all.view_of()[tops[i].start..tops[i + 1].end].to_vec())
+            i += 2
+            continue
+        }
+        if parts.is_empty() { init.push_bytes(all.view_of()[tops[i].start..tops[i].end]) }
+        i += 1
+    }
+    Segments { all, init, media: parts }
+}
+
+pub fn unlimited() -> SourceBuffer { SourceBuffer.new(1, "audio/mp4", std.u64.MAX) }
+
+struct Timeline { sb: SourceBuffer, peak: u64, refused: bool }
+
+priv fn long_timeline(quota: u64, rounds: u64, follows: bool) -> Timeline needs { std.sys.Fs } fails { std.sys.IoError, AppendError } {
+    let s = segments()?
+    let sb = SourceBuffer.new(1, "audio/mp4", quota)
+    let _ = sb.append(s.init, 0)?
+    let peak: u64 = 0
+    let refused = false
+    for round in 0..rounds {
+        let offset = (round * 4_000_000).to_i64()
+        for seg in s.media.view_of()[0..4] {
+            if !sb.evict_for(seg.len(), if follows { std.num.max(offset - 2_000_000, 0) } else { 0 }) {
+                refused = true
+                continue
+            }
+            let _ = sb.append(seg, offset)?
+            peak = std.num.max(peak, sb.bytes)
+        }
+    }
+    Timeline { sb, peak, refused }
+}
+
+test "remove drops frames and their bytes" {
+    provide { std.sys.SystemFs } {
+        let sb = unlimited()
+        let _ = sb.append(segments()?.all, 0)?
+        let before = sb.bytes
+        sb.remove(0.0, 2.0)
+        assert sb.spans[0].start >= 2_000_000 && sb.spans[0].start < 2_030_000
+        assert sb.bytes < before * 2 / 3
+        sb.remove(0.0, std.f64.INFINITY)
+        assert sb.bytes == 0 && sb.frames.is_empty() && sb.spans.is_empty()
+    }
+}
+
+test "remove with an inverted range is a no-op" {
+    provide { std.sys.SystemFs } {
+        let sb = unlimited()
+        let _ = sb.append(segments()?.all, 0)?
+        let frames = sb.frames.len()
+        sb.remove(3.0, 1.0)
+        assert frames > 0 && sb.frames.len() == frames
+    }
+}
+
+test "removing the middle leaves two ranges and the right bytes" {
+    provide { std.sys.SystemFs } {
+        let sb = unlimited()
+        let _ = sb.append(segments()?.all, 0)?
+        sb.remove(1.0, 2.0)
+        let bytes: u64 = 0
+        for f in sb.frames { bytes += f.data.len() }
+        assert sb.spans.len() == 2 && sb.bytes == bytes
+    }
+}
+
+test "reappending the same range replaces frames without double counting" {
+    provide { std.sys.SystemFs } {
+        let s = segments()?
+        let sb = unlimited()
+        let _ = sb.append(s.all, 0)?
+        let (frames, bytes) = (sb.frames.len(), sb.bytes)
+        for seg in s.media { let _ = sb.append(seg, 0)? }
+        assert sb.frames.len() == frames && sb.bytes == bytes && frames > 180
+        for i in 1..frames { assert sb.frames[i - 1].pts_us < sb.frames[i].pts_us }
+    }
+}
+
+test "segments appended out of order end up in order" {
+    provide { std.sys.SystemFs } {
+        let s = segments()?
+        let whole = unlimited()
+        let _ = whole.append(s.all, 0)?
+        let sb = unlimited()
+        let _ = sb.append(s.init, 0)?
+        for i in [3u64, 0, 4, 2, 1] { let _ = sb.append(s.media[i], 0)? }
+        assert sb.bytes == whole.bytes && sb.spans == whole.spans && sb.spans.len() == 1
+        assert sb.frames.len() == whole.frames.len()
+        for i in 0..sb.frames.len() { assert sb.frames[i].pts_us == whole.frames[i].pts_us && sb.frames[i].data == whole.frames[i].data }
+    }
+}
+
+test "eviction keeps a long track under quota while playback advances" {
+    provide { std.sys.SystemFs } {
+        let t = long_timeline(40_000, 100, true)?
+        assert !t.refused && t.peak <= 40_000
+        assert t.sb.evicted_frames > 15_000
+        assert t.sb.spans[0].start > 380_000_000 && t.sb.spans[t.sb.spans.len() - 1].end > 399_900_000
+    }
+}
+
+test "eviction never removes data at or ahead of the playback position" {
+    provide { std.sys.SystemFs } {
+        let t = long_timeline(40_000, 10, false)?
+        assert t.refused && t.sb.evicted_frames == 0 && t.sb.bytes <= 40_000 && t.sb.bytes > 0
+    }
+}
+
+test "the append window drops frames outside it after the timestamp offset" {
+    provide { std.sys.SystemFs } {
+        let sb = unlimited()
+        sb.window_us = Span { start: 11_000_000, end: 12_500_000 }
+        let _ = sb.append(segments()?.all, us_of(10.0))?
+        assert sb.spans.len() == 1
+        assert sb.spans[0].start >= 11_000_000 && sb.spans[0].start < 11_030_000
+        assert sb.spans[0].end >= 12_450_000 && sb.spans[0].end <= 12_500_000
+    }
+}
+
+test "a new init segment applies only to frames appended after it" {
+    provide { std.sys.SystemFs } {
+        let s = segments()?
+        let sb = unlimited()
+        let _ = sb.append(s.init, 0)?
+        let _ = sb.append(s.media[0], 0)?
+        let first = sb.init
+        let _ = sb.append(s.init, 0)?
+        let _ = sb.append(s.media[0], 10_000_000)?
+        assert first != sb.init && sb.inits.len() == 2
+        for f in sb.frames { assert f.init == if f.pts_us < 10_000_000 { first ?? 0 } else { sb.init ?? 0 } }
+        sb.remove(0.0, 5.0)
+        let _ = sb.append(s.init, 0)?
+        assert sb.inits.len() == 2 && sb.track(sb.frames[0].init).is_some()
+    }
+}
+
+test "times past any real recording are an error, never a trap" {
+    provide { std.sys.SystemFs } {
+        let s = segments()?
+        let tfdt = std.bytes.find(s.media[0], 0, s.media[0].len(), std.bytes.of_str("tfdt"))
+        for first in [0x7fu8, 0x80, 0xff, 0x01] {
+            let seg = s.media[0].clone()
+            if seg[tfdt + 4] == 0 { seg[tfdt + 4] = 1 }
+            for i in 0..8 { seg[tfdt + 8 + i] = if i == 0 { first } else { 0xff } }
+            let sb = unlimited()
+            let _ = sb.append(s.init, 0)?
+            let got = try sb.append(seg, std.i64.MAX)
+            assert got.is_err() || sb.frames.is_empty()
+        }
+        assert us_of(std.f64.INFINITY) == FARTHEST_US && us_of(-std.f64.INFINITY) == -FARTHEST_US && us_of(std.f64.NAN) == 0
+    }
+}
+
+priv fn boxed(typ: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for p in parts { body.push_bytes(p) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_str(typ)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fragments_reading_the_same_bytes(count: u64, size: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let tfhd = std.bytes.Bytes.new()
+        tfhd.push_u32_be(0x11)
+        tfhd.push_u32_be(1)
+        tfhd.push_u64_be(0)
+        tfhd.push_u32_be(size)
+        let tfdt = std.bytes.Bytes.new()
+        tfdt.push_u32_be(0x0100_0000)
+        tfdt.push_u64_be(i * 1024)
+        let trun = std.bytes.Bytes.new()
+        trun.push_u32_be(0)
+        trun.push_u32_be(1)
+        let traf = boxed("traf", [
+            boxed("tfhd", [std.bytes.Bytes.into_vec(move tfhd)])
+            boxed("tfdt", [std.bytes.Bytes.into_vec(move tfdt)])
+            boxed("trun", [std.bytes.Bytes.into_vec(move trun)])
+        ])
+        out.push_bytes(boxed("moof", [traf]))
+        out.push_bytes(boxed("mdat", []))
+    }
+    out
+}
+
+test "one append shares its sample budget across every fragment" {
+    provide { std.sys.SystemFs } {
+        let sb = unlimited()
+        let _ = sb.append(segments()?.init, 0)?
+        let fits = fragments_reading_the_same_bytes(10, 50)
+        assert sb.append(fits, 0)?.frames == 10
+        let crafted = fragments_reading_the_same_bytes(200, 5_000)
+        assert crafted.len() < 200 * 5_000 / 10
+        assert (try sb.append(crafted, 0)) is .Err(.Bad(.BudgetExceeded))
+    }
+}

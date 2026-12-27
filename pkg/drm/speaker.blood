@@ -1,0 +1,96 @@
+namespace drm
+
+pub extern service SpeakerThreads {
+    priv fn create(mut thread: u64, attributes: u64, run: std.ffi.CFn<fn(u64) -> u64>, state: u64) -> i32 = "pthread_create"
+    priv fn join(thread: u64, result: u64) -> i32 = "pthread_join"
+    @c_symbol("bdrm_speaker_thread") priv fn body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+priv linear struct Running { output: Shared<Output>, thread: u64 }
+
+@derive(Copy, Eq)
+pub struct Speaker { priv running: u64 }
+
+@target(os: "linux")
+@c_fn("bdrm_speaker_thread")
+pub fn speaker_thread(state: u64) -> u64 {
+    provide { Pulse, PulseCallbacks, std.sys.SystemStdio } {
+        let output = std.hot.box_into_inner<Shared<Output>>(state)
+        output.with { o => run_to_the_end(o) }
+        let_go(move output)
+    }
+    0
+}
+
+priv fn run_to_the_end(o: Output) needs { Pulse, PulseCallbacks, std.sys.Stdio } {
+    o.run() catch { e => std.sys.Stdio.eprintln("DRM audio output failed: ${e.text}") }
+}
+
+priv fn let_go(move output: Shared<Output>) needs { Pulse } {
+    Shared.release_with(move output) { move o => Output.free(move o) }
+}
+
+pub fn Speaker.open(move options: OutputOptions) -> Speaker needs { Pulse, SpeakerThreads } fails { AudioError } {
+    let output = Shared.new(Output.new(move options)?)
+    let state: u64 = 0
+    match std.hot.try_box_new_shared<Shared<Output>>(output.share()) {
+        .Ok(id) => { state = id }
+        .Err(held) => {
+            let_go(move held)
+            let_go(move output)
+            fail AudioError { text: "no room for a speaker" }
+        }
+    }
+    let thread: u64 = 0
+    if SpeakerThreads.create(mut thread, 0, SpeakerThreads.body(), state) != 0 {
+        let_go(std.hot.box_into_inner<Shared<Output>>(state))
+        let_go(move output)
+        fail AudioError { text: "no thread for a speaker" }
+    }
+    match std.hot.try_box_new<Running>(Running { output: move output, thread }) {
+        .Ok(running) => Speaker { running }
+        .Err(r) => {
+            end(move r)
+            fail AudioError { text: "no room for a speaker" }
+        }
+    }
+}
+
+priv fn end(move r: Running) needs { Pulse, SpeakerThreads } {
+    let Running { output, thread } = move r
+    output.with { o => o.stop() }
+    let _ = SpeakerThreads.join(thread, 0)
+    let_go(move output)
+}
+
+pub fn Speaker.close(s: Speaker) needs { Pulse, SpeakerThreads } { end(std.hot.box_into_inner<Running>(s.running)) }
+
+@inline
+priv fn Speaker.use<R>(s: Speaker, f: Output -> R from { f }) -> R {
+    let r = std.hot.box_take<Running>(s.running)
+    let answer = r.output.with { o => f(o) }
+    std.hot.box_put<Running>(s.running, move r)
+    answer
+}
+
+pub fn Speaker.write(s: Speaker, pts_us: i64, rate: u32, channels: u64, move samples: Vec<i16>) needs { Pulse } {
+    s.use { o => o.write(pts_us, rate, channels, std.mem.take(mut samples)) }
+}
+
+pub fn Speaker.flush(s: Speaker) needs { Pulse } { s.use { o => o.flush() } }
+
+pub fn Speaker.set_paused(s: Speaker, paused: bool) needs { Pulse } { s.use { o => o.set_paused(paused) } }
+
+pub fn Speaker.set_gain(s: Speaker, gain: f32) { s.use { o => o.set_gain(gain) } }
+
+pub fn Speaker.drain(s: Speaker) needs { Pulse } { s.use { o => o.drain() } }
+
+pub fn Speaker.drained(s: Speaker) -> bool { s.use { o => o.drained() } }
+
+pub fn Speaker.failed(s: Speaker) -> bool { s.use { o => o.failed() } }
+
+pub fn Speaker.played_frames(s: Speaker) -> u64 { s.use { o => o.played_frames() } }
+
+pub fn Speaker.position_us(s: Speaker) -> Option<i64> { s.use { o => o.position_us() } }
+
+pub fn Speaker.take_underflows(s: Speaker) -> u64 { s.use { o => o.take_underflows() } }

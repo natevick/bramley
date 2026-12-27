@@ -1,0 +1,125 @@
+namespace app
+
+priv const ART_HOST: str = ".mzstatic.com"
+priv const MAX_BODY: u64 = 4_194_304
+priv const LIMITS: api.Limits = api.Limits { connect_ms: 30_000, receive_ms: 10_000, total_ms: 30_000, max_body: MAX_BODY }
+
+pub const DEVELOPER_REJECTED: str = "Bramley's developer token was rejected"
+
+@derive(Eq)
+pub enum Trouble {
+    DeveloperRejected,
+    Refused { status: u16, wait_s: u64, why: str },
+    Network(str),
+    Other(str),
+}
+
+impl std.Show for Trouble {
+    fn show(e: Self, mut s: str) {
+        s.push(match e {
+            .DeveloperRejected => "$DEVELOPER_REJECTED",
+            .Refused { why, .. } => why.clone(),
+            .Network(why) | .Other(why) => why.clone(),
+        })
+    }
+}
+
+pub struct Tally {
+    priv requested: std.sync.Atomic<u64>
+    priv cancelled: std.sync.Atomic<bool>
+    priv art: Option<view api.Store>
+    priv limiter: Option<view api.Limiter>
+}
+
+pub fn Tally.new(move art: Option<view api.Store>, move limiter: Option<view api.Limiter>) -> Tally from { art, limiter } {
+    Tally { requested: std.sync.Atomic.new(0), cancelled: std.sync.Atomic.new(false), art, limiter }
+}
+
+pub fn Tally.cancel(t: Tally) { t.cancelled.store(true, .SeqCst) }
+pub fn Tally.is_cancelled(t: Tally) -> bool { t.cancelled.load(.SeqCst) }
+pub fn Tally.requested(t: Tally) -> u64 { t.requested.load(.SeqCst) }
+
+priv fn authority_of(url: str, scheme: str) -> Option<str> {
+    if !url.starts_with(scheme) { return .None }
+    let rest = url[scheme.len()..]
+    let end: u64 = 0
+    while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?' || rest.byte(end) == '#') { end += 1 }
+    let authority = rest[..end]
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == ':') { return .None }
+    }
+    if authority.is_empty() { .None } else { .Some(authority.clone()) }
+}
+
+priv fn origin_of(url: str) -> Option<str> {
+    for scheme in ["https://", "http://"] {
+        if authority_of(url, scheme) is .Some(authority) { return .Some("$scheme$authority") }
+    }
+    .None
+}
+
+pub fn allowed_art(url: str, prefix: Option<str>) -> bool {
+    for i in 0..url.len() { if url.byte(i) <= ' ' || url.byte(i) > '~' || url.byte(i) == '\\' { return false } }
+    if prefix is .Some(base) && origin_of(base) is .Some(origin) && origin_of(url) == .Some(origin) { return true }
+    let .Some(host) = authority_of(url, "https://") else { return false }
+    !host.contains(":") && host.ends_with(ART_HOST)
+}
+
+priv fn ask(tally: Tally, url: str, move headers: Vec<api.Header>) -> api.Response needs { api.Http, api.Hooks, std.sys.Clock } fails { Trouble } {
+    if tally.is_cancelled() { fail .Other("cancelled") }
+    tally.requested.fetch_add(1, .SeqCst)
+    let request = api.Request { method: "GET", url: url.clone(), headers, body: [], limits: LIMITS }
+    let first = try api.Http.send(request)
+    match move first {
+        .Ok(response) => response,
+        .Err(.TooLarge) => fail over_limit(),
+        .Err(.Transport(why)) => {
+            let unpaid = match tally.limiter {
+                .Some(limiter) => limiter.spend(false).is_some(),
+                .None => false,
+            }
+            if unpaid { fail .Network(why) }
+            request.fresh = true
+            try { api.Http.send(request)? } catch {
+                api.HttpError.TooLarge => fail over_limit()
+                api.HttpError.Transport(again) => fail .Network(again)
+            }
+        }
+    }
+}
+
+priv fn over_limit() -> Trouble { .Network("the body is over $MAX_BODY bytes") }
+
+pub fn art_age(store: api.Store, url: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } { store.age(["art", url]) }
+
+pub fn cover(tally: Tally, url: str, px: u32) -> image.Image needs { api.Http, api.Hooks, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if tally.art is .Some(store) && store.get(["art", url]) is .Some(bytes) && (try decode(bytes, px)) is .Ok(kept) {
+        store.count_lookup(true)
+        return kept
+    }
+    if tally.art is .Some(store) { store.count_lookup(false) }
+    let got = ask(tally, url, [])?
+    if got.status >= 300 && got.status < 400 { fail .Other("redirected (HTTP ${got.status}); redirects are not followed") }
+    if got.status != 200 { fail .Refused { status: got.status, wait_s: api.retry_after(got.headers), why: "HTTP ${got.status}" } }
+    let found = decode(got.body, px)?
+    if tally.art is .Some(store) { store.put(["art", url], got.body, store.epoch()) }
+    found
+}
+
+priv fn decode(bytes: [u8], px: u32) -> image.Image fails { Trouble } {
+    let side = std.num.min(px, 4_096).to_u64() * 2
+    let caps = image.Caps { max_pixels: side * side }
+    let head = try { image.inspect(bytes, caps)? } catch { e => fail unreadable(e, side) }
+    if head.format != .Jpeg { fail .Other("not a JPEG") }
+    if head.w.to_u64() > side || head.h.to_u64() > side { fail unreadable(.PixelLimit { w: head.w, h: head.h }, side) }
+    try { image.jpeg_decode_with(bytes, caps, image.JpegOptions {})? } catch { e => fail unreadable(e, side) }
+}
+
+priv fn unreadable(e: image.Error, side: u64) -> Trouble {
+    match e {
+        .PixelLimit { w, h } => .Other("${w}x$h is over $side pixels a side"),
+        .Malformed => .Other("not a readable JPEG"),
+        .Unsupported => .Other("a JPEG of an unsupported kind"),
+    }
+}

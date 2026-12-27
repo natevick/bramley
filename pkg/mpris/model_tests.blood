@@ -1,0 +1,202 @@
+namespace mpris
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn playing() -> Shown {
+    Shown {
+        snapshot: player.Snapshot { item_id: .Some("6781024437"), title: .Some("Bohemian Rhapsody"), artist: .Some("Queen"), position: .Some(40.5), duration: .Some(354.0), state: .Playing, queue_position: .Some(0), queue_length: 2 }
+        album: .Some("A Night at the Opera")
+        volume: 0.5
+        signed_in: true
+    }
+}
+
+priv fn model(shown: Shown) -> Model {
+    let m = Model.new()
+    let _ = m.show(shown, 0)
+    m
+}
+
+priv fn asked(iface: str, member: str, signature: str, args: Vec<desk.BusValue>) -> desk.BusCall {
+    desk.BusCall { path: PATH.clone(), iface: iface.clone(), member: member.clone(), signature: signature.clone(), args: args.clone() }
+}
+
+priv fn press(m: Model, member: str) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    let given = m.answer(asked(PLAYER, member, "", []), 0, mut wishes)
+    assert given == .Done([])
+    wishes
+}
+
+priv fn send(m: Model, member: str, signature: str, args: Vec<desk.BusValue>) -> (desk.BusAnswer, Vec<Wish>) {
+    let wishes: Vec<Wish> = []
+    let given = m.answer(asked(PLAYER, member, signature, args), 0, mut wishes)
+    (given, wishes)
+}
+
+priv fn set(m: Model, name: str, value: desk.BusValue) -> (desk.BusAnswer, Vec<Wish>) {
+    let wishes: Vec<Wish> = []
+    let given = m.answer(asked(PROPERTIES, "Set", "ssv", [.Text(PLAYER.clone()), .Text(name.clone()), .Variant([value.clone()])]), 0, mut wishes)
+    (given, wishes)
+}
+
+priv fn get(m: Model, name: str, now: u64) -> desk.BusValue {
+    let wishes: Vec<Wish> = []
+    match m.answer(asked(PROPERTIES, "Get", "ss", [.Text(PLAYER.clone()), .Text(name.clone())]), now, mut wishes) {
+        .Done(values) if values.len() == 1 => if values[0] is .Variant(held) { held[0].clone() } else { .Unread },
+        _ => .Unread,
+    }
+}
+
+priv fn error_of(answer: desk.BusAnswer) -> str { if answer is .Refused(name, _) { name.replace("$ERRORS.", "") } else { "none" } }
+
+test "metadata carries only title, artist, album, length and a track id without an Apple id" {
+    let m = model(playing())
+    assert get(m, "Metadata", 0) == .Dict([
+        ("mpris:trackid", .Path("/bramley/track/1")),
+        ("mpris:length", .Whole(354_000_000)),
+        ("xesam:title", .Text("Bohemian Rhapsody")),
+        ("xesam:artist", .Texts(["Queen"])),
+        ("xesam:album", .Text("A Night at the Opera")),
+    ])
+    let whole = "${m.properties(0)}"
+    assert !whole.contains("6781024437") && !whole.contains("http") && !whole.contains("artUrl")
+}
+
+test "nothing is published while signed out, on previews or when switched off" {
+    let quiet = playing()
+    assert publishes(quiet, true) && !publishes(quiet, false)
+    quiet.signed_in = false
+    assert !publishes(quiet, true)
+    let preview = playing()
+    preview.snapshot.preview_only = true
+    let refused = playing()
+    refused.snapshot.error = .Some(.SignInNeeded("sign in"))
+    assert !publishes(preview, true) && !publishes(refused, true)
+}
+
+test "buttons become the player's actions and only when they mean something" {
+    let m = model(playing())
+    assert press(m, "PlayPause") == [.Do(.Pause)] && press(m, "Pause") == [.Do(.Pause)] && press(m, "Play") == []
+    assert press(m, "Next") == [.Do(.Next)] && press(m, "Previous") == [.Do(.Previous)] && press(m, "Stop") == [.Do(.Pause), .Do(.Seek(0.0))]
+    let paused = playing()
+    paused.snapshot.state = .Paused
+    let p = model(paused)
+    assert press(p, "PlayPause") == [.Do(.Play)] && press(p, "Play") == [.Do(.Play)] && press(p, "Pause") == []
+    let idle = model(Shown { signed_in: true })
+    for member in ["Play", "Pause", "Stop", "Next", "Previous"] { assert press(idle, member) == [] }
+    assert error_of(send(idle, "PlayPause", "", []).0) == "NotSupported"
+    let wishes: Vec<Wish> = []
+    assert m.answer(asked(ROOT, "Raise", "", []), 0, mut wishes) == .Done([]) && m.answer(asked(ROOT, "Quit", "", []), 0, mut wishes) == .Done([])
+    assert wishes == [.Raise]
+}
+
+test "seeking follows the specification" {
+    let m = model(playing())
+    let cases: Vec<(i64, Vec<Wish>)> = [
+        (10_000_000, [.Do(.Seek(50.5))]), (-10_000_000, [.Do(.Seek(30.5))]), (-60_000_000, [.Do(.Seek(0.0))]), (400_000_000, [.Do(.Next)]),
+        (std.i64.MAX, [.Do(.Next)]), (std.i64.MIN, [.Do(.Seek(0.0))]),
+    ]
+    for (by, want) in cases { assert send(m, "Seek", "x", [.Whole(by)]) == (.Done([]), want.clone()) }
+    let places: Vec<(str, i64, Vec<Wish>)> = [
+        ("/bramley/track/1", 60_000_000, [.Do(.Seek(60.0))]), ("/bramley/track/2", 60_000_000, []), ("/bramley/track/1", -1, []), ("/bramley/track/1", 354_000_001, []),
+    ]
+    for (track, at, want) in places { assert send(m, "SetPosition", "ox", [.Path(track.clone()), .Whole(at)]) == (.Done([]), want.clone()) }
+}
+
+test "properties set volume, shuffle and repeat and nothing else" {
+    let m = model(playing())
+    let good: Vec<(str, desk.BusValue, Vec<Wish>)> = [
+        ("Volume", .Real(0.25), [.Do(.Volume(0.25))]), ("Volume", .Real(7.0), [.Do(.Volume(1.0))]), ("Volume", .Real(-3.0), [.Do(.Volume(0.0))]),
+        ("Shuffle", .Flag(true), [.Do(.SetShuffle(true))]), ("LoopStatus", .Text("Track"), [.Do(.SetRepeat(.One))]),
+        ("LoopStatus", .Text("Playlist"), [.Do(.SetRepeat(.All))]), ("LoopStatus", .Text("None"), [.Do(.SetRepeat(.Off))]),
+        ("Rate", .Real(0.0), [.Do(.Pause)]), ("Rate", .Real(1.0), []),
+    ]
+    for (name, value, want) in good { assert set(m, name, value) == (.Done([]), want.clone()) }
+    let bad: Vec<(str, desk.BusValue, str)> = [
+        ("Volume", .Text("loud"), "InvalidArgs"), ("Volume", .Real(std.f64.NAN), "InvalidArgs"), ("Shuffle", .Whole(1), "InvalidArgs"), ("LoopStatus", .Text("Twice"), "InvalidArgs"),
+        ("LoopStatus", .Unread, "InvalidArgs"), ("Metadata", .Text("x"), "PropertyReadOnly"), ("Position", .Whole(1), "PropertyReadOnly"), ("Nope", .Text("x"), "UnknownProperty"),
+    ]
+    for (name, value, want) in bad {
+        let (given, wishes) = set(m, name, value)
+        assert error_of(given) == want && wishes == []
+    }
+}
+
+test "a D-Bus call with the wrong type, name or object is an error and presses nothing" {
+    let m = model(playing())
+    let bad: Vec<(desk.BusCall, str)> = [
+        (asked(PLAYER, "Seek", "s", [.Text("10")]), "InvalidArgs"),
+        (asked(PLAYER, "Seek", "", []), "InvalidArgs"),
+        (asked(PLAYER, "PlayPause", "x", [.Whole(1)]), "InvalidArgs"),
+        (asked(PLAYER, "SetPosition", "sx", [.Text("/bramley/track/1"), .Whole(1)]), "InvalidArgs"),
+        (asked(PLAYER, "OpenUri", "s", [.Text("https://example.com")]), "NotSupported"),
+        (asked(PLAYER, "Explode", "", []), "UnknownMethod"),
+        (asked("org.example.Nope", "Play", "", []), "UnknownInterface"),
+        (asked(PROPERTIES, "Get", "s", [.Text(PLAYER)]), "InvalidArgs"),
+        (asked(PROPERTIES, "Get", "ss", [.Text(PLAYER), .Text("Nope")]), "UnknownProperty"),
+        (asked(PROPERTIES, "Get", "ss", [.Text(PLAYER), .Unread]), "InvalidArgs"),
+        (asked(PROPERTIES, "GetAll", "s", [.Text("org.example.Nope")]), "UnknownInterface"),
+        (asked(PROPERTIES, "Set", "sss", [.Text(PLAYER), .Text("Volume"), .Text("1")]), "InvalidArgs"),
+        (desk.BusCall { path: "/nope", iface: PLAYER.clone(), member: "Pause", signature: "", args: [] }, "UnknownObject"),
+    ]
+    for (call, want) in bad {
+        let wishes: Vec<Wish> = []
+        assert error_of(m.answer(call, 0, mut wishes)) == want && wishes == []
+    }
+}
+
+test "a call without an interface finds its method" {
+    let m = model(playing())
+    let wishes: Vec<Wish> = []
+    assert m.answer(asked("", "Next", "", []), 0, mut wishes) == .Done([]) && wishes == [.Do(.Next)]
+}
+
+test "position runs with the clock while playing and stops at the end" {
+    let m = model(playing())
+    assert get(m, "Position", 2 * SECOND) == .Whole(42_500_000) && get(m, "Position", 9_000 * SECOND) == .Whole(354_000_000)
+    let paused = playing()
+    paused.snapshot.state = .Paused
+    assert get(model(paused), "Position", 2 * SECOND) == .Whole(40_500_000)
+    for odd in [std.f64.NAN, std.f64.INFINITY, -5.0, 1e300] {
+        let shown = playing()
+        shown.snapshot.position = .Some(odd)
+        shown.snapshot.duration = .Some(odd)
+        assert get(model(shown), "Position", 0) is .Whole(_)
+    }
+}
+
+test "only what changed is announced, and position never is" {
+    let m = Model.new()
+    assert !m.show(playing(), 0).changed.is_empty()
+    let later = playing()
+    later.snapshot.position = .Some(41.5)
+    assert m.show(later, SECOND) == News {}
+    let paused = later
+    paused.snapshot.state = .Paused
+    paused.snapshot.position = .Some(42.0)
+    assert m.show(paused, SECOND + SECOND / 2) == News { changed: [("PlaybackStatus", .Text("Paused"))] }
+    paused.volume = 0.75
+    paused.snapshot.shuffle = true
+    paused.snapshot.repeat = .All
+    assert m.show(paused, 2 * SECOND) == News { changed: [("LoopStatus", .Text("Playlist")), ("Shuffle", .Flag(true)), ("Volume", .Real(0.75))] }
+}
+
+test "a jump is announced once and a new song gets a new track id" {
+    let m = model(playing())
+    let jumped = playing()
+    jumped.snapshot.position = .Some(120.0)
+    assert m.show(jumped, SECOND) == News { seeked: .Some(120_000_000) }
+    assert m.show(jumped, SECOND) == News {}
+    let next = playing()
+    next.snapshot.item_id = .Some("2")
+    next.snapshot.position = .Some(0.0)
+    let news = m.show(next, 2 * SECOND)
+    assert news.seeked == .None && news.changed.len() == 1 && "${news.changed}".contains("/bramley/track/2")
+}
+
+test "names with a NUL byte still make a readable value" {
+    let odd = playing()
+    odd.snapshot.title = .Some("a\0b")
+    assert "${get(model(odd), "Metadata", 0)}".contains("a\u{fffd}b")
+}

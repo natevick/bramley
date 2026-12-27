@@ -1,0 +1,15 @@
+namespace core
+
+pub shareable service Gallery { fn seen() -> Vec<str> }
+
+pub layer Gallery.Open: Gallery, api.Http, api.Hooks {
+    let urls: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } {
+        if !request.headers.is_empty() { fail .Transport("a cover request carried headers") }
+        Shared.with_mutex(urls, { all => all.push(request.url.clone()) })
+        if request.url.contains("i.9/") { return api.Response { status: 404, headers: [], body: [] } }
+        api.Response { status: 200, headers: [], body: image.jpeg_encode(image.Image { w: 40, h: 40, pixels: [200u8 for _ in 0..6_400] }, 80) ?? [] }
+    }
+    fn tokens() -> api.Tokens fails { api.NoTokens } { fail api.NoTokens { why: "covers need no token" } }
+    fn seen() -> Vec<str> { Shared.with_mutex(urls, { all => all.clone() }) }
+}

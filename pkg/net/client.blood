@@ -1,0 +1,575 @@
+namespace net
+
+pub shareable extern service Curl {
+    priv fn pool_new(idle: i64) -> Option<std.ffi.MutPtr<u8>> = "bnet_pool_new"
+    priv fn pool_free(p: std.ffi.MutPtr<u8>) = "bnet_pool_free"
+    priv fn pool_step(p: std.ffi.MutPtr<u8>) -> i32 = "bnet_pool_step"
+    priv fn pool_wait(p: std.ffi.MutPtr<u8>, bell: i32, ms: i32) -> i32 = "bnet_pool_wait"
+    priv fn pool_done(p: std.ffi.MutPtr<u8>, mut rc: i32) -> u64 = "bnet_pool_done"
+    priv fn easy_new(state: u64) -> Option<std.ffi.MutPtr<u8>> = "bnet_easy_new"
+    priv fn easy_free(e: std.ffi.MutPtr<u8>) = "bnet_easy_free"
+    priv fn easy_text(e: std.ffi.MutPtr<u8>, option: i32, v: std.ffi.CStr) -> i32 = "bnet_easy_text"
+    priv fn easy_share_trust(e: std.ffi.MutPtr<u8>) -> i32 = "bnet_easy_share_trust"
+    priv fn shares_trust() -> i32 = "bnet_shares_trust"
+    priv fn easy_long(e: std.ffi.MutPtr<u8>, option: i32, v: i64) -> i32 = "bnet_easy_long"
+    priv fn easy_body(e: std.ffi.MutPtr<u8>, body: [u8]) -> i32 = "bnet_easy_body"
+    priv fn easy_header(e: std.ffi.MutPtr<u8>, line: std.ffi.CStr) -> i32 = "bnet_easy_header"
+    priv fn easy_start(e: std.ffi.MutPtr<u8>, p: std.ffi.MutPtr<u8>) -> i32 = "bnet_easy_start"
+    priv fn easy_stop(e: std.ffi.MutPtr<u8>, p: std.ffi.MutPtr<u8>) -> i32 = "bnet_easy_stop"
+    priv fn easy_bytes_sent(e: std.ffi.MutPtr<u8>) -> i64 = "bnet_easy_bytes_sent"
+    priv fn error(rc: i32) -> std.ffi.CStr = "bnet_error"
+    priv fn bell_new() -> i32 = "bnet_bell_new"
+    priv fn bell_ring(bell: i32) = "bnet_bell_ring"
+    priv fn bell_answer(bell: i32) = "bnet_bell_answer"
+    priv fn bell_wait(bell: i32, ms: i32) = "bnet_bell_wait"
+    priv fn bell_close(bell: i32) = "bnet_bell_close"
+    priv fn thread_start(mut thread: u64, run: std.ffi.CFn<fn(u64) -> u64>, state: u64) -> i32 = "bnet_thread_start"
+    priv fn thread_join(thread: u64) = "bnet_thread_join"
+    @c_symbol("bnet_line_thread") priv fn line_body() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+priv const OPT_NOBODY: i32 = 44
+priv const OPT_SSL_VERIFYPEER: i32 = 64
+priv const OPT_FRESH_CONNECT: i32 = 74
+priv const OPT_FORBID_REUSE: i32 = 75
+priv const OPT_SSL_VERIFYHOST: i32 = 81
+priv const OPT_HTTP_VERSION: i32 = 84
+priv const OPT_NOSIGNAL: i32 = 99
+priv const OPT_TIMEOUT_MS: i32 = 155
+priv const OPT_CONNECTTIMEOUT_MS: i32 = 156
+priv const OPT_SUPPRESS_CONNECT_HEADERS: i32 = 265
+priv const OPT_MAXAGE_CONN: i32 = 288
+priv const OPT_QUICK_EXIT: i32 = 322
+priv const OPT_URL: i32 = 10002
+priv const OPT_USERAGENT: i32 = 10018
+priv const OPT_CUSTOMREQUEST: i32 = 10036
+priv const OPT_CAINFO: i32 = 10065
+priv const OPT_ACCEPT_ENCODING: i32 = 10102
+priv const OPT_PROTOCOLS_STR: i32 = 10318
+priv const HTTP_1_1: i64 = 2
+
+priv const MS: u64 = 1_000_000
+priv const MIN_TIMEOUT_MS: u64 = 1000
+priv const REPLY_TIMEOUT_MS: u64 = 10_000
+priv const MAX_REDIRECTS: u64 = 10
+priv const MAX_IDLE_CONNECTIONS: i64 = 10
+priv const MAX_IDLE_SECONDS: i64 = 15
+priv const MAX_HEAD_BYTES: u64 = 65_536
+priv const MAX_WAIT_MS: u64 = 20
+priv const NO_BELL: i32 = -1
+priv const FOREVER: i32 = -1
+
+@derive(Copy)
+pub struct Options {
+    pub https_only: bool = false
+    pub max_body_bytes: u64 = 268_435_456
+}
+
+priv struct Inbound {
+    status: u64
+    headers: Vec<Header>
+    head_bytes: u64
+    head_done: bool
+    body: Vec<u8>
+    max_body: u64
+    over: Option<str>
+    too_large: bool = false
+    sends: u64
+    resend: bool
+}
+
+@derive(Copy)
+priv struct Pool { id: u64, raw: std.ffi.MutPtr<u8>, active: u64 = 0, retired: bool = false }
+
+@derive(Copy)
+priv struct Wire { easy: std.ffi.MutPtr<u8>, pool: Pool, state: u64, sent: i64 = -1, quiet_since: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Role { Direct, Leader, Waiter }
+
+priv struct Call {
+    id: u64
+    request: Request
+    role: Role
+    unwanted: bool = false
+    give_up_at: u64
+    retried: bool = false
+    attempt_ends: u64 = 0
+    redirects: u64 = 0
+    method: str = ""
+    url: str = ""
+    headers: Vec<Header> = []
+    body: Option<Vec<u8>> = .None
+    wire: Option<Wire> = .None
+}
+
+pub linear struct Client {
+    priv options: Options
+    priv trusted_ca: Option<str>
+    priv pools: Vec<Pool>
+    priv calls: Vec<Call>
+    priv ready: Vec<Response>
+    priv cache: Cache
+    priv last_id: u64
+}
+
+@derive(Eq, Show)
+priv struct Broken { text: str, transport: bool = false, too_large: bool = false }
+
+@export("bnet_on_body")
+pub fn on_body(state: u64, bytes: [u8]) -> i32 {
+    let kept = std.hot.try_with_box_mut<Inbound, bool>(state) { mut b =>
+        if b.body.len() + bytes.len() > b.max_body {
+            b.over = .Some("the body is over ${b.max_body} bytes")
+            b.too_large = true
+        } else {
+            b.body.push_bytes(bytes)
+        }
+        b.over.is_none()
+    }
+    if kept ?? false { 0 } else { 1 }
+}
+
+@export("bnet_on_header")
+pub fn on_header(state: u64, bytes: [u8]) -> i32 {
+    let kept = std.hot.try_with_box_mut<Inbound, bool>(state) { mut b =>
+        read_head_line(mut b, bytes)
+        b.over.is_none()
+    }
+    if kept ?? false { 0 } else { 1 }
+}
+
+@export("bnet_on_request")
+pub fn on_request(state: u64) -> i32 {
+    let go = std.hot.try_with_box_mut<Inbound, bool>(state) { mut b =>
+        b.sends += 1
+        b.resend || b.sends == 1
+    }
+    if go ?? false { 0 } else { 1 }
+}
+
+priv fn read_head_line(mut b: Inbound, bytes: [u8]) {
+    let line = std.text.from_utf8_lossy(bytes).trim()
+    if line.starts_with("HTTP/") && (!b.head_done || b.status == 0) {
+        b.headers = []
+        b.status = status_of(line)
+        return
+    }
+    if b.head_done { return }
+    b.head_bytes += bytes.len()
+    if b.head_bytes > MAX_HEAD_BYTES {
+        b.over = .Some("the response headers are over $MAX_HEAD_BYTES bytes")
+        return
+    }
+    if line.is_empty() {
+        b.head_done = b.status >= 200 || b.status == 101
+        return
+    }
+    let colon = line.find(":") ?? 0
+    if colon == 0 { return }
+    let value = line[colon + 1..line.len()].trim()
+    b.headers.push(Header { name: std.text.ascii_lower_str(line[0..colon].trim()), value: if is_visible(std.bytes.of_str(value)) { value } else { "" } })
+}
+
+priv fn status_of(line: str) -> u64 {
+    let parts = line.split(" ")
+    if parts.len() < 2 { return 0 }
+    std.num.parse_u64(parts[1]) ?? 0
+}
+
+pub fn Client.new(options: Options) -> Client {
+    Client { options, trusted_ca: .None, pools: [], calls: [], ready: [], cache: Cache.new(), last_id: 0 }
+}
+
+pub fn Client.free(move c: Client) needs { Curl } {
+    while !c.calls.is_empty() { c.forget(c.calls.len() - 1) }
+    let Client { pools, .. } = move c
+    for p in pools { Curl.pool_free(p.raw) }
+}
+
+pub fn Client.in_flight(c: Client) -> u64 {
+    let n = c.ready.len()
+    for call in c.calls { if !call.unwanted { n += 1 } }
+    n
+}
+
+pub fn Client.send(mut c: Client, move r: Request) -> u64 needs { Curl, std.sys.Clock } {
+    c.last_id += 1
+    let id = c.last_id
+    c.start(id, move r)
+    id
+}
+
+fn Client.start(mut c: Client, id: u64, move r: Request) needs { Curl, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let role: Role = if !cacheable(r) { .Direct } else { .Waiter }
+    let give_up_at = now + clamped(r.timeout_ms) * MS
+    c.calls.push(Call { id, request: move r, role, give_up_at })
+    if role == .Direct { c.launch(c.calls.len() - 1, now) } else { c.admit(now) }
+}
+
+pub fn Client.abort(mut c: Client, id: u64) needs { Curl } {
+    for at in 0..c.ready.len() {
+        if c.ready[at].id == id {
+            let _ = c.ready.try_remove(at)
+            return
+        }
+    }
+    let .Some(at) = c.position(id) else { return }
+    if c.calls[at].role == .Leader && c.has_waiter(c.calls[at].request.url) {
+        c.calls[at].unwanted = true
+    } else {
+        c.forget(at)
+    }
+}
+
+pub fn Client.pump(mut c: Client) -> Vec<Response> needs { Curl, std.sys.Clock } {
+    for at in 0..c.pools.len() {
+        let raw = c.pools[at].raw
+        let _ = Curl.pool_step(raw)
+        let rc: i32 = 0
+        loop {
+            let state = Curl.pool_done(raw, mut rc)
+            if state == 0 { break }
+            c.landed(state, rc)
+        }
+    }
+    let now = std.sys.Clock.now()
+    c.expire_replies(now)
+    c.admit(now)
+    c.sweep_pools()
+    std.mem.take(mut c.ready)
+}
+
+pub fn Client.wait(c: Client, ms: u64) needs { Curl, std.sys.Clock } {
+    if !c.ready.is_empty() { return }
+    let capped = std.num.min(ms, MAX_WAIT_MS)
+    if c.pools.len() == 1 {
+        let _ = Curl.pool_wait(c.pools[0].raw, NO_BELL, capped.to_i32())
+    } else {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(capped, 2) * MS))
+    }
+}
+
+fn Client.wait_or_ring(c: Client, bell: i32) needs { Curl } {
+    if c.calls.is_empty() {
+        Curl.bell_wait(bell, FOREVER)
+    } else if c.pools.len() == 1 {
+        let _ = Curl.pool_wait(c.pools[0].raw, bell, MAX_WAIT_MS.to_i32())
+    } else {
+        Curl.bell_wait(bell, 2)
+    }
+}
+
+pub fn Client.perform(mut c: Client, move r: Request) -> Response needs { Curl, std.sys.Clock } {
+    let id = c.send(move r)
+    let others: Vec<Response> = []
+    loop {
+        let mine: Option<Response> = .None
+        for resp in move c.pump() {
+            if resp.id == id { mine = .Some(move resp) } else { others.push(move resp) }
+        }
+        if move mine is .Some(resp) {
+            c.ready.append_move(move others)
+            return resp
+        }
+        c.wait(MAX_WAIT_MS)
+    }
+}
+
+priv fn clamped(ms: u64) -> u64 { std.num.min(ms, 86_400_000) }
+
+priv fn Client.position(c: Client, id: u64) -> Option<u64> {
+    for at in 0..c.calls.len() { if c.calls[at].id == id { return .Some(at) } }
+    .None
+}
+
+priv fn Client.has_waiter(c: Client, url: str) -> bool {
+    for call in c.calls { if call.role == .Waiter && call.request.url == url { return true } }
+    false
+}
+
+priv fn Client.has_leader(c: Client, url: str) -> bool {
+    for call in c.calls { if call.role == .Leader && call.request.url == url { return true } }
+    false
+}
+
+priv fn Client.admit(mut c: Client, now: u64) needs { Curl, std.sys.Clock } {
+    let at: u64 = 0
+    while at < c.calls.len() {
+        if c.calls[at].role != .Waiter {
+            at += 1
+            continue
+        }
+        if c.cache.lookup(c.calls[at].request, now) is .Some(hit) {
+            let answer = hit.clone()
+            answer.id = c.calls[at].id
+            c.ready.push(move answer)
+            let _ = c.calls.try_remove(at)
+            continue
+        }
+        let id = c.calls[at].id
+        if !c.has_leader(c.calls[at].request.url) {
+            c.calls[at].role = .Leader
+            c.launch(at, now)
+        } else if now >= c.calls[at].give_up_at {
+            c.calls[at].role = .Direct
+            c.launch(at, now)
+        }
+        if at < c.calls.len() && c.calls[at].id == id { at += 1 }
+    }
+}
+
+priv fn Client.launch(mut c: Client, at: u64, now: u64) needs { Curl, std.sys.Clock } {
+    if problem(c.calls[at].request) is .Some(text) {
+        c.settle(at, Response.failed(c.calls[at].request.url, text))
+        return
+    }
+    let r = c.calls[at].request.clone()
+    let Request { method, url, headers, body, timeout_ms, .. } = move r
+    let kept: Vec<Header> = []
+    for h in move headers { if !forbidden_request_header(h.name, h.value) { kept.push(move h) } }
+    c.calls[at].method = move method
+    c.calls[at].url = without_fragment(url)
+    c.calls[at].headers = move kept
+    c.calls[at].body = move body
+    c.calls[at].redirects = 0
+    let shortest = if c.calls[at].request.direct.is_some() { 1 } else { MIN_TIMEOUT_MS }
+    c.calls[at].attempt_ends = now + std.num.max(clamped(timeout_ms), shortest) * MS
+    c.hop(at, now)
+}
+
+priv fn Client.hop(mut c: Client, at: u64, now: u64) needs { Curl, std.sys.Clock } {
+    let call = c.calls[at].clone()
+    let left_ms = if call.attempt_ends > now { (call.attempt_ends - now) / MS } else { 0 }
+    let max_body = match call.request.direct {
+        .Some(d) => d.max_body_bytes,
+        .None => c.options.max_body_bytes,
+    }
+    let state = std.hot.box_new<Inbound>(Inbound {
+        status: 0, headers: [], head_bytes: 0, head_done: false, body: [], max_body, over: .None,
+        sends: 0, resend: call.request.direct.is_none() && (call.request.method == "GET" || call.request.method == "HEAD"),
+    })
+    let started: Result<Wire, Broken> = try c.connect(state, call, std.num.max(left_ms, 1))
+    match started {
+        .Ok(wire) => { c.calls[at].wire = .Some(wire) }
+        .Err(e) => {
+            std.hot.box_drop<Inbound>(state)
+            c.settle(at, Response.failed(call.request.url, e.text))
+        }
+    }
+}
+
+priv fn Client.pool(mut c: Client) -> Pool needs { Curl } fails { Broken } {
+    if c.pools.is_empty() || c.pools[c.pools.len() - 1].retired {
+        let .Some(raw) = Curl.pool_new(MAX_IDLE_CONNECTIONS) else { fail Broken { text: "libcurl could not start" } }
+        c.last_id += 1
+        c.pools.push(Pool { id: c.last_id, raw })
+    }
+    let last = c.pools.len() - 1
+    c.pools[last].active += 1
+    c.pools[last]
+}
+
+priv fn Client.connect(mut c: Client, state: u64, call: Call, timeout_ms: u64) -> Wire needs { Curl } fails { Broken } {
+    let .Some(easy) = Curl.easy_new(state) else { fail Broken { text: "libcurl could not start" } }
+    errdefer Curl.easy_free(easy)
+    prepare(easy, call, c.options, c.trusted_ca, timeout_ms)?
+    let pool = c.pool()?
+    let rc = Curl.easy_start(easy, pool.raw)
+    if rc != 0 {
+        c.release_pool(pool)
+        fail Broken { text: "libcurl refused the transfer ($rc)" }
+    }
+    Wire { easy, pool, state }
+}
+
+priv fn prepare(easy: std.ffi.MutPtr<u8>, call: Call, options: Options, trusted_ca: Option<str>, timeout_ms: u64) needs { Curl } fails { Broken } {
+    let protocols = if options.https_only { c"https" } else { c"http,https" }
+    provide { std.mem.Arena } {
+        set(Curl.easy_text(easy, OPT_URL, c_text(call.url)?))?
+        set(Curl.easy_text(easy, OPT_PROTOCOLS_STR, protocols))?
+        set(Curl.easy_text(easy, OPT_USERAGENT, c_text(user_agent())?))?
+        set(Curl.easy_text(easy, OPT_ACCEPT_ENCODING, c"gzip"))?
+        set(Curl.easy_long(easy, OPT_SSL_VERIFYPEER, 1))?
+        set(Curl.easy_long(easy, OPT_SSL_VERIFYHOST, 2))?
+        if trusted_ca is .Some(path) {
+            set(Curl.easy_text(easy, OPT_CAINFO, c_text(path)?))?
+        } else {
+            set(Curl.easy_share_trust(easy))?
+        }
+        set(Curl.easy_long(easy, OPT_HTTP_VERSION, HTTP_1_1))?
+        set(Curl.easy_long(easy, OPT_NOSIGNAL, 1))?
+        set(Curl.easy_long(easy, OPT_QUICK_EXIT, 1))?
+        set(Curl.easy_long(easy, OPT_SUPPRESS_CONNECT_HEADERS, 1))?
+        set(Curl.easy_long(easy, OPT_MAXAGE_CONN, MAX_IDLE_SECONDS))?
+        set(Curl.easy_long(easy, OPT_TIMEOUT_MS, timeout_ms.to_i64()))?
+        if call.request.direct is .Some(d) { set(Curl.easy_long(easy, OPT_CONNECTTIMEOUT_MS, std.num.max(clamped(d.connect_ms), 1).to_i64()))? }
+        if call.retried {
+            set(Curl.easy_long(easy, OPT_FRESH_CONNECT, 1))?
+            set(Curl.easy_long(easy, OPT_FORBID_REUSE, 1))?
+        }
+        let uploads = call.method == "POST" || call.method == "PUT" || call.method == "PATCH"
+        if call.body.is_some() || uploads {
+            set(Curl.easy_body(easy, call.body ?? []))?
+            if field(call.headers, "content-type").is_none() { set(Curl.easy_header(easy, c"Content-Type:"))? }
+            set(Curl.easy_header(easy, c"Expect:"))?
+        }
+        if call.method == "HEAD" {
+            set(Curl.easy_long(easy, OPT_NOBODY, 1))?
+        } else {
+            set(Curl.easy_text(easy, OPT_CUSTOMREQUEST, c_text(call.method)?))?
+        }
+        for h in call.headers {
+            let line = if h.value.trim().is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" }
+            set(Curl.easy_header(easy, c_text(line)?))?
+        }
+    }
+}
+
+priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Broken } {
+    try { std.ffi.CStr.from_str(s)? } catch {
+        std.Malformed { .. } => fail Broken { text: "a request cannot hold a NUL byte" }
+    }
+}
+
+priv fn set(rc: i32) needs { Curl } fails { Broken } {
+    if rc != 0 { fail Broken { text: curl_error(rc) } }
+}
+
+priv fn curl_error(rc: i32) -> str needs { Curl } { "curl $rc: ${Curl.error(rc).to_str() ?? ""}" }
+
+priv fn Client.landed(mut c: Client, state: u64, rc: i32) needs { Curl, std.sys.Clock } {
+    for at in 0..c.calls.len() {
+        if c.calls[at].wire is .Some(w) && w.state == state {
+            let inbound = c.unplug(at)
+            c.finish(at, move inbound, rc)
+            return
+        }
+    }
+}
+
+priv fn Client.unplug(mut c: Client, at: u64) -> Option<Inbound> needs { Curl } {
+    let .Some(w) = c.calls[at].wire else { return .None }
+    c.calls[at].wire = .None
+    let _ = Curl.easy_stop(w.easy, w.pool.raw)
+    Curl.easy_free(w.easy)
+    c.release_pool(w.pool)
+    .Some(std.hot.box_into_inner<Inbound>(w.state))
+}
+
+priv fn Client.release_pool(mut c: Client, pool: Pool) {
+    for p in mut c.pools { if p.id == pool.id { p.active -= 1 } }
+}
+
+priv fn Client.finish(mut c: Client, at: u64, move landed: Option<Inbound>, rc: i32) needs { Curl, std.sys.Clock } {
+    let .Some(inbound) = move landed else { return }
+    if inbound.over is .Some(text) {
+        c.broke(at, Broken { text: text.clone(), too_large: inbound.too_large })
+    } else if rc != 0 {
+        c.broke(at, Broken { text: curl_error(rc), transport: true })
+    } else if inbound.status >= 300 && inbound.status < 400 && inbound.status != 304 && c.calls[at].request.direct.is_none() {
+        let next: Result<(), Broken> = try c.redirect(at, inbound)
+        match next {
+            .Ok(_) => c.hop(at, std.sys.Clock.now())
+            .Err(e) => c.broke(at, e.clone())
+        }
+    } else {
+        let decoded = c.calls[at].method != "HEAD" && field(inbound.headers, "content-encoding").is_some()
+        let Inbound { status, headers, body, .. } = move inbound
+        if decoded { headers.retain { h => h.name != "content-encoding" && h.name != "content-length" } }
+        c.settle(at, Response { status, status_text: reason(status), url: c.calls[at].url.clone(), headers: move headers, body: move body })
+    }
+}
+
+priv fn Client.redirect(mut c: Client, at: u64, inbound: Inbound) fails { Broken } {
+    if c.calls[at].redirects >= MAX_REDIRECTS { fail Broken { text: "too many redirects" } }
+    let location: Option<str> = .None
+    for h in inbound.headers { if h.name == "location" { location = .Some(h.value.clone()) } }
+    let .Some(to) = location else { fail Broken { text: "a redirect has no Location" } }
+    let (next, moved) = try {
+        let target = std.url.resolve(c.calls[at].url, to)?
+        (target.href(), target.origin() != std.url.parse(c.calls[at].url)?.origin())
+    } catch { std.Malformed { .. } => fail Broken { text: "a redirect has a bad Location" } }
+    let get_like = c.calls[at].method == "GET" || c.calls[at].method == "HEAD"
+    if inbound.status == 307 || inbound.status == 308 {
+        if !get_like && c.calls[at].method != "OPTIONS" { fail Broken { text: "a redirect asked to send the body again" } }
+    } else if !get_like {
+        c.calls[at].method = "GET"
+        c.calls[at].body = .None
+    }
+    c.calls[at].headers.retain { h =>
+        let name = std.text.ascii_lower_str(h.name)
+        name != "authorization" && !(moved && personal(name))
+    }
+    c.calls[at].url = without_fragment(next)
+    c.calls[at].redirects += 1
+}
+
+priv fn Client.broke(mut c: Client, at: u64, e: Broken) needs { Curl, std.sys.Clock } {
+    if e.transport {
+        for p in mut c.pools { p.retired = true }
+        let method = c.calls[at].request.method.clone()
+        if c.calls[at].request.direct.is_none() && !c.calls[at].retried && (method == "GET" || method == "HEAD") {
+            c.calls[at].retried = true
+            c.launch(at, std.sys.Clock.now())
+            return
+        }
+    }
+    c.settle(at, Response { too_large: e.too_large, ..Response.failed(c.calls[at].request.url, e.text) })
+}
+
+priv fn Client.settle(mut c: Client, at: u64, move resp: Response) needs { std.sys.Clock } {
+    let .Some(call) = c.calls.try_remove(at) else { return }
+    if call.role == .Leader { c.cache.store(call.request, resp, std.sys.Clock.now()) }
+    if call.unwanted { return }
+    resp.id = call.id
+    c.ready.push(move resp)
+}
+
+priv fn Client.forget(mut c: Client, at: u64) needs { Curl } {
+    let _ = c.unplug(at)
+    let _ = c.calls.try_remove(at)
+}
+
+priv fn Client.expire_replies(mut c: Client, now: u64) needs { Curl, std.sys.Clock } {
+    let late: Vec<u64> = []
+    for call in mut c.calls {
+        if call.wire is .Some(w) {
+            let (sends, answered) = std.hot.with_box<Inbound, (u64, bool)>(w.state) { b => (b.sends, b.head_done) }
+            if sends == 0 || answered { continue }
+            let sent = Curl.easy_bytes_sent(w.easy)
+            if sent != w.sent {
+                call.wire = .Some(Wire { sent, quiet_since: now, ..w })
+            } else if now - w.quiet_since >= reply_limit_ms(call.request) * MS {
+                late.push(w.state)
+            }
+        }
+    }
+    for state in late {
+        for at in 0..c.calls.len() {
+            if c.calls[at].wire is .Some(w) && w.state == state {
+                let _ = c.unplug(at)
+                c.broke(at, Broken { text: "no response in time", transport: true })
+                break
+            }
+        }
+    }
+}
+
+priv fn reply_limit_ms(r: Request) -> u64 {
+    if r.direct is .Some(d) { return clamped(d.reply_ms) }
+    std.num.min(std.num.max(clamped(r.timeout_ms), MIN_TIMEOUT_MS), REPLY_TIMEOUT_MS)
+}
+
+priv fn Client.sweep_pools(mut c: Client) needs { Curl } {
+    let kept: Vec<Pool> = []
+    for p in c.pools {
+        if p.retired && p.active == 0 { Curl.pool_free(p.raw) } else { kept.push(p) }
+    }
+    c.pools = move kept
+}
+
+priv fn without_fragment(url: str) -> str {
+    try { std.text.split_once(url, "#")?.before.clone() } catch { NotFound { .. } => url.clone() }
+}

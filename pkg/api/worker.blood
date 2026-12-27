@@ -1,0 +1,154 @@
+namespace api
+
+priv const MAX_PENDING: u64 = 8
+
+@derive(Eq)
+pub enum Call {
+    Storefront,
+    Search(str),
+    Album(str),
+    Playlist(str),
+    Library(Shelf),
+    PlaylistTracks(str),
+    AlbumTracks(str),
+    ArtistAlbums(str),
+    CatalogArtistAlbums(str),
+    RecentlyPlayed,
+    LibraryArtist(str),
+    Next(str),
+}
+
+@derive(Eq)
+pub enum Reply { Storefront(str), Search(SearchResults), Detail(Detail), Page(Page) }
+
+pub struct Job {
+    pub id: u64
+    pub call: Call
+    pub deadline: u64
+    pub supersedable: bool = false
+    pub revalidate: bool = false
+}
+
+pub struct Answer {
+    pub id: u64
+    pub refresh: bool
+    pub result: Result<Reply, Error>
+}
+
+pub fn Session.run(s: Session, call: Call) -> Reply needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    match call {
+        .Storefront => .Storefront(s.storefront()?),
+        .Search(term) => .Search(s.search(term)?),
+        .Album(id) => .Detail(s.album(id)?),
+        .Playlist(id) => .Detail(s.playlist(id)?),
+        .Library(shelf) => .Page(s.library(shelf)?),
+        .PlaylistTracks(id) => .Page(s.playlist_tracks(id)?),
+        .AlbumTracks(id) => .Page(s.album_tracks(id)?),
+        .ArtistAlbums(id) => .Page(s.artist_albums(id)?),
+        .CatalogArtistAlbums(id) => .Page(s.catalog_artist_albums(id)?),
+        .RecentlyPlayed => .Page(s.recently_played()?),
+        .LibraryArtist(id) => .Page(s.library_artist(id)?),
+        .Next(link) => .Page(s.next(link)?),
+    }
+}
+
+pub fn Client.run(c: Client, call: Call) -> Reply needs { Http, Hooks, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let s = c.session()?
+    try { s.run(call)? } catch {
+        Error.DeveloperToken => {
+            if !Hooks.renew(s.tokens.developer) { fail .DeveloperToken }
+            c.session()?.run(call)?
+        }
+        _ => ?
+    }
+}
+
+pub fn Client.stale(c: Client, call: Call) -> Option<Reply> needs { Http, Hooks, std.sys.Fs, std.sys.Clock } {
+    let .Ok(s) = (try c.session()) else { return .None }
+    if !s.cached() { return .None }
+    s.offline = true
+    let found = (try s.run(call)).ok()
+    if c.store is .Some(store) { store.count_lookup(found.is_some()) }
+    found
+}
+
+pub fn Client.revalidate(c: Client, call: Call, stale: Reply) -> Option<Result<Reply, Error>> needs { Http, Hooks, std.sys.Fs, std.sys.Clock } {
+    if c.store is .Some(store) { store.count_revalidation() }
+    let ran: Result<Reply, Error> = try c.run(call)
+    let matters = match ran {
+        .Ok(fresh) => fresh != stale,
+        .Err(e) => e is .SignInNeeded,
+    }
+    if matters { .Some(move ran) } else { .None }
+}
+
+priv struct Revalidation { id: u64, call: Call, stale: Reply, deadline: u64 }
+
+priv struct Backlog { queue: std.sync.Channel<Revalidation>, pending: Mutex<Vec<Call>> }
+
+priv fn submit(b: Backlog, move r: Revalidation) {
+    let call = r.call.clone()
+    let taken = b.pending.with { pending =>
+        let room = pending.len() < MAX_PENDING && !pending.contains(call)
+        if room { pending.push(call.clone()) }
+        room
+    }
+    if taken { let _ = b.queue.try_send(move r) }
+}
+
+pub fn serve(c: Client, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) needs { Http, Hooks, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let backlog = Backlog { queue: std.sync.Channel.new(0), pending: Mutex.new([]) }
+    scope {
+        let second = fork { revalidate_all(c, jobs, backlog, answers) }
+        answer_all(c, jobs, backlog, answers)
+        std.sync.Channel.close(backlog.queue)
+        std.tasks.Task.join_ok(move second)
+    }
+    let Backlog { queue, pending } = move backlog
+    std.sync.Channel.release(move queue)
+    let _ = Mutex.into_inner(move pending)
+}
+
+priv fn answer_all(c: Client, jobs: std.sync.Channel<Job>, backlog: Backlog, answers: std.sync.Channel<Answer>) needs { Http, Hooks, std.sys.Fs, std.sys.Clock } {
+    let queue: std.VecDeque<Job> = std.VecDeque.new()
+    loop {
+        if queue.len() == 0 {
+            let .Ok(job) = (try jobs.recv()) else { return }
+            queue.push_back(move job)
+        }
+        while jobs.try_recv() is .Ok(job) { queue.push_back(job) }
+        let .Some(job) = queue.pop_front() else { continue }
+        let Job { id, call, deadline, supersedable, revalidate } = move job
+        if supersedable && has_newer_search(queue) {
+            answer(answers, id, false, .Err(.Superseded))
+            continue
+        }
+        if std.sys.Clock.now() >= deadline { continue }
+        if revalidate && c.stale(call) is .Some(stale) {
+            answer(answers, id, false, .Ok(stale.clone()))
+            submit(backlog, Revalidation { id, call, stale: stale.clone(), deadline })
+            continue
+        }
+        answer(answers, id, false, try c.run(call))
+    }
+}
+
+priv fn has_newer_search(queue: std.VecDeque<Job>) -> bool {
+    for i in 0..queue.len() {
+        if queue.get(i) is .Some(job) && job.supersedable { return true }
+    }
+    false
+}
+
+priv fn revalidate_all(c: Client, jobs: std.sync.Channel<Job>, backlog: Backlog, answers: std.sync.Channel<Answer>) needs { Http, Hooks, std.sys.Fs, std.sys.Clock } {
+    while (try backlog.queue.recv()) is .Ok(r) {
+        if std.sys.Clock.now() < r.deadline && !jobs.is_closed() {
+            if c.revalidate(r.call, r.stale) is .Some(result) { answer(answers, r.id, true, result.clone()) }
+        }
+        backlog.pending.with { pending => pending.retain({ call => call != r.call }) }
+    }
+}
+
+priv fn answer(answers: std.sync.Channel<Answer>, id: u64, refresh: bool, move result: Result<Reply, Error>) {
+    let _ = answers.send(Answer { id, refresh, result })
+}

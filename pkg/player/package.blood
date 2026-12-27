@@ -1,0 +1,29 @@
+Package {
+    name: "player"
+    entry: "player.gate.main"
+    deps: [
+        Dep { name: "api", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "desk", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "drm", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "engine", caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "js", caps: [.Clock, .Env, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "net", caps: [.Clock], allow_ffi: true }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["bplayer_*", "bramley_mk_*"]
+        linux: Link {
+            c_sources: ["c/player.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall", "-D_GNU_SOURCE"]
+            libs: ["pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/player_mac.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall"]
+            lib_dirs: ["swift/lib"]
+            libs: ["bramley_musickit"]
+            frameworks: ["Foundation", "MusicKit"]
+        }
+    }
+}

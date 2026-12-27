@@ -1,0 +1,98 @@
+namespace desk
+
+pub const NOT_AUTHORIZED: str = "Apple Music access is not authorized for Bramley"
+pub const ACCESS_DENIED: str = "Apple Music access is denied for Bramley; allow it in System Settings > Privacy & Security > Media & Apple Music"
+pub const ACCESS_RESTRICTED: str = "Apple Music access is restricted on this Mac"
+pub const PRIVACY_UNREAD: str = "Apple needs you to accept its Music privacy notice; open the Music app once, then sign in to Bramley again"
+pub const MUSIC_SIGNED_OUT: str = "No Apple Music account on this Mac; sign in in the Music app, then sign in to Bramley again"
+pub const ACCESS_UNANSWERED: str = "Apple Music did not answer Bramley's sign-in request"
+pub const STATUS_UNKNOWN: str = "macOS did not report Bramley's Apple Music access"
+pub const TOKENS_REFUSED: str = "Apple Music did not give Bramley its tokens"
+pub const HELD_BY_MACOS: str = "macOS holds the Apple Music sign-in"
+
+priv const HELD_NS: u64 = 3_600_000_000_000
+priv const RENEW_NS: u64 = 60_000_000_000
+priv const ALLOWED: str = "authorized"
+
+pub struct Pair { pub developer: std.Redacted<str>, pub user: std.Redacted<str> }
+
+pub fn Pair.again(p: Pair) -> Pair { Pair { developer: token_again(p.developer), user: token_again(p.user) } }
+
+priv fn token_again(token: std.Redacted<str>) -> std.Redacted<str> { std.Redacted.new<str>(token.expose().to_owned()) }
+
+@derive(Eq, Show)
+pub enum NativeError { Absent, NotAuthorized, StatusUnknown, Refused(str) }
+
+pub shareable service Native {
+    fn access(ask: bool) -> Option<str>
+    fn issue(fresh: bool) -> Result<Pair, str>
+}
+
+priv struct Kept { pair: Option<Pair> = .None, at: u64 = 0, renewed: Option<u64> = .None }
+
+priv fn Kept.again(h: Kept) -> Option<Pair> { if h.pair is .Some(p) { .Some(p.again()) } else { .None } }
+
+priv fn allowed() -> bool needs { Native } fails { NativeError } {
+    let .Some(status) = Native.access(false) else { fail .StatusUnknown }
+    status == ALLOWED
+}
+
+priv fn plain(why: str) -> str {
+    if why.contains("privacyAcknowledgementRequired") { return PRIVACY_UNREAD.clone() }
+    if why.contains("userNotSignedIn") { return MUSIC_SIGNED_OUT.clone() }
+    why.clone()
+}
+priv fn pair_now(held: Shared<Mutex<Kept>>, fresh: bool) -> Pair needs { Native, std.sys.Clock } fails { NativeError } {
+    if !allowed()? { fail .NotAuthorized }
+    let now = std.sys.Clock.now()
+    let kept: Option<Pair> = Shared.with_mutex(held, { h => if !fresh && std.u64.saturating_sub(now, h.at) < HELD_NS { h.again() } else { .None } })
+    if kept is .Some(pair) { return pair.again() }
+    match Native.issue(fresh) {
+        .Ok(pair) => {
+            Shared.with_mutex(held, { h =>
+                h.pair = .Some(pair.again())
+                h.at = std.sys.Clock.now()
+            })
+            pair.again()
+        }
+        .Err(why) => fail .Refused(plain(why))
+    }
+}
+
+pub layer Keyring.Native: Keyring needs { Native, std.sys.Clock } {
+    let held: Shared<Mutex<Kept>> = Shared.new_mutex<Kept>(Kept {})
+    fn open() -> Option<bool> { .Some(true) }
+    fn read(_service_name: str) -> Option<std.Redacted<str>> fails { KeyringError } { fail .Refused }
+    fn write(_service_name: str, _secret: std.Redacted<str>) fails { KeyringError } { fail .Refused }
+    fn delete(_service_name: str) fails { KeyringError } { fail .Refused }
+    fn locked() -> bool { false }
+    fn authorized() -> bool fails { NativeError } { allowed()? }
+    fn consent() -> Option<str> {
+        let status = Native.access(true)
+        Shared.with_mutex(held, { h => h.pair = .None })
+        match status ?? "" {
+            "authorized" => .None
+            "denied" => .Some(ACCESS_DENIED)
+            "restricted" => .Some(ACCESS_RESTRICTED)
+            _ => .Some(ACCESS_UNANSWERED)
+        }
+    }
+    fn pair(fresh: bool) -> Pair fails { NativeError } { pair_now(held, fresh)? }
+    fn renew_pair(rejected: str) -> bool {
+        let now = std.sys.Clock.now()
+        let settled: Option<bool> = Shared.with_mutex(held, { h =>
+            let newer = if h.pair is .Some(p) { !p.developer.eq_str(rejected) } else { false }
+            let recent = if h.renewed is .Some(at) { std.u64.saturating_sub(now, at) < RENEW_NS } else { false }
+            if newer || recent { Option<bool>.Some(newer) } else {
+                h.renewed = .Some(now)
+                Option<bool>.None
+            }
+        })
+        if settled is .Some(newer) { return newer }
+        match (try pair_now(held, true)) {
+            .Ok(p) => !p.developer.eq_str(rejected)
+            .Err(_) => false
+        }
+    }
+    fn forget() { Shared.with_mutex(held, { h => h.pair = .None }) }
+}

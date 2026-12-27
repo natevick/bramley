@@ -1,0 +1,545 @@
+namespace core
+
+priv struct Shelf { l: Library, ids: Ids = Ids {} }
+
+priv fn empty() -> Shelf { Shelf { l: Library.new(.Some(LOCAL)) } }
+
+priv fn song(n: u64) -> api.Item { api.Item { name: .Some("Secret Song $n"), artist: .Some("Secret Artist"), artwork: .None, ..thing("i.$n", .LibrarySongs) } }
+
+priv fn rows(from: u64, end: u64) -> Vec<api.Item> { [song(n) for n in from..end] }
+
+priv fn page(from: u64, end: u64, next: Option<str>) -> Result<api.Reply, api.Error> {
+    .Ok(.Page(api.Page { items: rows(from, end), next: next.clone(), total: .Some(250) }))
+}
+
+priv fn named(ids: [str], next: Option<str>) -> Result<api.Reply, api.Error> {
+    .Ok(.Page(api.Page { items: [api.Item { id: id.clone(), ..song(0) } for id in ids], next: next.clone(), total: .Some(1) }))
+}
+
+priv fn names_from(from: u64, end: u64) -> Vec<str> { ["i.$n" for n in from..end] }
+
+priv fn Shelf.draw(mut s: Shelf, route: desk.Route, shown: u64) {
+    s.l.open(route)
+    for list in lists_of(route) {
+        let loaded = s.l.items(list).len()
+        s.l.drew(list, 0, std.num.min(shown, loaded))
+    }
+}
+
+priv fn Shelf.sent(mut s: Shelf, now: u64) -> Vec<api.Job> { s.l.tick(now, true, mut s.ids) }
+
+priv fn Shelf.calls(mut s: Shelf, now: u64) -> Vec<api.Call> { [j.call.clone() for j in s.sent(now)] }
+
+priv fn Shelf.answer(mut s: Shelf, now: u64, move result: Result<api.Reply, api.Error>) -> api.Call needs { std.test.Asserts } fails { NotFound } {
+    let jobs = s.sent(now)
+    if jobs.len() != 1 {
+        std.test.fail_msg("${jobs.len()} pages in flight, not one")
+        fail NotFound {}
+    }
+    let job = jobs[0]
+    let _ = s.l.receive(reply_to(job.id, result), now)
+    job.call.clone()
+}
+
+priv fn Shelf.refused_thrice(mut s: Shelf, route: desk.Route, from: u64) needs { std.test.Asserts } fails { NotFound } {
+    for n in 1u64..4 {
+        let _ = s.answer(from + LIBRARY_RETRY_NS * n, .Err(.SignInNeeded))?
+        s.draw(route, 13)
+    }
+}
+
+test "songs page in as the list nears its end, and 250 items give 250 rows" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let first = s.sent(0)
+    assert first.len() == 1 && first[0].call == .Library(.Songs) && first[0].revalidate
+    s.draw(.Songs, 13)
+    assert s.l.receive(reply_to(first[0].id, page(0, 100, .Some("/v1/me/library/songs?offset=100"))), 1)
+    assert s.calls(1).is_empty()
+    s.draw(.Songs, 13)
+    assert s.calls(1).is_empty()
+    s.draw(.Songs, 127)
+    let sent = s.sent(1)
+    assert [j.call.clone() for j in sent] == [api.Call.Next("/v1/me/library/songs?offset=100")]
+    s.draw(.Songs, 127)
+    assert s.calls(1).is_empty()
+    let second = page(100, 200, .Some("/v1/me/library/songs?offset=200"))
+    let late = 1 + LIBRARY_DEADLINE_NS
+    let _ = s.answer(late, second.clone())?
+    assert !s.l.receive(reply_to(sent[0].id, second), late) && s.l.items(.Songs).len() == 200
+    s.draw(.Songs, 250)
+    let _ = s.answer(late, page(200, 250, .None))?
+    s.draw(.Songs, 400)
+    assert s.calls(late).is_empty()
+    let status = s.l.status()
+    assert status.songs.loaded == 250 && status.songs.total == .Some(250) && status.shown_to == 250
+}
+
+test "an error waits the retry, and a 403 stops paging until signed out" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let _ = s.answer(0, .Err(.Network("down")))?
+    s.draw(.Songs, 13)
+    assert s.calls(1).is_empty() && s.l.status().songs.failed
+    s.refused_thrice(.Songs, 0)?
+    assert s.l.denied && s.calls(LIBRARY_RETRY_NS * 9).is_empty()
+    assert s.l.tick(0, false, mut s.ids).is_empty() && !s.l.denied
+}
+
+test "a library 403 that clears on retry is not a sign-out" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    for n in 1u64..3 {
+        let _ = s.answer(LIBRARY_RETRY_NS * n, .Err(.SignInNeeded))?
+        s.draw(.Songs, 13)
+        assert !s.l.denied
+    }
+    let _ = s.answer(LIBRARY_RETRY_NS * 3, page(0, 10, .None))?
+    assert !s.l.denied && s.l.items(.Songs).len() == 10
+}
+
+test "opening another playlist starts its tracks afresh" {
+    let s = empty()
+    s.draw(.Playlist("p.A"), 13)
+    let first = s.sent(0)
+    assert s.l.receive(reply_to(first[0].id, page(0, 100, .Some("/v1/me/library/playlists/p.A/tracks?offset=100"))), 0)
+    s.draw(.Playlist("p.B"), 13)
+    assert s.l.items(.Tracks).is_empty() && s.calls(0) == [.PlaylistTracks("p.B")]
+    assert !s.l.receive(fresh_for(first[0].id, page(0, 100, .None)), 0) && s.l.items(.Tracks).is_empty()
+}
+
+test "opening a library album reads its tracks from the library" {
+    let s = empty()
+    s.draw(.Album("l.A"), 13)
+    assert s.calls(0) == [.AlbumTracks("l.A")]
+}
+
+test "clicking a track plays the playlist from that track" {
+    let s = empty()
+    s.draw(.Playlist("p.LIST"), 13)
+    let _ = s.answer(0, page(0, 10, .None))?
+    assert s.l.click(.Tracks, 3) == .Some(.Play(.PlayIn(.Songs(names_from(3, 10)), 0)))
+    assert s.l.click(.Tracks, 10).is_none()
+}
+
+test "an artist reads its albums, then each album's tracks in turn, and starts afresh per artist" {
+    let s = empty()
+    let next = "/v1/me/library/artists?offset=100"
+    s.draw(.Artists, 13)
+    assert s.answer(0, page(0, 100, .Some(next.clone())))? == .Library(.Artists)
+    s.draw(.Artists, 127)
+    assert s.answer(0, page(100, 137, .None))? == .Next(next) && s.l.status().artists.loaded == 137
+    let route: desk.Route = .Artist("i.136")
+    let tracks = "/v1/me/library/albums/l.0/tracks?offset=100"
+    let albums = "/v1/me/library/artists/i.136/albums?offset=1"
+    s.draw(route, 127)
+    assert s.answer(0, named(["l.0"], .Some(albums.clone())))? == .ArtistAlbums("i.136")
+    s.draw(route, 127)
+    assert s.answer(0, named(["l.1"], .None))? == .Next(albums)
+    s.draw(route, 127)
+    assert s.answer(0, page(0, 100, .Some(tracks.clone())))? == .AlbumTracks("l.0")
+    s.draw(route, 127)
+    assert s.answer(0, page(100, 120, .None))? == .Next(tracks)
+    s.draw(route, 127)
+    assert s.answer(0, page(120, 130, .None))? == .AlbumTracks("l.1")
+    s.draw(route, 13)
+    assert s.calls(0).is_empty()
+    let status = s.l.status()
+    assert status.artist_songs.loaded == 130 && !status.artist_songs.more && s.l.heading() == .Some("Secret Song 136")
+    s.draw(.Artist("r.B"), 13)
+    assert s.l.items(.ArtistSongs).is_empty() && s.l.heading().is_none()
+    let sent = s.sent(0)
+    assert [j.call.clone() for j in sent] == [api.Call.ArtistAlbums("r.B"), .LibraryArtist("r.B")]
+    assert s.l.receive(reply_to(sent[1].id, named(["r.B"], .None)), 0) && s.l.heading() == .Some("Secret Song 0")
+}
+
+test "an artist opens its view, and its songs and albums play in context" {
+    let s = empty()
+    s.draw(.Artists, 13)
+    let _ = s.answer(0, page(0, 5, .None))?
+    assert s.l.click(.Artists, 2) == .Some(.Open(.Artist("i.2")))
+    s.draw(.Artist("i.2"), 13)
+    let _ = s.answer(0, page(8, 9, .None))?
+    s.draw(.Artist("i.2"), 13)
+    let _ = s.answer(0, page(0, 10, .None))?
+    assert s.l.click(.ArtistAlbums, 0) == .Some(.Play(.PlayIn(.Album("i.8"), 0)))
+    assert s.l.click(.ArtistSongs, 4) == .Some(.Play(.PlayIn(.Songs(names_from(4, 10)), 0)))
+    s.l.started(1)
+    s.draw(.Artist("r.OTHER"), 13)
+    s.l.lists[List.ArtistSongs.at()].items = rows(0, 20)
+    assert s.l.top_up(playing(0, 6, 4, 10), LIVE, 0).is_none()
+    assert s.l.top_up(playing(0, 6, 4, 10), LIVE, 0).is_none() && s.l.follow.is_none()
+}
+
+test "signing out clears the artists, and a 403 on an artist asks for sign-in" {
+    let s = empty()
+    s.draw(.Artists, 13)
+    let _ = s.answer(0, page(0, 5, .None))?
+    let route: desk.Route = .Artist("i.0")
+    s.draw(route, 13)
+    let _ = s.answer(0, named(["l.0"], .None))?
+    s.draw(route, 13)
+    let _ = s.answer(0, page(0, 10, .None))?
+    let status = std.json.encode(s.l.status())
+    assert !status.contains("Secret") && !status.contains("l.0")
+    assert s.l.tick(0, false, mut s.ids).is_empty()
+    for list in [List.Artists, .ArtistAlbums, .ArtistSongs] { assert s.l.items(list).is_empty() }
+    s.draw(.Songs, 13)
+    s.refused_thrice(.Songs, 0)?
+    assert s.l.denied && s.calls(LIBRARY_RETRY_NS * 9).is_empty()
+}
+
+test "a failing albums call is not retried once the artist view is left" {
+    let s = empty()
+    s.l.lists[List.Artists.at()].items = rows(0, 5)
+    s.draw(.Artist("i.0"), 13)
+    let sent: u64 = 0
+    for n in 0u64..30 {
+        for job in s.sent(n * (LIBRARY_RETRY_NS + 5)) {
+            sent += 1
+            assert job.call == .ArtistAlbums("i.0")
+            assert s.l.receive(reply_to(job.id, .Err(.Http { status: 500, why: "x" })), n * (LIBRARY_RETRY_NS + 5))
+        }
+    }
+    assert sent == 1
+}
+
+test "an unreadable album is skipped and counted, while a network error is retried" {
+    let s = empty()
+    s.l.lists[List.Artists.at()].items = rows(0, 5)
+    let route: desk.Route = .Artist("i.0")
+    s.draw(route, 13)
+    let _ = s.answer(0, named(["l.0", "l.1", "l.2"], .None))?
+    s.draw(route, 13)
+    assert s.answer(0, .Err(.Http { status: 404, why: "Resource Not Found" }))? == .AlbumTracks("l.0")
+    s.draw(route, 13)
+    assert s.answer(0, .Err(.Network("down")))? == .AlbumTracks("l.1")
+    s.draw(route, 13)
+    assert s.calls(1).is_empty()
+    assert s.answer(LIBRARY_RETRY_NS, page(0, 3, .None))? == .AlbumTracks("l.1")
+    s.draw(route, 13)
+    assert s.answer(LIBRARY_RETRY_NS, .Err(.Decode("bad")))? == .AlbumTracks("l.2")
+    let songs = s.l.status().artist_songs
+    assert songs.loaded == 3 && songs.skipped == 2 && !songs.more
+    assert s.l.skipped_notice() == .Some("2 albums couldn't be read.")
+}
+
+test "a drawn want asks for a turn, and each pending page names its deadline" {
+    let s = empty()
+    assert !s.l.queued(0, true) && s.l.next_due().is_none()
+    s.draw(.Songs, 13)
+    assert s.l.queued(0, true) && !s.l.queued(0, false)
+    let sent = s.sent(0)
+    assert !s.l.queued(0, true) && s.l.next_due() == .Some(LIBRARY_DEADLINE_NS)
+    assert s.l.receive(reply_to(sent[0].id, .Err(.Network("down"))), 7)
+    assert s.l.next_due() == .Some(7 + LIBRARY_RETRY_NS)
+    s.draw(.Songs, 13)
+    assert !s.l.queued(8, true) && s.l.queued(7 + LIBRARY_RETRY_NS, true)
+}
+
+test "a rate limit waits its retry-after but never less than the retry" {
+    for (after_s, wait) in [(60u64, 60_000 * MS), (1, LIBRARY_RETRY_NS), (std.u64.MAX, std.u64.MAX)] {
+        let s = empty()
+        s.draw(.Songs, 13)
+        let _ = s.answer(0, .Err(.RateLimited(after_s)))?
+        s.draw(.Songs, 13)
+        assert s.calls(wait - 1).is_empty() && s.calls(wait).len() == 1
+    }
+}
+
+test "rows built counts both artist views in one turn" {
+    let s = empty()
+    let route: desk.Route = .Artist("i.0")
+    s.draw(route, 0)
+    s.l.lists[List.ArtistAlbums.at()].items = rows(100, 110)
+    s.l.lists[List.ArtistSongs.at()].items = rows(0, 60)
+    s.draw(route, 13)
+    assert s.l.status().rows_built == 23 && s.l.status().rows_built_max == 23
+}
+
+test "songs queue from the click onwards and albums play whole" {
+    let items = rows(0, 250)
+    let clicked: Option<player.Action> = play(.Songs, items, 120, false)
+    assert clicked == .Some(.PlayIn(.Songs(names_from(120, 220)), 0)) && QUEUE_AHEAD == 100
+    assert play(.Songs, items, 249, false) == .Some(.PlayIn(.Songs(["i.249"]), 0))
+    assert play(.Albums, items, 4, false) == .Some(.PlayIn(.Album("i.4"), 0)) && play(.Playlists, items, 4, false).is_none()
+}
+
+test "signed out sends nothing, clears the library and drops late replies" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    assert s.l.tick(0, false, mut s.ids).is_empty()
+    let late = s.sent(0)
+    assert late.len() == 1 && s.l.tick(0, false, mut s.ids).is_empty()
+    assert !s.l.receive(reply_to(late[0].id, page(0, 100, .None)), 0) && s.l.items(.Songs).is_empty()
+    s.draw(.Songs, 13)
+    let _ = s.answer(0, page(0, 5, .None))?
+    assert s.l.tick(0, false, mut s.ids).is_empty() && s.l.items(.Songs).is_empty()
+}
+
+test "library status and source carry no names or log calls" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let _ = s.answer(0, page(0, 100, .None))?
+    let status = std.json.encode(s.l.status())
+    assert !status.contains("Secret") && !status.contains("i.1")
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read_text("pkg/core/library.blood")?
+        for logger in ["Stdio", "eprint", "std.Log", "dbg"] { assert !source.contains(logger) }
+    }
+}
+
+priv const LIVE: Player = Player { generation: 1, settled: true }
+
+priv fn playing(at: u64, length: u64, from: u64, end: u64) -> player.Snapshot {
+    player.Snapshot { queue_position: .Some(at), queue_length: length, queue: [player.QueueItem { id: "i.$n" } for n in from..end] }
+}
+
+priv fn listed(count: u64) -> Shelf needs { std.test.Asserts } fails { NotFound } {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let next: Option<str> = if count < 300 { .Some("/v1/me/library/songs?offset=next") } else { .None }
+    let _ = s.answer(0, page(0, count, next))?
+    s
+}
+
+priv fn topped(from: u64, end: u64) -> Option<player.Action> { .Some(.TopUp(names_from(from, end))) }
+
+test "a songs window tops up 16 at a time near its end, up to a hard cap" {
+    let s = listed(120)?
+    assert s.l.click(.Songs, 0) == .Some(.Play(.PlayIn(.Songs(names_from(0, 100)), 0)))
+    s.l.started(1)
+    assert s.l.top_up(playing(88, 100, 88, 100), LIVE, 0).is_none()
+    let near = playing(89, 100, 89, 100)
+    assert s.l.top_up(near, Player { settled: false, ..LIVE }, 0).is_none()
+    assert s.l.top_up(near, LIVE, 0) == topped(100, 116) && s.l.top_up(near, LIVE, 0).is_none()
+    assert s.l.top_up(playing(110, 116, 110, 116), LIVE, 0) == topped(116, 120)
+    assert s.l.top_up(playing(110, 120, 110, 120), LIVE, 0).is_none()
+    assert s.answer(0, page(120, 300, .None))? == .Next("/v1/me/library/songs?offset=next")
+    assert s.l.top_up(playing(110, 120, 110, 120), LIVE, 0) == topped(120, 136)
+    assert s.l.top_up(playing(QUEUE_CAP - 6, QUEUE_CAP - 3, 133, 136), LIVE, 0) == topped(136, 139)
+    assert s.l.top_up(playing(QUEUE_CAP - 3, QUEUE_CAP, 136, 139), LIVE, 0).is_none()
+}
+
+test "a top-up that never lands is resent with backoff, then given up with a notice" {
+    let s = listed(150)?
+    let _ = s.l.click(.Songs, 0)
+    s.l.started(1)
+    let near = playing(89, 100, 89, 100)
+    let second = 1_000 * MS
+    assert s.l.top_up(near, LIVE, 0) == topped(100, 116) && s.l.next_due() == .Some(5 * second)
+    assert s.l.top_up(near, LIVE, 4 * second).is_none() && s.l.top_up(near, LIVE, 5 * second) == topped(100, 116)
+    assert s.l.top_up(near, LIVE, 34 * second).is_none() && s.l.top_up(near, LIVE, 35 * second) == topped(100, 116)
+    assert s.l.top_up(near, LIVE, 95 * second) == topped(100, 116) && !s.l.top_up_failed
+    assert s.l.top_up(near, LIVE, 500 * second).is_none() && s.l.top_up_failed
+}
+
+test "only the queue the user started from the list is topped up" {
+    let s = listed(150)?
+    let near = playing(89, 100, 89, 100)
+    let _ = s.l.click(.Songs, 0)
+    assert s.l.top_up(near, LIVE, 0).is_none()
+    s.l.started(1)
+    assert s.l.top_up(playing(0, 1, 42, 43), Player { generation: 2, settled: true }, 0).is_none()
+    assert s.l.top_up(near, LIVE, 0).is_none()
+    let _ = s.l.click(.Songs, 0)
+    s.l.started(3)
+    s.draw(.Albums, 13)
+    let _ = s.answer(0, page(500, 510, .None))?
+    let _ = s.l.click(.Albums, 0)
+    assert s.l.top_up(near, Player { generation: 3, settled: true }, 0).is_none()
+    let _ = s.l.click(.Songs, 0)
+    s.l.started(4)
+    s.l.reset()
+    s.draw(.Songs, 13)
+    let _ = s.answer(0, page(0, 150, .None))?
+    assert s.l.top_up(near, Player { generation: 4, settled: true }, 0).is_none()
+}
+
+test "a queue place no list could have never traps the top-up" {
+    let s = listed(150)?
+    let _ = s.l.click(.Songs, 0)
+    s.l.started(1)
+    assert s.l.top_up(playing(std.u64.MAX, std.u64.MAX, 89, 100), LIVE, 0).is_none()
+    assert s.l.top_up(playing(0, 0, 0, 0), LIVE, 0).is_none()
+}
+
+test "a window stops following a playlist that was replaced" {
+    let s = empty()
+    for id in ["p.1", "p.2"] {
+        s.draw(.Playlist(id.clone()), 13)
+        let _ = s.answer(0, page(0, 150, .None))?
+        if id == "p.1" {
+            let _ = s.l.click(.Tracks, 0)
+            s.l.started(1)
+        }
+    }
+    assert s.l.top_up(playing(95, 100, 95, 100), LIVE, 0).is_none()
+}
+
+test "a pinned scroll to the end pages in the whole list, then lets go" {
+    let s = empty()
+    let route: desk.Route = .Playlist("p.1")
+    s.draw(route, 13)
+    assert !s.l.at_end(.Tracks)
+    for (from, end, next) in [(0u64, 100u64, Option.Some<str>("n.1")), (100, 200, .Some("n.2")), (200, 250, .None)] {
+        let _ = s.answer(0, page(from, end, next))?
+        assert !s.l.at_end(.Tracks)
+        s.draw(route, 250)
+    }
+    assert s.l.at_end(.Tracks)
+}
+
+test "a failed page while pinned to the end waits its backoff" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    assert s.l.queued(0, true)
+    let _ = s.answer(0, .Err(.Network("down")))?
+    s.draw(.Songs, 13)
+    assert !s.l.queued(1_000 * MS, true)
+}
+
+priv fn lettered(first: u8, end: u8) -> Vec<api.Item> {
+    let out: Vec<api.Item> = []
+    for letter in first..end {
+        let name = std.text.from_utf8_lossy([letter])
+        for n in 0..10 { out.push(api.Item { id: "i.$name$n", name: .Some("${name}x$n"), ..song(0) }) }
+    }
+    out
+}
+
+priv fn alphabet(list: List) -> Shelf {
+    let s = empty()
+    s.l.lists[list.at()].items = lettered('A', '[')
+    s
+}
+
+test "typing a letter or a prefix jumps to the first matching artist" {
+    let s = alphabet(.Artists)
+    let at = 1_000 * MS
+    s.l.typed(.Artists, "m", at)
+    assert s.l.jump_to(.Artists) == .Row(120) && s.l.jump_to(.Artists) == .Stay
+    s.l.typed(.Artists, "x7", at + 300 * MS)
+    assert s.l.jump_to(.Artists) == .Row(127)
+    s.l.typed(.Artists, "c", at + 5_000 * MS)
+    assert s.l.jump_to(.Artists) == .Row(20)
+    assert s.l.typing_until() == at + 6_000 * MS
+}
+
+test "typing ignores punctuation, spaces and case in the names it matches" {
+    let s = alphabet(.Artists)
+    for (at, name) in [(100u64, "Mled Quartet"), (200, "XY/ZW"), (210, "\u{c9}t\u{e9}")] {
+        s.l.lists[List.Artists.at()].items[at].name = .Some(name.clone())
+    }
+    for (n, letter) in [(0u64, "m"), (1, "l"), (2, "e"), (3, "d")] { s.l.typed(.Artists, letter, n * 100 * MS) }
+    assert s.l.jump_to(.Artists) == .Row(100)
+    s.l.typed(.Artists, "xyzw", 5_000 * MS)
+    assert s.l.jump_to(.Artists) == .Row(200)
+    s.l.typed(.Artists, "\u{e9}T", 10_000 * MS)
+    assert s.l.jump_to(.Artists) == .Row(210)
+}
+
+test "typing is left alone for space and for lists that do not jump" {
+    let s = alphabet(.Artists)
+    s.l.typed(.Artists, " ", 0)
+    s.l.typed(.Songs, "m", 0)
+    assert s.l.jump_to(.Artists) == .Stay && s.l.jump_to(.Songs) == .Stay && s.l.typing_until() == 0
+}
+
+test "typing on albums jumps to the first matching album" {
+    let s = alphabet(.Albums)
+    s.l.typed(.Albums, "m", 0)
+    assert s.l.jump_to(.Albums) == .Row(120)
+}
+
+test "a strip jump goes to its letter and ends the prefix" {
+    let s = alphabet(.Artists)
+    s.l.typed(.Artists, "m", 0)
+    s.l.jump_letter(.Artists, 81)
+    assert s.l.jump_to(.Artists) == .Row(160) && s.l.typing_until() == 0
+    s.l.typed(.Artists, "b", 1)
+    assert s.l.jump_to(.Artists) == .Row(10)
+}
+
+test "a letter not loaded yet pages on until it arrives, then stops when the list ends" {
+    let s = empty()
+    s.l.lists[List.Artists.at()].items = lettered('A', 'D')
+    s.l.lists[List.Artists.at()].pages = 1
+    s.l.lists[List.Artists.at()].next = .Some("/v1/me/library/artists?offset=30")
+    s.l.typed(.Artists, "z", 0)
+    assert s.l.jump_to(.Artists) == .End && s.l.jump_to(.Albums) == .Stay && s.l.jump_to(.Artists) == .End
+    s.draw(.Artists, 30)
+    let more: Result<api.Reply, api.Error> = .Ok(.Page(api.Page { items: lettered('Y', '[') }))
+    assert s.answer(0, more)? == .Next("/v1/me/library/artists?offset=30")
+    assert s.l.jump_to(.Artists) == .Row(40) && s.l.jump_to(.Artists) == .Stay
+    s.l.typed(.Artists, "q", 9_000 * MS)
+    assert s.l.jump_to(.Artists) == .Stay && s.l.jump_to(.Artists) == .Stay
+}
+
+test "a catalog artist lists its albums from the catalog, and an album opens its view" {
+    let s = empty()
+    let route: desk.Route = .Artist("136975")
+    s.draw(route, 13)
+    let sent = s.sent(0)
+    assert [j.call.clone() for j in sent] == [api.Call.CatalogArtistAlbums("136975")]
+    s.draw(route, 13)
+    assert s.calls(0).is_empty()
+    assert s.l.receive(reply_to(sent[0].id, named(["1440", "1441"], .None)), 0)
+    assert s.l.heading() == .Some("Secret Artist") && s.l.click(.ArtistAlbums, 1) == .Some(.Open(.Album("1441")))
+}
+
+test "a changed first page replaces the stale one in place, and an old session's is ignored" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let first = s.sent(0)
+    assert s.l.receive(reply_to(first[0].id, page(0, 100, .Some("/v1/me/library/songs?offset=100"))), 0)
+    s.draw(.Songs, 100)
+    let _ = s.answer(0, page(100, 150, .None))?
+    assert s.l.items(.Songs).len() == 150
+    assert s.l.receive(fresh_for(first[0].id, page(500, 600, .Some("/v1/me/library/songs?offset=100"))), 0)
+    let shown = s.l.items(.Songs)
+    assert shown.len() == 100 && shown[0].id == "i.500" && shown[99].id == "i.599" && s.l.status().songs.more
+    let other = empty()
+    other.draw(.Songs, 13)
+    let old = other.sent(0)
+    other.l.reset()
+    assert !other.l.receive(fresh_for(old[0].id, page(0, 100, .None)), 0) && other.l.items(.Songs).is_empty()
+}
+
+test "a 403 on revalidation reloads the list live, and the 403 rules end in sign-out" {
+    let s = empty()
+    s.draw(.Songs, 13)
+    let first = s.sent(0)
+    assert s.l.receive(reply_to(first[0].id, page(0, 100, .None)), 0)
+    assert s.l.receive(fresh_for(first[0].id, .Err(.SignInNeeded)), 0) && s.l.items(.Songs).is_empty()
+    s.refused_thrice(.Songs, 0)?
+    assert s.l.denied
+}
+
+test "the A to Z strip fits any height, keeping A and Z and thinning to fewer letters" {
+    for (height, all) in [(720.0f32, true), (480.0, true), (300.0, true), (200.0, false), (120.0, false), (0.0, false)] {
+        let spans = strip(height)
+        assert spans[0].shown == 65 && spans[spans.len() - 1].shown == 90
+        assert (spans.len() == 26) == all
+        let letters: u64 = 0
+        for span in spans { letters += span.letters.len() }
+        assert letters == 26
+    }
+}
+
+test "a letter the thin strip hides still jumps through its neighbour and by typing" {
+    let s = empty()
+    let items = lettered('A', 'B')
+    items.append_move(lettered('D', 'E'))
+    s.l.lists[List.Artists.at()].items = items
+    for span in strip(200.0) { if span.shown == 67 { s.l.jump_span(.Artists, span) } }
+    assert s.l.jump_to(.Artists) == .Row(10)
+    s.l.typed(.Artists, "a", 0)
+    assert s.l.jump_to(.Artists) == .Row(0)
+}
+
+test "the Mac queues a library song by its catalog id when it carries one" {
+    let items: Vec<api.Item> = [song(0), api.Item { id: "a.1", catalog_id: .Some("77"), ..song(1) }, song(2)]
+    assert play(.Songs, items, 0, true) == .Some(.PlayIn(.Songs(["i.0", "77", "i.2"]), 0))
+    assert play(.Songs, items, 0, false) == .Some(.PlayIn(.Songs(["i.0", "a.1", "i.2"]), 0))
+}

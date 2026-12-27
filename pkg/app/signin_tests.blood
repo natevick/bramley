@@ -1,0 +1,283 @@
+namespace app
+
+priv const MARKED: str = "X-Bramley-Sign-In: 1\r\n"
+
+priv fn raw(port: u16, text: str) -> str needs { std.sys.Net } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(fd) = move sock else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(text))
+    whole(fd)
+}
+
+priv fn whole(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(fd, mut rx, 65_536)) is .Ok(n) && n > 0 {}
+    std.text.from_utf8_lossy(rx)
+}
+
+priv fn status_of(reply: str) -> u64 { if reply.len() < 12 { 0 } else { std.num.parse_u64(reply[9..12]) ?? 0 } }
+
+priv fn value_of(reply: str, name: str) -> Option<str> {
+    for line in reply.split("\r\n\r\n")[0].lines() {
+        if std.text.ascii_lower_str(line).starts_with("$name:") { return .Some(line[name.len() + 1..].trim().clone()) }
+    }
+    .None
+}
+
+priv struct Visitor { port: u16, host: str, home: str }
+
+priv fn SignIn.visitor(s: SignIn) -> Visitor {
+    Visitor { port: std.num.parse_u16(s.host.split(":")[1]) ?? 0, host: s.host.clone(), home: s.home.clone() }
+}
+
+priv fn Visitor.ask(v: Visitor, method: str, path: str, host: Option<str>, headers: str, body: str) -> str needs { std.sys.Net } {
+    let named = if host is .Some(h) { "Host: $h\r\n" } else { "" }
+    raw(v.port, "$method $path HTTP/1.1\r\n$named${headers}Content-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn Visitor.get(v: Visitor) -> str needs { std.sys.Net } { v.ask("GET", v.home, .Some(v.host.clone()), "", "") }
+priv fn Visitor.post(v: Visitor, headers: str, body: str) -> str needs { std.sys.Net } { v.ask("POST", "${v.home}token", .Some(v.host.clone()), headers, body) }
+
+priv fn secret(s: str) -> std.Redacted<str> { std.Redacted.new<str>(s.clone()) }
+
+priv fn listing(kept: Mutex<Vec<str>>, token: std.Redacted<str>) -> Option<str> {
+    kept.with { list => list.push(token.expose().to_owned()) }
+    .None
+}
+
+priv fn refusing_first(kept: Mutex<Vec<str>>, token: std.Redacted<str>) -> Option<str> {
+    let _ = listing(kept, token)
+    if held(kept).len() == 1 { .Some("the keyring said no") } else { .None }
+}
+
+priv fn held(kept: Mutex<Vec<str>>) -> Vec<str> { kept.with { list => list.clone() } }
+priv fn close_list(move kept: Mutex<Vec<str>>) { let _ = Mutex.into_inner(move kept) }
+
+test "the page is the Rust app's signin.html, unchanged" {
+    let sha = std.crypto.Sha256.new()
+    sha.update(PAGE)
+    assert std.enc.hex_str(sha.finish()) == "000d25883814cf5a9e4ba97a6903b73ff39ace3a98f86569e155d69cee3675cb"
+}
+
+test "the sign-in page needs the exact host and the nonce, and carries a CSP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Mutex<Vec<str>> = Mutex.new([])
+        defer close_list(move kept)
+        let s = SignIn.open(secret("dev</script>\"x"), SIGN_IN_LIFETIME_NS)?
+        defer SignIn.close(move s)
+        let v = s.visitor()
+        scope {
+            let server = fork { s.serve({ token => listing(kept, token) }) }
+            assert v.home.len() == 34
+            let reply = v.get()
+            assert status_of(reply) == 200
+            assert reply.contains(r#"window.BRAMLEY_DEV_TOKEN = "dev<\/script>\"x";"#)
+            assert reply.contains(r#"src="https://js-cdn.music.apple.com/musickit/v3/musickit.js""#)
+            assert reply.contains("if (r.ok) { localStorage.clear(); sessionStorage.clear();")
+            let csp = value_of(reply, "content-security-policy") ?? ""
+            assert csp.starts_with("script-src 'self' 'nonce-") && csp.contains("https://js-cdn.music.apple.com; frame-ancestors 'none'")
+            let script = csp.split("'nonce-")[1].split("'")[0].clone()
+            assert script.len() == 32 && reply.split("<script nonce=\"$script\">").len() == 3 && !v.home.contains(script)
+            assert value_of(reply, "x-content-type-options") == .Some("nosniff") && value_of(reply, "cache-control") == .Some("no-store")
+            assert value_of(reply, "referrer-policy") == .Some("strict-origin-when-cross-origin")
+            let hosts: Vec<Option<str>> = [.Some("localhost:${v.port}"), .Some("127.0.0.1:1"), .Some("127.0.0.1"), .None]
+            for bad in hosts { assert status_of(v.ask("GET", v.home, bad, "", "")) == 403 }
+            let wrong = "0".repeat(32)
+            for path in ["/$wrong/", "/", "/token", v.home[..33].clone(), "${v.home}x"] {
+                assert status_of(v.ask("GET", path, .Some(v.host.clone()), "", "")) == 404
+            }
+            assert status_of(v.ask("GET", v.home, .Some(v.host.clone()), "Host: ${v.host}\r\n", "")) == 400
+            assert status_of(raw(v.port, "nonsense\r\n\r\n")) == 400
+            s.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "the token is taken once with a storage wipe, and a refused post does not use it up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Mutex<Vec<str>> = Mutex.new([])
+        defer close_list(move kept)
+        let s = SignIn.open(secret("dev"), SIGN_IN_LIFETIME_NS)?
+        defer SignIn.close(move s)
+        let v = s.visitor()
+        scope {
+            let server = fork { s.serve({ token => refusing_first(kept, token) }) }
+            assert status_of(v.ask("POST", "${v.home}token", .Some("evil.test"), MARKED, "t0k")) == 403
+            assert status_of(v.post(MARKED, "")) == 400 && status_of(v.post(MARKED, "two words")) == 400
+            assert status_of(v.post(MARKED, "x".repeat(8_193))) == 400
+            let refused = v.post(MARKED, "first")
+            assert status_of(refused) == 500 && refused.ends_with("the keyring said no") && value_of(refused, "clear-site-data").is_none()
+            assert !s.done()
+            let taken = v.post(MARKED, " mut-token \n")
+            assert status_of(taken) == 200 && value_of(taken, "clear-site-data") == .Some("\"storage\"")
+            assert status_of(v.post(MARKED, "again")) == 410 && status_of(v.get()) == 410
+            assert held(kept) == ["first", "mut-token"] && s.done()
+            s.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a cross-origin text/plain post is refused, and preflights get 405" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Mutex<Vec<str>> = Mutex.new([])
+        defer close_list(move kept)
+        let s = SignIn.open(secret("dev"), SIGN_IN_LIFETIME_NS)?
+        defer SignIn.close(move s)
+        let v = s.visitor()
+        scope {
+            let server = fork { s.serve({ token => listing(kept, token) }) }
+            let evil = "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain;charset=UTF-8\r\n"
+            let preflight = "Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: x-bramley-sign-in\r\n"
+            let asked = v.ask("OPTIONS", "${v.home}token", .Some(v.host.clone()), preflight, "")
+            assert status_of(asked) == 405 && !std.text.ascii_lower_str(asked).contains("access-control-allow")
+            assert status_of(v.post(evil, "attacker-token")) == 403 && held(kept).is_empty()
+            assert status_of(v.post(MARKED, "user-token")) == 200 && held(kept) == ["user-token"]
+            s.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+priv fn trickle(port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(fd) = move sock else { return }
+    defer std.sys.Net.close_quiet(move fd)
+    for b in std.bytes.of_str("GET /xxxxxxxxxx") {
+        if (try std.sys.Net.send(fd, [b])).is_err() { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+test "a dripping client cannot hold the sign-in server past its budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Mutex<Vec<str>> = Mutex.new([])
+        defer close_list(move kept)
+        let s = SignIn.open(secret("dev"), SIGN_IN_LIFETIME_NS)?
+        defer SignIn.close(move s)
+        let v = s.visitor()
+        scope {
+            let server = fork { s.serve({ token => listing(kept, token) }) }
+            let drip = fork { trickle(v.port) }
+            s.await_client()
+            let began = std.sync.wait_clock_ns()
+            let status = status_of(v.get())
+            let waited = std.sync.wait_clock_ns() - began
+            std.tasks.Task.join_ok(move drip)
+            s.stop()
+            std.tasks.Task.join_ok(move server)
+            assert status == 200 && waited < 6_500_000_000
+        }
+    }
+}
+
+test "the sign-in server stops at its lifetime, even for an open connection, or when told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Mutex<Vec<str>> = Mutex.new([])
+        defer close_list(move kept)
+        let s = SignIn.open(secret("dev"), 300_000_000)?
+        let v = s.visitor()
+        scope {
+            let server = fork { s.serve({ token => listing(kept, token) }) }
+            let reply = late_post(v)
+            std.tasks.Task.join_ok(move server)
+            assert status_of(reply) == 410 && held(kept).is_empty() && !s.done()
+        }
+        SignIn.close(move s)
+        assert v.get() == ""
+        let told = SignIn.open(secret("dev"), SIGN_IN_LIFETIME_NS)?
+        let began = std.sync.wait_clock_ns()
+        scope {
+            let server = fork { told.serve({ token => listing(kept, token) }) }
+            told.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+        SignIn.close(move told)
+        assert std.sync.wait_clock_ns() - began < 1_000_000_000
+    }
+}
+
+priv fn late_post(v: Visitor) -> str needs { std.sys.Net, std.sys.Clock } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(v.port), .None)
+    let .Ok(fd) = move sock else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Clock.sleep(std.time.millis(600))
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("POST ${v.home}token HTTP/1.1\r\nHost: ${v.host}\r\n${MARKED}Content-Length: 4\r\n\r\nlate"))
+    whole(fd)
+}
+
+priv fn SignIn.await_client(s: SignIn) needs { std.sys.Clock } {
+    while !s.accepted.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+priv fn written(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..400 {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if text.ends_with("\n") { return text }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+priv fn split_post(s: SignIn, v: Visitor, meanwhile: () -> ()) -> str needs { std.sys.Net, std.sys.Clock } {
+    let sock: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(v.port), .None)
+    let .Ok(fd) = move sock else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("POST ${v.home}token HTTP/1.1\r\nHost: ${v.host}\r\n${MARKED}Content-Length: 10\r\n\r\n"))
+    s.await_client()
+    meanwhile()
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("late-token"))
+    whole(fd)
+}
+
+test "a token post in flight across a sign-out is refused and never stored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Open } {
+        let dir = std.r#test.TempDir.with_prefix("app-signin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user = desk.Credentials.new(.Some(.File), "bramley-test", dir.path())
+        defer desk.Credentials.close(move user)
+        let generation: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        for (sign_out, status) in [(true, 500u64), (false, 200)] {
+            let s = SignIn.open(secret("dev"), SIGN_IN_LIFETIME_NS)?
+            let v = s.visitor()
+            let at = generation.load(.SeqCst)
+            scope {
+                let server = fork { s.serve_into(user, { => generation.load(.SeqCst) == at }) }
+                let reply = split_post(s, v) { =>
+                    if sign_out {
+                        let _ = generation.fetch_add(1, .SeqCst)
+                        let _ = try user.clear()
+                    }
+                }
+                s.stop()
+                std.tasks.Task.join_ok(move server)
+                assert status_of(reply) == status && reply.contains("signed out while") == sign_out
+            }
+            SignIn.close(move s)
+            let stored = user.load()?
+            if sign_out { assert stored.is_none() } else { assert stored is .Some(t) && t.eq_str("late-token") }
+        }
+    }
+}
+
+test "the browser gets an owner-only redirect file, so no argument holds the nonce" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("app-signin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let url = "http://127.0.0.1:1/0123456789abcdef0123456789abcdef/"
+        let page = redirect_file(root, url)?
+        assert !page.contains("0123456789abcdef")
+        assert std.sys.Fs.read_text(page)?.contains("content=\"0;url=$url\"") && std.sys.Fs.stat(page)?.mode & 0o777 == 0o600
+        let stand_in = "$root/not-a-browser"
+        std.sys.write_text(stand_in, "echo \"$$#:$$1\" > \"$root/told\"\n")?
+        let fd = std.sys.Fs.open(stand_in, .ReadNonBlockNoFollow)?
+        let executable = try std.sys.set_file_mode(fd, 0o700)
+        std.sys.Fs.close(move fd)?
+        assert executable.is_ok()
+        launch(stand_in, page)
+        assert written("$root/told") == "1:$page\n"
+    }
+}

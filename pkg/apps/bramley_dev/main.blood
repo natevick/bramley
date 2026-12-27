@@ -1,0 +1,273 @@
+namespace bramley_dev
+
+priv const SECOND: u64 = 1_000_000_000
+priv const ALBUMS: u64 = 1000
+priv const SONG_ROWS: u64 = 5000
+priv const USAGE: str = "bramley_dev [--api-base http://127.0.0.1:PORT [--musickit http://127.0.0.1:PORT/FILE]] [--developer-token-url URL] [--screenshot PNG] [--after SECONDS] [--route VIEW] [--search WORDS] [--scroll-end SECONDS] [--status FILE] | COMMAND | [--live | --shots DIR | --gate] [--theme dark|light|FILE] [--hold-all] [--hold-textures] [--songs] [--secs N] [--leg N]"
+
+priv struct Plan {
+    shots: str = ""
+    gate: bool = false
+    songs: bool = false
+    theme: str = "dark"
+    hold_all: bool = false
+    hold_textures: bool = false
+    secs: u64 = 0
+    leg: u64 = 30
+}
+
+priv fn painted(row: u64) -> image.Image {
+    let pixels: Vec<u8> = []
+    window.paint_art(row, mut pixels)
+    image.Image { w: 256, h: 256, pixels: move pixels }
+}
+
+priv fn empty(_covers: app.Grid, _n: u64) -> Option<image.Image> { .None }
+
+priv fn paint(_covers: app.Grid, n: u64) -> Option<image.Image> { .Some(painted(n)) }
+
+priv fn covers(count: u64) -> app.Grid {
+    let g = app.Grid.new()
+    for n in 0..count { g.receive(.Cover { round: 0, index: n, id: "l.$n", image: image.Image { w: 0, h: 0, pixels: [] } }, 0) }
+    g.receive(.Total(count), 0)
+    g
+}
+
+priv const SONGS: [str; 8] = ["Paper Lanterns", "Slow Ferry to Nowhere", "Copper Rain", "The Long Way Round the Lake and Back Again by Moonlight", "Small Hours", "Understudy", "Tin Roof, Tin Heart", "Harbour Lights"]
+
+pub fn fixture() -> bramley.Model {
+    let queue: Vec<player.QueueItem> = [player.QueueItem { id: "i.$n", title: .Some(SONGS[n % 8].clone()), duration: .Some(150.0 + (n * 17 % 120).to_f64()) } for n in 0..30]
+    let shown = player.Snapshot { title: .Some("Paper Lanterns"), artist: .Some("The Invented Quartet"), position: .Some(75.0), duration: .Some(214.0), state: .Playing, queue, queue_position: .Some(3), queue_length: 40, shuffle: true }
+    bramley.Model { shown, started: true, volume: 60, signed_in: true }
+}
+
+priv fn palette(name: str) -> Option<bramley.Palette> needs { std.sys.Fs } {
+    if bramley.Choice.parse(name) is .Some(choice) {
+        let theme = bramley.Theme.new(choice, .None)
+        let _ = theme.tick(0)
+        return .Some(theme.palette)
+    }
+    let text = try { std.sys.Fs.read_text(name)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    bramley.Palette.omarchy(text)
+}
+
+priv struct Shot { name: str, w: f32, h: f32, signed_in: bool, navs: Vec<core.Nav>, lit: bool, popup: bool }
+
+priv fn shot_list() -> Vec<Shot> {
+    [
+        Shot { name: "home", w: 1100.0, h: 800.0, signed_in: true, navs: [], lit: true, popup: false },
+        Shot { name: "help", w: 1100.0, h: 800.0, signed_in: true, navs: [.ToggleHelp], lit: false, popup: false },
+        Shot { name: "queue", w: 1100.0, h: 800.0, signed_in: true, navs: [.ToggleQueue], lit: false, popup: false },
+        Shot { name: "signed-out", w: 1100.0, h: 800.0, signed_in: false, navs: [], lit: false, popup: false },
+        Shot { name: "search", w: 1100.0, h: 800.0, signed_in: true, navs: [.FocusSearch], lit: false, popup: false },
+        Shot { name: "phone", w: 360.0, h: 480.0, signed_in: true, navs: [], lit: false, popup: false },
+        Shot { name: "phone-signed-out", w: 360.0, h: 480.0, signed_in: false, navs: [], lit: false, popup: false },
+        Shot { name: "phone-queue", w: 360.0, h: 480.0, signed_in: true, navs: [.ToggleQueue], lit: false, popup: false },
+        Shot { name: "phone-drawer", w: 360.0, h: 480.0, signed_in: true, navs: [.ToggleDrawer], lit: false, popup: true },
+        Shot { name: "phone-volume", w: 360.0, h: 480.0, signed_in: true, navs: [], lit: false, popup: true },
+        Shot { name: "phone-help", w: 360.0, h: 480.0, signed_in: true, navs: [.ToggleHelp], lit: false, popup: false },
+    ]
+}
+
+priv struct Look { name: str, route: desk.Route, mood: Mood, term: str = "", signed_in: bool = true, steps: Vec<bramley.Step> = [] }
+
+priv fn look_list() -> Vec<Look> {
+    [
+        Look { name: "results", route: .Search, mood: .Full, term: "lines", steps: [.Down, .Down, .Down, .Down] },
+        Look { name: "recent", route: .Search, mood: .Full },
+        Look { name: "search-loading", route: .Search, mood: .Loading, term: "lines" },
+        Look { name: "search-empty", route: .Search, mood: .Empty, term: "lines" },
+        Look { name: "search-error", route: .Search, mood: .Failing, term: "lines" },
+        Look { name: "search-signed-out", route: .Search, mood: .Full, signed_in: false },
+        Look { name: "songs", route: .Songs, mood: .Full, steps: [.PageDown, .PageDown] },
+        Look { name: "songs-loading", route: .Songs, mood: .Loading },
+        Look { name: "songs-empty", route: .Songs, mood: .Empty },
+        Look { name: "songs-error", route: .Songs, mood: .Failing },
+        Look { name: "songs-signed-out", route: .Songs, mood: .Full, signed_in: false },
+        Look { name: "albums", route: .Albums, mood: .Full, steps: [.Down] },
+        Look { name: "artists", route: .Artists, mood: .Full, steps: [.Down, .Right, .Down, .Down] },
+        Look { name: "playlists", route: .Playlists, mood: .Full },
+        Look { name: "album", route: .Album("77"), mood: .Full, steps: [.Down, .Down] },
+        Look { name: "album-loading", route: .Album("77"), mood: .Loading },
+        Look { name: "album-error", route: .Album("77"), mood: .Failing },
+        Look { name: "artist", route: .Artist("r.3"), mood: .Full },
+    ]
+}
+
+priv fn screens(p: Plan, look: bramley.Palette) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    for (size, w, h) in [("wide", 1100.0f32, 800.0f32), ("narrow", 360.0, 480.0)] {
+        for shot in look_list() {
+            let a = bramley.App.new(look, w, h)
+            a.model = if shot.signed_in { fixture() } else { bramley.Model { banner: .Some(.SignInNeeded) } }
+            if shot.signed_in { a.screens.covers = covers(50) }
+            a.screens.shell.apply(.Go(shot.route.clone()))
+            a.screens.shell.query = shot.term.clone()
+            if !shot.term.is_empty() { a.screens.search.enter(shot.term, 0) }
+            let f = Feed.new(shot.mood, 300)
+            let s = bramley.Screen.open(a, ui.SurfaceMode.Headless { scale: .Scale1x })
+            if !s.sh.is_open() { return 2 }
+            for turn in 0..16 {
+                if turn == 10 { for step in shot.steps { a.focus.push(step) } }
+                let kind = s.build(mut a, 0, paint, { _lane, art => f.want(art.flush()) })
+                let _ = s.sh.present_offscreen(mut s.w, kind, false)
+                f.paint(mut a, 0)
+                f.answer(mut a, 0)
+            }
+            let path = "${p.shots}/${shot.name}-$size.png"
+            let kept = s.sh.screenshot(path)
+            s.sh.close()
+            if !kept || a.art.failed > 0 { std.sys.Stdio.eprintln("no picture $path"); return 3 }
+            std.sys.Stdio.eprintln("shot $path covers=${a.covers_held()}")
+        }
+    }
+    0
+}
+
+priv fn shots(p: Plan, look: bramley.Palette) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    for shot in shot_list() {
+        let a = bramley.App.new(look, shot.w, shot.h)
+        a.model = if shot.signed_in { fixture() } else { bramley.Model { banner: .Some(.SignInNeeded) } }
+        if shot.signed_in { a.screens.covers = covers(50) }
+        a.popup = shot.popup && shot.navs.is_empty()
+        for nav in shot.navs { a.screens.shell.apply(nav) }
+        if shot.lit {
+            a.focus.push(.First)
+            a.focus.push(.Down)
+        }
+        let s = bramley.Screen.open(a, ui.SurfaceMode.Headless { scale: .Scale1x })
+        if !s.sh.is_open() { return 2 }
+        for _ in 0..3 {
+            let kind = s.build(mut a, 0, paint, bramley.ask_nobody)
+            let _ = s.sh.present_offscreen(mut s.w, kind, false)
+        }
+        let path = "${p.shots}/${shot.name}.png"
+        let kept = s.sh.screenshot(path)
+        s.sh.close()
+        if !kept || a.art.failed > 0 { std.sys.Stdio.eprintln("no picture $path"); return 3 }
+        std.sys.Stdio.eprintln("shot $path textures=${a.art.live()}")
+    }
+    screens(p, look)
+}
+
+@derive(Copy)
+priv struct Tally { frames: u64 = 0, first: u64 = std.u64.MAX, last: u64 = 0, slowest: u64 = 0 }
+
+priv const REST_PT: f32 = 2000.0
+
+priv fn scroll_songs(mut a: bramley.App, t: u64, leg: u64) {
+    if a.page.panes.is_empty() { return }
+    let pane = a.page.panes[0]
+    let far = std.f32.max(pane.height() - pane.rect.h, 0.0)
+    let (x, y) = (pane.rect.x + 50.0, pane.rect.y + 50.0)
+    let by = std.f32.clamp(window.scroll_at(t, leg, far + 2.0 * REST_PT) - REST_PT, 0.0, far) - a.offset("list-songs")
+    let _ = a.event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: std.f32.to_i32_sat(x * 16.0), b: std.f32.to_i32_sat(y * 16.0), t_ns: 0 }, t)
+    let _ = a.event(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: std.f32.to_i32_sat(-by * 16.0), t_ns: 0 }, t)
+}
+
+priv fn live(p: Plan, look: bramley.Palette) -> u8 needs { bramley.Shell, ui.WindowHost, std.sys.Stdio } {
+    let a = bramley.App.new(look, if p.gate { 1280.0 } else { bramley.WINDOW_W_PT }, if p.gate { 1062.0 } else { bramley.WINDOW_H_PT })
+    a.model = fixture()
+    a.screens.covers = covers(if p.gate { ALBUMS } else { 50 })
+    a.art.keep_all = p.hold_textures
+    let kept: Vec<image.Image> = if p.hold_all { [painted(n) for n in 0..ALBUMS] } else { [] }
+    let f = Feed.new(.Full, if p.songs { SONG_ROWS } else { 300 })
+    if p.songs {
+        a.screens.shell.apply(.Go(.Songs))
+        f.fill_songs(mut a)
+    }
+    let s = bramley.Screen.open(a, ui.SurfaceMode.Standard { min_w_pt: bramley.MIN_W_PT, min_h_pt: bramley.MIN_H_PT })
+    if !s.sh.is_open() { return 2 }
+    defer s.sh.close()
+    let start = std.perf.now_ns()
+    let (told, before) = (start, start)
+    let n = Tally {}
+    loop {
+        let now = std.perf.now_ns()
+        n.slowest = std.num.max(n.slowest, now - before)
+        before = now
+        if p.gate && p.songs { scroll_songs(mut a, now - start, p.leg * SECOND) } else if p.gate {
+            let far = std.f32.max(a.home.content - a.home.view, 0.0)
+            a.home.offset = window.scroll_at(now - start, p.leg * SECOND, far)
+            a.dirty = true
+        }
+        if a.due() is .Some(due) && now >= due { a.dirty = true }
+        if a.dirty {
+            s.show(mut a, now, paint, { _lane, art => f.want(art.flush()) })
+            f.paint(mut a, now)
+            f.answer(mut a, now)
+            n.frames += 1
+            let (first, end) = if p.songs && a.page.panes.len() > 0 { a.page.panes[0].items() } else { a.wanted() }
+            n.first = std.num.min(n.first, first)
+            n.last = std.num.max(n.last, end)
+        } else if s.w.wants_frame() { s.repaint(a) }
+        a.actions.clear()
+        a.asks.clear()
+        if !s.listen(mut a, if p.gate { 16 } else { s.wait_ms(a, now) }) { return 0 }
+        if now - told >= SECOND {
+            told = now
+            std.sys.Stdio.eprintln("t=${(now - start) / SECOND} frames=${n.frames} uploads=${a.art.uploads} failed=${a.art.failed} textures=${a.art.live() + a.covers_held()} kept=${kept.len()} rows=${n.first + 1}..${n.last} slowest_ms=${n.slowest / 1_000_000}")
+            n = Tally { frames: n.frames }
+        }
+        if p.secs > 0 && now - start > p.secs * SECOND { return 0 }
+    }
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+    } {
+    let args: Vec<str> = [a.clone() for a in std.os.args()]
+    let born = std.sys.Clock.now()
+    if args.len() > 0 && is_picture(args[0]) { return provide { bramley.Shell, ui.WindowHost } { pictures(args) } }
+    let flags = try { Flags.read(args)? } catch { BadFlag { why } => { std.sys.Stdio.eprintln("Error: $why"); return 64 } }
+    let config = (try app.config_dir()).ok() ?? ""
+    let token_url = if flags.token_url.is_empty() { desk.DEVELOPER_TOKEN_URL } else { flags.token_url.clone() }
+    let keys = player.Keys.new(desk.Credentials.system(config), desk.DeveloperToken.system(token_url, config))
+    defer player.Keys.free(move keys)
+    let apple = flags.api_base.is_empty()
+    provide { bramley.Machine, Snap, desk.BusAddress.At(desk.bus_address()), desk.Keyring.System(desk.Waits {}), app.Wire(apple) } {
+        let bell = player.Bell.new()
+        defer bell.close()
+        if flags.plan.shot.is_some() { Snap.want() }
+        let sound = if apple { player.Config {} } else { player.Config { https_only: false, musickit_url: flags.musickit.clone() } }
+        provide { Detour(flags.api_base) } {
+            provide { TokenDoor(token_url), Driver(flags.plan, born) } {
+                if !apple && flags.musickit.is_empty() { return provide { Mute(bell) } { bramley.program(flags.rest, keys, bell) } }
+                provide { player.Spawner.System(keys, sound, bell) } { provide { TokenFirst(keys) } { bramley.program(flags.rest, keys, bell) } }
+            }
+        }
+    }
+}
+
+priv fn is_picture(arg: str) -> bool {
+    match arg {
+        "--live" | "--gate" | "--songs" | "--hold-all" | "--hold-textures" | "--shots" | "--theme" | "--secs" | "--leg" => true,
+        _ => false,
+    }
+}
+
+pub fn pictures(args: [str]) -> u8 needs { bramley.Shell, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let p = Plan {}
+    let i: u64 = 0
+    while i < args.len() {
+        let val = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--live" => {}
+            "--gate" => p.gate = true,
+            "--songs" => p.songs = true,
+            "--hold-all" => p.hold_all = true,
+            "--hold-textures" => p.hold_textures = true,
+            "--shots" => { p.shots = val; i += 1 }
+            "--theme" => { p.theme = val; i += 1 }
+            "--secs" => { p.secs = std.num.parse_u64(val) ?? 0; i += 1 }
+            "--leg" => { p.leg = std.num.parse_u64(val) ?? 30; i += 1 }
+            _ => { std.sys.Stdio.eprintln(USAGE); return 64 }
+        }
+        i += 1
+    }
+    let .Some(look) = palette(p.theme) else { std.sys.Stdio.eprintln("no theme ${p.theme}"); return 64 }
+    if p.shots.is_empty() { live(p, look) } else { shots(p, look) }
+}

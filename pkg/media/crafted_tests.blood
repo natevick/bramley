@@ -1,0 +1,49 @@
+namespace media
+
+priv fn rejected_for_budget(default_size: u64, media: Vec<u8>) -> bool {
+    let sb = SourceBuffer.new()
+    let init = init_segment("mp4a", default_size, [], [])
+    if !(append_result(mut sb, init) is .Ok(true)) { return false }
+    append_result(mut sb, media) is .Err(.BudgetExceeded)
+}
+
+priv fn empty_samples_case() -> bool {
+    let trun = bx("trun", [zeros(4), be(4, 60_000)])
+    let traf = bx("traf", [repeat(trun, 4_000)])
+    rejected_for_budget(0, cat([bx("moof", [traf]), bx("mdat", [])]))
+}
+
+priv fn reused_runs_case() -> bool {
+    let trun = bx("trun", [zeros(4), be(4, 1)])
+    let traf = bx("traf", [repeat(trun, 16_000)])
+    rejected_for_budget(200_000, cat([bx("moof", [traf]), bx("mdat", [])]))
+}
+
+priv fn reused_fragments_case() -> bool {
+    let media: Vec<u8> = []
+    for i in 0..6_000 {
+        let tfhd = bx("tfhd", [[0, 0, 0, 1], be(4, 1), zeros(8)])
+        let tfdt = bx("tfdt", [[1, 0, 0, 0], be(8, i * 1024)])
+        let trun = bx("trun", [zeros(4), be(4, 1)])
+        media.append_copy(cat([bx("moof", [bx("traf", [tfhd, tfdt, trun])]), bx("mdat", [])]))
+    }
+    rejected_for_budget(400_000, media)
+}
+
+pub fn crafted_empty() -> u8 { if empty_samples_case() { 0 } else { 1 } }
+
+pub fn crafted_runs() -> u8 { if reused_runs_case() { 0 } else { 1 } }
+
+pub fn crafted_fragments() -> u8 { if reused_fragments_case() { 0 } else { 1 } }
+
+test "empty samples repeated across runs are rejected within a memory limit" {
+    assert empty_samples_case()
+}
+
+test "runs that reuse the same bytes are rejected within a memory limit" {
+    assert reused_runs_case()
+}
+
+test "fragments that reuse the same bytes are rejected within a memory limit" {
+    assert reused_fragments_case()
+}

@@ -1,0 +1,29 @@
+namespace bramley_dev
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+test "the harness's own flags are read and the rest goes to the shared program" {
+    let f = Flags.read(["--status", "/o/s.json", "--screenshot", "/o/p.png", "--route", "playlist:p.7", "--scroll-end", "6", "--after", "50"])?
+    assert f.rest == ["--status", "/o/s.json"] && f.plan.shot == .Some("/o/p.png") && f.plan.route == .Some(.Playlist("p.7"))
+    assert f.plan.scroll_end == .Some(6 * SECOND_NS) && f.plan.after == 50 * SECOND_NS && f.plan.term.is_none()
+    let g = Flags.read(["--route", "search", "--search", "paranoid android", "--after", "1.5"])?
+    assert g.plan.route == .Some(.Search) && g.plan.term == .Some("paranoid android") && g.plan.after == 1_500_000_000 && g.rest.is_empty()
+}
+
+test "a command keeps its words and an unknown flag is left for the program to name" {
+    assert Flags.read(["search", "--after", "midnight"])?.rest == ["search", "--after", "midnight"]
+    assert Flags.read(["now"])?.rest == ["now"] && Flags.read([])?.rest.is_empty()
+    assert Flags.read(["--nonsense", "x"])?.rest == ["--nonsense", "x"]
+}
+
+test "the token address is https, or plain http on this machine and nowhere else" {
+    for good in ["http://127.0.0.1:9/developer-token.json", "https://example.com/token.json"] { assert Flags.read(["--developer-token-url", good.clone()])?.token_url == good }
+    for bad in ["http://example.com/t.json", "http://127.0.0.1.example.com:9/t", "http://127.0.0.1:80@example.com/t", "http://localhost:9/t", "ftp://127.0.0.1:9/t", "http://127.0.0.1:9/a b", "http://127.0.0.1:9/a\r\nX: y", ""] {
+        assert (try Flags.read(["--developer-token-url", bad.clone()])).is_err()
+    }
+}
+
+test "a bad value is refused by the name of its flag" {
+    let bad: Vec<Vec<str>> = [["--after"], ["--after", "soon"], ["--after", "-1"], ["--after", "inf"], ["--scroll-end", "NaN"], ["--route", "nowhere"], ["--screenshot", ""], ["--musickit", "http://127.0.0.1:9/x.js"], ["--api-base", "https://api.music.apple.com"]]
+    for args in bad { assert (try Flags.read(args)) is .Err(e) && e.why.contains(args[0]) }
+}

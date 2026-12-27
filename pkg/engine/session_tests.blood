@@ -1,0 +1,222 @@
+namespace engine
+
+priv const SESSION_FLOW: str = r#"
+const s = (await keys()).createSession();
+s.addEventListener("message", e => L("message:" + e.messageType + ":" + e.message.byteLength));
+s.addEventListener("keystatuseschange", () => { const st = []; s.keyStatuses.forEach(v => st.push(v)); L("keys:" + st.join(",")); });
+await s.generateRequest("cenc", new Uint8Array([1, 2, 3]));
+L("generated:" + s.sessionId);
+await later(20);
+await s.update(new Uint8Array([9]));
+L("updated");
+await later(20);
+await s.close();
+await s.closed;
+L("closed:" + s.keyStatuses.size);
+"#
+
+test "a session's promises and events keep their order" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        for message_first in [false, true] {
+            let lab = new_lab()?
+            defer Lab.free(move lab)
+            std.hot.with_box_mut<FakeCdms, ()>(lab.cdms) { mut x => x.message_first = message_first }
+            assert lab.run(SESSION_FLOW)? == [
+                "generated:s1", "message:license-request:9", "updated", "keys:usable", "closed:0", "keys:",
+            ]
+        }
+    }
+}
+
+test "session methods enforce the EME state machine" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+const mk = await keys();
+const s = mk.createSession();
+await outcome("update-new", s.update(new Uint8Array([1])));
+await outcome("close-new", s.close());
+await outcome("remove-new", s.remove());
+const first = s.generateRequest("cenc", new Uint8Array([1]));
+await outcome("second-generate", s.generateRequest("cenc", new Uint8Array([1])));
+await first;
+await outcome("empty-update", s.update(new Uint8Array(0)));
+await outcome("rejected-update", s.update(new TextEncoder().encode("bad")));
+await s.close();
+await outcome("second-close", s.close());
+await outcome("update-closed", s.update(new Uint8Array([1])));
+await outcome("bogus-init-type", mk.createSession().generateRequest("bogus", new Uint8Array([1])));
+await outcome("persistent", Promise.resolve().then(() => mk.createSession("persistent-license")));
+        "#)?
+        assert log == [
+            "update-new:InvalidStateError",
+            "close-new:InvalidStateError",
+            "remove-new:InvalidStateError",
+            "second-generate:InvalidStateError",
+            "empty-update:TypeError",
+            "rejected-update:InvalidStateError",
+            "second-close:ok",
+            "update-closed:InvalidStateError",
+            "bogus-init-type:NotSupportedError",
+            "persistent:NotSupportedError",
+        ]
+    }
+}
+
+test "a server certificate reaches the CDM, and an empty one is rejected" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let log = lab.run(r#"
+const mk = await keys();
+L("set:" + await mk.setServerCertificate(new Uint8Array([1, 2, 3])));
+await outcome("empty", mk.setServerCertificate(new Uint8Array(0)));
+await outcome("not-a-buffer", mk.setServerCertificate("nope"));
+        "#)?
+        assert log == ["set:true", "empty:TypeError", "not-a-buffer:TypeError"]
+        assert std.hot.with_box<FakeCdm, Vec<u8>>(lab.last_cdm()) { x => x.certificate.clone() } == [1, 2, 3]
+    }
+}
+
+test "persistent state access lets the CDM persist, and temporary access does not" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        for (config, persists, state) in [
+            (AUDIO_PERSISTENT, true, "required"),
+            ("{\"audioCapabilities\":[$AAC]}", false, "not-allowed"),
+        ] {
+            let lab = new_lab()?
+            defer Lab.free(move lab)
+            let ask = r#"const a = await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [CONFIG]); await a.createMediaKeys(); L(a.getConfiguration().persistentState);"#
+            assert lab.run(ask.replace("CONFIG", config))? == [state.clone()]
+            assert std.hot.with_box<FakeCdm, Option<bool>>(lab.last_cdm()) { x => x.allow_persistent_state } == .Some(persists)
+        }
+    }
+}
+
+test "a CDM that cannot be made rejects createMediaKeys and shows in the status" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        std.hot.with_box_mut<FakeCdms, ()>(lab.cdms) { mut x => x.refuses = true }
+        let log = lab.run("await outcome('keys', keys());")?
+        assert log.len() == 1 && log[0].starts_with("keys:") && log[0] != "keys:ok"
+        assert lab.e.live().cdms == 0
+        assert lab.e.status().cdm is .Some(c) && c.error == .Some("the fake CDM refuses")
+    }
+}
+
+test "an idle engine wakes for the CDM's next timer" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        let _ = lab.run("globalThis.mk = await keys();")?
+        std.hot.with_box_mut<FakeCdm, ()>(lab.last_cdm()) { mut x => x.next_timer_ms = .Some(250) }
+        assert lab.first_idle_wait() == 250.0
+    }
+}
+
+test "a media element's play promise, volume and seek reach native" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", r#"
+for (const t of ["play", "playing", "pause", "waiting", "seeking", "seeked", "volumechange", "canplaythrough"]) audio.addEventListener(t, () => L(t));
+globalThis.ms = new MediaSource();
+globalThis.opened = next(ms, "sourceopen");
+audio.src = URL.createObjectURL(ms);
+globalThis.attach = () => fill(ms, opened, bytes);
+        "#)?
+        let log = lab.run(r#"
+const sb = await attach();
+ms.endOfStream();
+await audio.play();
+L("play-resolved");
+audio.volume = 0.5;
+audio.volume = 0.5;
+await later(30);
+audio.currentTime = 2;
+await new Promise(r => audio.addEventListener("seeked", r, { once: true }));
+L("at:" + audio.currentTime);
+        "#)?
+        let playing = log.find_index({ l => l == "playing" }) ?? 0
+        assert count(log, "playing") > 0 && (log.find_index({ l => l == "play-resolved" }) ?? 0) > playing
+        assert count(log, "volumechange") == 1
+        let after: Vec<str> = []
+        for l in log.view_of()[playing..] { if l == "seeking" || l == "waiting" || l == "seeked" || l == "at:2" { after.push(l.clone()) } }
+        assert after == ["seeking", "waiting", "seeked", "at:2"]
+        assert std.hot.with_box<FakeSink, f32>(lab.sink_ids()[0]) { x => x.gain } == 0.5
+    }
+}
+
+test "a media element relays abort, range and index errors" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        lab.e.run_script("events.js", r#"
+for (const t of ["play", "playing", "pause", "waiting", "seeking", "seeked", "volumechange", "canplaythrough"]) audio.addEventListener(t, () => L(t));
+globalThis.ms = new MediaSource();
+globalThis.opened = next(ms, "sourceopen");
+audio.src = URL.createObjectURL(ms);
+globalThis.attach = () => fill(ms, opened, bytes);
+        "#)?
+        let log = lab.run(r#"
+const p = audio.play();
+audio.pause();
+await outcome("play-then-pause", p);
+try { audio.volume = 1.5; } catch (err) { L("volume:" + err.name); }
+const sb = await attach();
+ms.duration = 4;
+try { sb.remove(3, 1); } catch (err) { L("remove:" + err.name); }
+        "#)?
+        assert log.slice(0, 5) == ["play", "waiting", "pause", "play-then-pause:AbortError", "volume:IndexSizeError"]
+        assert count(log, "remove:TypeError") == 1
+    }
+}
+
+test "protected audio plays through EME once its licence arrives" {
+    provide { std.sys.Host, js.Quick, js.OpSymbols, Ops, net.Curl, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let lab = new_lab()?
+        defer Lab.free(move lab)
+        lab.with_media()?
+        let log = lab.run(r#"
+const a = fresh();
+audio.src = URL.createObjectURL(a.ms);
+audio.addEventListener("waitingforkey", () => L("waitingforkey"));
+await fill(a.ms, a.opened, bytes);
+const mk = await keys();
+await audio.setMediaKeys(mk);
+await audio.play();
+await later(20);
+L("ready");
+        "#)?
+        assert log == ["ready"]
+        std.hot.with_box_mut<Native, ()>(lab.e.native) { mut n => protect(mut n.buffers[0]) }
+        let log = lab.run(r#"
+audio.currentTime = 1;
+await next(audio, "waitingforkey");
+const s = audio.mediaKeys.createSession();
+await s.generateRequest("cenc", new Uint8Array([1]));
+await s.update(new Uint8Array([9]));
+await later(60);
+L(audio.currentTime > 1);
+        "#)?
+        assert log[log.len() - 1] == "true"
+        let decrypted = std.hot.with_box<Native, u64>(lab.e.native) { n => n.medias[0].counters.decoded_decrypted_frames }
+        assert decrypted > 0
+    }
+}
+
+test "a video source buffer is refused by the native side too" {
+    provide { std.sys.Host, drm.Cdm, drm.Pulse, drm.SpeakerThreads } {
+        let n = Native.new(.Fake(0), .Fake(0))
+        let _ = n.run("ms_create", [])?
+        for t in ["video/mp4;codecs=\"avc1.42E01E\"", "video/mp4", "audio/mp4;codecs=\"mp4a.40.5\""] {
+            assert n.run("sb_add", [.Number(1.0), .Text(t.clone())])? == .Number(-1.0)
+        }
+        assert n.buffers.is_empty()
+        n.free()
+    }
+}

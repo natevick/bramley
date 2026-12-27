@@ -1,0 +1,162 @@
+namespace net
+
+pub const VERSION: str = "0.8.0"
+
+pub fn user_agent() -> str { "Bramley/$VERSION (${system()})" }
+
+pub fn system() -> str { if std.os.target() is .Linux { "linux" } else { "macos" } }
+
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+@derive(Copy, Eq, Show)
+pub struct Direct { pub connect_ms: u64, pub reply_ms: u64, pub max_body_bytes: u64 }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<Header> = []
+    pub body: Option<Vec<u8>> = .None
+    pub timeout_ms: u64 = 60_000
+    pub use_cache: bool = false
+    pub direct: Option<Direct> = .None
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub id: u64 = 0
+    pub status: u64 = 0
+    pub status_text: str = ""
+    pub url: str = ""
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub error: Option<str> = .None
+    pub too_large: bool = false
+}
+
+pub fn Response.failed(url: str, error: str) -> Response {
+    Response { url: url.clone(), error: .Some(error.clone()) }
+}
+
+pub fn field(headers: [Header], name: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { lines.push(h.value.clone()) }
+    }
+    if lines.is_empty() { .None } else { .Some(std.text.join(lines, ", ")) }
+}
+
+priv const FORBIDDEN: [str; 23] = [
+    "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+    "access-control-request-private-network", "connection", "content-length", "cookie", "cookie2", "date", "dnt",
+    "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade",
+    "user-agent", "via",
+]
+
+pub fn forbidden_request_header(name: str, value: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low.starts_with("proxy-") || low.starts_with("sec-") { return true }
+    for f in FORBIDDEN { if f == low { return true } }
+    if low != "x-http-method" && low != "x-http-method-override" && low != "x-method-override" { return false }
+    for part in value.split(",") {
+        let method = std.text.ascii_lower_str(part.trim())
+        if method == "connect" || method == "trace" || method == "track" { return true }
+    }
+    false
+}
+
+priv const METHODS: [str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
+
+priv fn is_token(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        let alphanumeric = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !alphanumeric && !"!#$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([b])) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn is_visible(bytes: [u8]) -> bool {
+    for b in bytes { if b != '\t' && (b < 32 || b > 126) { return false } }
+    true
+}
+
+pub fn problem(r: Request) -> Option<str> {
+    let known = false
+    for m in METHODS { if m == r.method { known = true } }
+    if !known { return .Some("the method is not supported") }
+    if r.method == "HEAD" && r.body.is_some() { return .Some("HEAD cannot have a body") }
+    for h in r.headers {
+        if !is_token(h.name) { return .Some("a header name is not valid") }
+        if !is_visible(std.bytes.of_str(h.value)) { return .Some("a header value is not valid") }
+    }
+    .None
+}
+
+pub fn reason(status: u64) -> str {
+    match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        102 => "Processing"
+        103 => "Early Hints"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        203 => "Non Authoritative Information"
+        204 => "No Content"
+        205 => "Reset Content"
+        206 => "Partial Content"
+        207 => "Multi-Status"
+        208 => "Already Reported"
+        226 => "IM Used"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        _ => ""
+    }
+}

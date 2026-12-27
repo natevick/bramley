@@ -1,0 +1,23 @@
+namespace engine.play
+
+test "the play flags and their defaults match bramley-play" {
+    provide { std.sys.SystemFs } {
+        let d = parse_args([])?
+        assert d.looping && d.max_seconds == 1_000_000_000.0 && d.tracks == 0 && d.track_seconds == 12.0 && d.status == "status.json"
+        let a = parse_args([
+            "--manifest-file", "pkg/drm/testdata/tears-audio-cbcs.m3u8", "--lic", "L", "--hls", "H", "--cdm", "C", "--output-device", "D",
+            "--sink-name", "S", "--status", "T", "--max-seconds", "40", "--audio-master-codecs", "", "--back-buffer", "5", "--max-buffer", "6.5",
+            "--scenario", "pause-seek", "--scenario-skip-pause", "--tracks", "10", "--track-seconds", "20", "--no-loop", "--hls-debug", "--manifest", "M",
+        ])?
+        assert a.cdm == "C" && a.device == .Some("D") && a.sink_name == "S" && a.status == "T" && a.max_seconds == 40.0
+        assert a.scenario && a.skip_pause && a.tracks == 10 && a.track_seconds == 20.0 && !a.looping && a.hls_debug
+        let shown = std.json.Value.parse(page_config(a))?
+        assert shown.get_view("loop") is .Some(l) && l.as_bool() == .Some(false)
+        assert shown.get_view("audioMasterCodecs") is .Some(c) && c.is_null()
+        assert shown.get_view("backBufferLength") is .Some(b) && b.as_f64() == .Some(5.0)
+        assert shown.get_view("manifestText") is .Some(m) && (m.as_str() ?? "").starts_with("#EXTM3U")
+        for bad in ["--nope", "--status", "--max-seconds x", "--scenario dance", "--manifest-file /nope", "--nope 1"] {
+            assert (try parse_args([w.clone() for w in bad.split(" ")])).is_err()
+        }
+    }
+}

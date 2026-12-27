@@ -1,0 +1,35 @@
+namespace net
+
+test "forbidden request headers match the fetch spec list plus User-Agent" {
+    let names = "Origin User-Agent Referer Cookie Host accept-charset Accept-Encoding Access-Control-Request-Headers Access-Control-Request-Method Access-Control-Request-Private-Network Connection Content-Length Cookie2 Date DNT Expect Keep-Alive Set-Cookie TE Trailer Transfer-Encoding Upgrade Via Proxy-Authorization Sec-Fetch-Mode"
+    for name in names.split(" ") { std.r#test.assert_msg(forbidden_request_header(name, "x"), name) }
+    assert forbidden_request_header(" origin ", "x")
+    assert forbidden_request_header("X-HTTP-Method-Override", "get, trace")
+    assert forbidden_request_header("X-Method-Override", "CONNECT")
+    assert !forbidden_request_header("Authorization", "Bearer x")
+    assert !forbidden_request_header("Content-Type", "application/json")
+    assert !forbidden_request_header("Music-User-Token", "x")
+    assert !forbidden_request_header("X-HTTP-Method-Override", "PATCH")
+    assert !forbidden_request_header("Accept", "audio/mp4")
+}
+
+test "a request that could split into two is refused" {
+    let ok = Request { url: "http://h/", headers: [Header { name: "X-A", value: "b\tc" }] }
+    assert problem(ok).is_none()
+    for value in ["a\r\nX-Evil: 1", "a\nb", "caf\u{e9}"] {
+        assert problem(Request { url: "http://h/", headers: [Header { name: "X-A", value: value.clone() }] }).is_some()
+    }
+    for name in ["", "X A", "X:A", "X\r\nY"] {
+        assert problem(Request { url: "http://h/", headers: [Header { name: name.clone(), value: "1" }] }).is_some()
+    }
+    for method in ["", "get", "CONNECT", "TRACE", "GET / HTTP/1.1\r\nX: y"] {
+        assert problem(Request { url: "http://h/", method: method.clone() }).is_some()
+    }
+}
+
+test "the user agent names Bramley, its version and the system it runs on" {
+    provide { std.sys.Host } {
+        let own = if std.sys.Fs.exists("/System/Library/CoreServices")? { "macos" } else { "linux" }
+        assert user_agent() == "Bramley/0.8.0 ($own)"
+    }
+}

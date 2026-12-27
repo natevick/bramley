@@ -1,0 +1,198 @@
+namespace bramley
+
+priv const RIGHT_BUTTON: u32 = 1 << ui.engine.BUTTON_SHIFT
+
+priv fn menu_id(key: str) -> ui.Id { ui.Id.root().child("root").child("song-menu").child(key).child("b") }
+
+priv fn tip_id(n: u64) -> ui.Id { ui.Id.root().child("root").child("tip").child("tip-$n").child("b") }
+
+fn Rig.has(r: Rig, id: ui.Id) -> bool { r.w.rect_of(id).is_some() }
+
+fn Rig.hover(mut r: Rig, x: f32, y: f32) { r.send(point(ui.engine.EV_MOVE, x, y)) }
+
+fn Rig.right_click(mut r: Rig, at: ui.Rect) {
+    let (x, y) = (at.x + 40.0, at.y + at.h / 2.0)
+    r.hover(x, y)
+    r.send(ui.engine.HostEvent { mods: RIGHT_BUTTON, ..point(ui.engine.EV_DOWN, x, y) })
+    r.send(ui.engine.HostEvent { mods: RIGHT_BUTTON, ..point(ui.engine.EV_UP, x, y) })
+    r.settle()
+}
+
+fn Rig.left_click(mut r: Rig, x: f32, y: f32) {
+    r.hover(x, y)
+    r.send(point(ui.engine.EV_DOWN, x, y))
+    r.send(point(ui.engine.EV_UP, x, y))
+    r.settle()
+}
+
+fn Rig.offers(mut r: Rig, source: Source, n: u64) -> bool {
+    let .Some(at) = r.row(source, n) else { return false }
+    r.right_click(at)
+    r.has(menu_id("menu-next")) && r.has(menu_id("menu-last"))
+}
+
+fn Rig.rest(mut r: Rig, at: ui.Rect, ns: u64) {
+    r.hover(at.x + at.w / 2.0, at.y + at.h / 2.0)
+    r.settle()
+    r.now += ns
+    r.step()
+}
+
+fn Rig.tip(r: Rig) -> str { r.w.a11y.speak(tip_id(0)) }
+
+fn Rig.whole_tip(r: Rig) -> str {
+    let lines: Vec<str> = []
+    for n in 0..6 {
+        let said = r.w.a11y.speak(tip_id(n))
+        if !said.is_empty() { lines.push(said.replace(", text", "")) }
+    }
+    std.text.join(lines, " ")
+}
+
+test "a right click on a song offers play next and add to queue and plays nothing itself" {
+    let r = songs(20)
+    assert r.offers(SONGS, 3) && r.actions() == []
+    assert r.w.a11y.speak(menu_id("menu-next")) == "Play next, button" && r.w.a11y.speak(menu_id("menu-last")) == "Add to queue, button"
+    assert r.click(menu_id("menu-next")) && r.actions() == [.PlayNext("i.4")]
+    assert !r.has(menu_id("menu-next"))
+    assert r.offers(SONGS, 5) && r.click(menu_id("menu-last")) && r.actions() == [.QueueAdd("i.6")]
+}
+
+test "found songs, a playlist's tracks and an artist's songs have the menu and nothing else does" {
+    let found = searched(.Ok(.Search(found(2, 2))))
+    let kinds = [found.offers(.Found, n) for n in 0..8]
+    assert kinds == [false, false, true, true, false, false, false, false]
+    let tracks = listing(.Playlist("p.1"), made(.LibrarySongs, 0, 5))
+    assert tracks.offers(.List(.Tracks), 0)
+    let grid = listing(.Albums, made(.LibraryAlbums, 0, 5))
+    assert !grid.offers(ALBUMS, 0)
+    let one = album(5, 1100.0, 800.0)
+    assert !one.offers(.Album, 0)
+    let artists = listing(.Artists, made(.LibraryArtists, 0, 5))
+    assert !artists.offers(ARTISTS, 0)
+}
+
+test "the menu closes on escape, a click elsewhere, a scroll and a change of page" {
+    let r = songs(20)
+    assert r.offers(SONGS, 3)
+    r.key(ESCAPE, PLAIN)
+    assert !r.has(menu_id("menu-next")) && r.a.screens.shell.route == .Songs
+    assert r.offers(SONGS, 3)
+    let other = r.row(SONGS, 9) ?? ui.Rect.zero()
+    r.left_click(other.right() - 20.0, other.y + 8.0)
+    assert !r.has(menu_id("menu-next")) && r.actions().len() == 1
+    assert r.offers(SONGS, 3)
+    r.send(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -160, t_ns: 0 })
+    r.settle()
+    assert !r.has(menu_id("menu-next"))
+    assert r.offers(SONGS, 6)
+    r.a.update(.Nav(.Go(.Albums)))
+    r.settle()
+    assert !r.has(menu_id("menu-next"))
+}
+
+test "an open menu keeps the arrow keys and stays inside a small window" {
+    let r = listing(.Songs, made(.LibrarySongs, 0, 60))
+    r.a.w = 360.0
+    r.a.h = 480.0
+    r.settle()
+    for n in 0..60 {
+        if r.row(SONGS, n) is .Some(at) && at.y > 40.0 && at.bottom() < r.a.frame().content.bottom() {
+            r.right_click(ui.Rect.new(300.0, at.y, 10.0, at.h))
+            let (top, bottom) = ((r.w.rect_of(menu_id("menu-next")) ?? ui.Rect.zero()), (r.w.rect_of(menu_id("menu-last")) ?? ui.Rect.zero()))
+            assert top.w > 0.0 && top.x >= 0.0 && top.right() <= 360.0 && top.y >= 0.0 && bottom.bottom() <= 480.0
+        }
+    }
+    assert r.a.menu.is_some()
+    r.key(DOWN, PLAIN)
+    r.key(RIGHT, PLAIN)
+    assert r.a.menu.is_some() && r.actions() == [] && r.a.ringed.is_none()
+}
+
+test "a right click reaches no button and an open queue covers the songs below it" {
+    let r = songs(20)
+    let row = r.row(SONGS, 2) ?? ui.Rect.zero()
+    r.right_click(r.rect("side-Albums"))
+    assert r.a.screens.shell.route == .Songs && r.a.menu.is_none()
+    r.a.w = 700.0
+    r.a.update(.Nav(.ToggleQueue))
+    r.settle()
+    let panel = r.a.frame().queue ?? ui.Rect.zero()
+    r.right_click(ui.Rect.new(panel.x + 10.0, row.y, 10.0, row.h))
+    assert panel.w > 0.0 && r.a.menu.is_none()
+}
+
+test "signing out takes the menu away with the songs" {
+    let r = songs(20)
+    assert r.offers(SONGS, 3)
+    r.a.model.signed_in = false
+    r.settle()
+    assert !r.has(menu_id("menu-next"))
+}
+
+test "resting on the volume shows its percentage after half a second and leaving takes it away" {
+    let r = Rig.with(50, started(5), 1100.0, 800.0)
+    let slider = r.rect("volume")
+    r.rest(slider, 400_000_000)
+    assert !r.has(tip_id(0)) && r.a.due() is .Some(at) && at <= 500_000_000
+    r.now += 100_000_000
+    r.step()
+    assert r.tip() == "50%, text" && (r.w.rect_of(tip_id(0)) ?? ui.Rect.zero()).bottom() < slider.y
+    r.a.update(.Volume { ratio: 0.8, done: true })
+    r.settle()
+    assert r.tip() == "80%, text"
+    r.hover(500.0, 300.0)
+    r.settle()
+    assert !r.has(tip_id(0))
+}
+
+test "the folded volume shows its percentage too, and a click hides it until the pointer moves" {
+    let r = Rig.with(50, started(5), 799.0, 700.0)
+    assert r.click(spot_id("volume-menu"))
+    let slider = r.w.rect_of(ui.Id.root().child("root").child("popup").child("volume").child("b")) ?? ui.Rect.zero()
+    r.rest(slider, 600_000_000)
+    assert r.tip() == "50%, text"
+    let wide = Rig.with(50, started(5), 1100.0, 800.0)
+    let at = wide.rect("volume")
+    wide.rest(at, 600_000_000)
+    assert wide.has(tip_id(0))
+    wide.left_click(at.x + 50.0, at.y + at.h / 2.0)
+    wide.now += 900_000_000
+    wide.settle()
+    assert !wide.has(tip_id(0))
+    wide.rest(at, 600_000_000)
+    assert wide.has(tip_id(0))
+}
+
+test "a long title, artist or album name shows in full on hover and a short one shows nothing" {
+    let m = started(5)
+    m.shown.title = .Some("Synthetic Song One (feat. Fixture Artist, Fixture Guest and Yet Another Fixture Guest) - Extended Mix")
+    m.shown.artist = .Some("Fixture Artist, Fixture Guest, Another Fixture Guest, Yet Another Fixture Guest")
+    let r = Rig.with(50, move m, 1100.0, 800.0)
+    r.rest(r.rect("bar-title"), 600_000_000)
+    assert r.whole_tip() == "Synthetic Song One (feat. Fixture Artist, Fixture Guest and Yet Another Fixture Guest) - Extended Mix"
+    r.rest(r.rect("bar-artist"), 600_000_000)
+    assert r.whole_tip() == "Fixture Artist, Fixture Guest, Another Fixture Guest, Yet Another Fixture Guest"
+    let short = Rig.with(50, started(5), 1100.0, 800.0)
+    short.rest(short.rect("bar-title"), 600_000_000)
+    assert !short.has(tip_id(0))
+    let items = made(.LibraryAlbums, 0, 2)
+    items[0].name = .Some("An Album Name That Is Much Too Long For Its Small Cell")
+    let grid = listing(.Albums, move items)
+    let cell = grid.row(ALBUMS, 0) ?? ui.Rect.zero()
+    grid.rest(ui.Rect.new(cell.x, cell.bottom() + 4.0, cell.w, 16.0), 600_000_000)
+    assert grid.tip() == "An Album Name That Is Much Too Long For Its Small Cell, text"
+    let next = grid.row(ALBUMS, 1) ?? ui.Rect.zero()
+    grid.rest(ui.Rect.new(next.x, next.bottom() + 4.0, next.w, 16.0), 600_000_000)
+    assert !grid.has(tip_id(0))
+}
+
+test "a resting pointer wakes the window once and then lets it sleep" {
+    let r = Rig.with(50, signed_in(), 1100.0, 800.0)
+    r.hover(500.0, 300.0)
+    assert r.a.due().is_none()
+    r.rest(r.rect("bar-title"), 600_000_000)
+    assert r.a.due().is_none() && !r.a.dirty
+    r.rest(r.rect("volume"), 600_000_000)
+    assert r.a.due().is_none() && r.has(tip_id(0))
+}

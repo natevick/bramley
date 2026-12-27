@@ -1,0 +1,61 @@
+namespace player
+
+priv const DEVELOPER: str = "dev-token-not-a-jwt-0123456789"
+priv const USER: str = "user-token-opaque-0123456789"
+
+layer Offline: api.Http, desk.Keyring {
+    fn send(_request: api.Request) -> api.Response fails { api.HttpError } { fail .Transport("offline") }
+    fn open() -> Option<bool> { .None }
+    fn read(_service: str) -> Option<std.Redacted<str>> fails { desk.KeyringError } { fail .Locked }
+    fn write(_service: str, _secret: std.Redacted<str>) fails { desk.KeyringError } { fail .Locked }
+    fn delete(_service: str) fails { desk.KeyringError } { fail .Locked }
+    fn locked() -> bool { true }
+}
+
+priv fn stored(dir: str) -> Keys { Keys.new(desk.Credentials.new(.Some(.File), "bramley-test", dir), desk.DeveloperToken.new(.None, "$dir/cache", dir)) }
+
+priv fn booted(keys: Keys) -> Result<Tokens, StartError> needs { api.Http, desk.Keyring, std.sys.Clock, std.sys.Fs } {
+    keys.user.with({ u => keys.developer.with({ d => try boot(u, d) }) })
+}
+
+test "boot hands over the stored tokens, prints neither, and a missing user token is signed out" {
+    provide { std.sys.Host, Offline } {
+        let dir = std.r#test.TempDir.with_prefix("player-boot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/developer-token", "$DEVELOPER\n")?
+        std.sys.write_text("${dir.path()}/music-user-token", "$USER\n")?
+        let keys = stored(dir.path())
+        defer Keys.free(move keys)
+        let got = booted(keys)
+        assert got is .Ok(t) && t.developer.eq_str(DEVELOPER) && t.user.eq_str(USER)
+        let shown = if got is .Ok(t) { "refused ${t.user} for ${t.developer}" } else { "" }
+        assert shown == "refused <REDACTED> for <REDACTED>"
+        let raw = "refused $USER for $DEVELOPER"
+        assert js.redact(raw, [DEVELOPER, USER]) == "refused <redacted> for <redacted>"
+        std.sys.Fs.remove("${dir.path()}/music-user-token")?
+        std.sys.Fs.remove("${dir.path()}/developer-token")?
+        assert booted(keys) is .Err(why) && why == .SignedOut
+    }
+}
+
+test "a missing developer token or a locked keyring is a failed start, not a sign-out" {
+    provide { std.sys.Host, Offline } {
+        let dir = std.r#test.TempDir.with_prefix("player-boot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/music-user-token", USER)?
+        let keys = stored(dir.path())
+        defer Keys.free(move keys)
+        assert booted(keys) is .Err(why) && why is .Failed(text) && !text.is_empty()
+        let locked = Keys.new(desk.Credentials.new(.None, "bramley-test", dir.path()), desk.DeveloperToken.new(.None, dir.path(), dir.path()))
+        defer Keys.free(move locked)
+        assert booted(locked) is .Err(why) && why == .Failed("the system keyring did not answer; unlock it and try again")
+    }
+}
+
+test "the config never prints a token, and the default loads Apple's own musickit.js over https" {
+    let c = Config {}
+    assert "$c".contains("snapshot_every_ns: 250000000") && !"$c".contains("redact")
+    assert c.https_only && c.musickit_url == "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
+    let t = Tokens { developer: std.Redacted.new<str>("a\"b"), user: std.Redacted.new<str>("u") }
+    assert setup_js(t, c.musickit_url) == "globalThis.__bramley_player = {\"developerToken\":\"a\\\"b\",\"userToken\":\"u\",\"musickitUrl\":\"$MUSICKIT_URL\",\"build\":\"${net.VERSION}\",\"commandWaitMs\":5000,\"storefrontDeadlineMs\":10000,\"storefrontBackoffMs\":[250,750],\"queueShown\":50};"
+}

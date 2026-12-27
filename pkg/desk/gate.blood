@@ -1,0 +1,46 @@
+namespace desk.gate
+
+priv fn answered(served: std.sync.Atomic<u64>, line: str) -> Option<str> {
+    if line.contains("\"nope\"") { return .None }
+    .Some("{\"seq\":${served.fetch_add(1, .SeqCst) + 1}}")
+}
+
+priv fn launch(slot: desk.Slot) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
+    match (try slot.claim(desk.wire(["now"]))) {
+        .Ok(held) => {
+            let (lock, listener) = desk.Held.lock_and_listener(move held)
+            defer std.sys.Fs.close_quiet(move lock)
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.write_out("first\n")?
+            let served: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            slot.serve(listener) { line => answered(served, line) }
+            0
+        }
+        .Err(.Running(reply)) => {
+            std.sys.Stdio.write_out("handed over: $reply\n")?
+            0
+        }
+        .Err(.Unguarded(e)) => {
+            std.sys.Stdio.eprintln("unguarded: ${e.kind}")
+            1
+        }
+        .Err(.Declined) | .Err(.Unanswered) => 1,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } {
+    let args: Vec<str> = [a.clone() for a in std.os.args()]
+    try {
+        let slot = desk.own_slot()?
+        if desk.is_command(args) { desk.client(slot, args)? } else { launch(slot)? }
+    } catch {
+        desk.Failure { code, why } => {
+            std.sys.Stdio.eprintln("bramley: $why")
+            code
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bramley: $kind")
+            1
+        }
+    }
+}

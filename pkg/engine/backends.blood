@@ -1,0 +1,349 @@
+namespace engine
+
+pub enum SinkMaker {
+    Pulse { app_name: str, device: Option<str>, server: Option<str> }
+    Fake(u64)
+}
+
+pub enum CdmMaker {
+    Widevine(str)
+    Fake(u64)
+}
+
+@derive(Copy)
+pub enum Sink {
+    Pulse(drm.Speaker)
+    Fake(u64)
+}
+
+@derive(Copy)
+pub enum Cdm {
+    Widevine(u64)
+    Fake(u64)
+}
+
+pub struct FakeSink {
+    pub writes: Vec<(i64, u64)> = []
+    pub queue: Vec<(i64, u64)> = []
+    pub played: u64 = 0
+    pub written: u64 = 0
+    pub rate: u32 = 0
+    pub latency: u64 = 0
+    pub paused: bool = false
+    pub gain: f32 = 0.0
+    pub flushes: u64 = 0
+    pub position: Option<i64> = .None
+    pub drain_requested: bool = false
+    pub failed: bool = false
+    pub closed: bool = false
+    pub cork_positions: Vec<Option<i64>> = []
+    pub underflows: u64 = 0
+    pub late_underflows: u64 = 0
+}
+
+pub struct FakeSinks { pub ids: Vec<u64> = [], pub latency: u64 = 0 }
+
+pub struct FakeCdm {
+    pub message_first: bool = false
+    pub has_key: bool = false
+    pub events: Vec<drm.CdmEvent> = []
+    pub decrypts: u64 = 0
+    pub certificate: Vec<u8> = []
+    pub allow_persistent_state: Option<bool> = .None
+    pub next_timer_ms: Option<u64> = .None
+}
+
+pub struct FakeCdms { pub ids: Vec<u64> = [], pub message_first: bool = false, pub refuses: bool = false }
+
+pub const FAKE_KID: [u8; 16] = [7; 16]
+pub const FAKE_KEY: u8 = 0x5a
+
+pub fn FakeSink.advance(mut s: FakeSink, frames: u64) {
+    if s.paused { return }
+    let left = frames
+    while left > 0 && !s.queue.is_empty() {
+        let (pts, n) = s.queue[0]
+        let took = std.num.min(left, n)
+        let at = pts + frames_to_us(took, s.rate)
+        if took == n { s.queue.drop_front(1) } else { s.queue[0] = (at, n - took) }
+        s.played += took
+        s.position = .Some(at)
+        left -= took
+    }
+}
+
+pub fn frames_to_us(frames: u64, rate: u32) -> i64 {
+    std.u64.saturating_mul(frames, 1_000_000).to_i64() / std.num.max(rate, 1).to_i64()
+}
+
+pub fn SinkMaker.open(m: SinkMaker) -> Option<Sink> needs { drm.Pulse, drm.SpeakerThreads } {
+    match m {
+        .Pulse { app_name, device, server } => {
+            let options = drm.OutputOptions { app_name: app_name.clone(), device: device.clone(), server: server.clone() }
+            let opened = try drm.Speaker.open(move options)
+            if opened is .Ok(s) { .Some(.Pulse(s)) } else { .None }
+        }
+        .Fake(all) => {
+            let latency = std.hot.with_box<FakeSinks, u64>(all) { x => x.latency }
+            let id = std.hot.box_new<FakeSink>(FakeSink { latency })
+            std.hot.with_box_mut<FakeSinks, ()>(all) { mut x => x.ids.push(id) }
+            .Some(.Fake(id))
+        }
+    }
+}
+
+pub fn Sink.close(s: Sink) needs { drm.Pulse, drm.SpeakerThreads } {
+    match s {
+        .Pulse(p) => p.close()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.closed = true }
+    }
+}
+
+pub fn Sink.write(s: Sink, pts_us: i64, rate: u32, channels: u64, move samples: Vec<i16>) needs { drm.Pulse } {
+    match s {
+        .Pulse(p) => p.write(pts_us, rate, channels, move samples)
+        .Fake(id) => {
+            let frames = samples.len() / channels
+            std.hot.with_box_mut<FakeSink, ()>(id) {
+                mut x => {
+                    x.rate = rate
+                    x.writes.push((pts_us, frames))
+                    x.queue.push((pts_us, frames))
+                    x.written += frames
+                }
+            }
+        }
+    }
+}
+
+pub fn Sink.played_frames(s: Sink) -> u64 {
+    match s {
+        .Pulse(p) => p.played_frames()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, u64>(id) { mut x => std.num.min(x.written, x.played + x.latency) }
+    }
+}
+
+pub fn Sink.position_us(s: Sink) -> Option<i64> {
+    match s {
+        .Pulse(p) => p.position_us()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, Option<i64>>(id) { mut x => x.position }
+    }
+}
+
+pub fn Sink.flush(s: Sink) needs { drm.Pulse } {
+    match s {
+        .Pulse(p) => p.flush()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, ()>(id) {
+            mut x => {
+                x.queue = []
+                x.flushes += 1
+                x.written = x.played
+                x.drain_requested = false
+            }
+        }
+    }
+}
+
+pub fn Sink.set_paused(s: Sink, paused: bool) needs { drm.Pulse } {
+    match s {
+        .Pulse(p) => p.set_paused(paused)
+        .Fake(id) => std.hot.with_box_mut<FakeSink, ()>(id) {
+            mut x => {
+                if paused && !x.paused { x.cork_positions.push(x.position) }
+                x.paused = paused
+            }
+        }
+    }
+}
+
+pub fn Sink.set_gain(s: Sink, gain: f32) {
+    match s {
+        .Pulse(p) => p.set_gain(gain)
+        .Fake(id) => std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.gain = gain }
+    }
+}
+
+pub fn Sink.drain(s: Sink) needs { drm.Pulse } {
+    match s {
+        .Pulse(p) => p.drain()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, ()>(id) { mut x => x.drain_requested = true }
+    }
+}
+
+pub fn Sink.drained(s: Sink) -> bool {
+    match s {
+        .Pulse(p) => p.drained()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, bool>(id) { mut x => x.drain_requested && x.queue.is_empty() }
+    }
+}
+
+pub fn Sink.failed(s: Sink) -> bool {
+    match s {
+        .Pulse(p) => p.failed()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, bool>(id) {
+            mut x => {
+                x.underflows += x.late_underflows
+                x.late_underflows = 0
+                x.failed
+            }
+        }
+    }
+}
+
+pub fn Sink.take_underflows(s: Sink) -> u64 {
+    match s {
+        .Pulse(p) => p.take_underflows()
+        .Fake(id) => std.hot.with_box_mut<FakeSink, u64>(id) {
+            mut x => {
+                let n = x.underflows
+                x.underflows = 0
+                n
+            }
+        }
+    }
+}
+
+@inline
+priv fn widevine<R>(id: u64, f: |mut drm.Widevine| -> R from { f }) -> R {
+    let w = std.hot.box_take<drm.Widevine>(id)
+    let answer = f(mut w)
+    std.hot.box_put<drm.Widevine>(id, move w)
+    answer
+}
+
+pub fn CdmMaker.open(m: CdmMaker, persistent: bool) -> Cdm needs { drm.Cdm } fails { drm.CdmError } {
+    match m {
+        .Widevine(path) => {
+            let w = drm.Widevine.create(path, persistent)?
+            match std.hot.try_box_new<drm.Widevine>(move w) {
+                .Ok(id) => .Widevine(id)
+                .Err(back) => {
+                    drm.Widevine.close(move back)
+                    fail drm.CdmError { text: "no room for a CDM" }
+                }
+            }
+        }
+        .Fake(all) => {
+            let (message_first, refuses) = std.hot.with_box<FakeCdms, (bool, bool)>(all) { x => (x.message_first, x.refuses) }
+            if refuses { fail drm.CdmError { text: "the fake CDM refuses" } }
+            let id = std.hot.box_new<FakeCdm>(FakeCdm {
+                message_first, allow_persistent_state: .Some(persistent), events: [.Initialized(true)],
+            })
+            std.hot.with_box_mut<FakeCdms, ()>(all) { mut x => x.ids.push(id) }
+            .Fake(id)
+        }
+    }
+}
+
+pub fn Cdm.close(c: Cdm) needs { drm.Cdm } {
+    if c is .Widevine(id) { drm.Widevine.close(std.hot.box_into_inner<drm.Widevine>(id)) }
+}
+
+pub fn Cdm.set_server_certificate(c: Cdm, promise: u32, cert: [u8]) needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.set_server_certificate(promise, cert) }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, ()>(id) {
+            mut x => {
+                x.certificate = cert.to_vec()
+                x.events.push(.Resolve(promise))
+            }
+        }
+    }
+}
+
+pub fn Cdm.create_session(c: Cdm, promise: u32, kind: u32, init: [u8]) needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.create_session(promise, kind, init) }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, ()>(id) {
+            mut x => {
+                let session: drm.CdmEvent = .NewSession { promise, sid: "s1" }
+                let message: drm.CdmEvent = .Message { sid: "s1", kind: 0, body: [99, 104, 97, 108, 108, 101, 110, 103, 101] }
+                if x.message_first {
+                    x.events.push(move message)
+                    x.events.push(move session)
+                } else {
+                    x.events.push(move session)
+                    x.events.push(move message)
+                }
+            }
+        }
+    }
+}
+
+pub fn Cdm.update_session(c: Cdm, promise: u32, sid: str, response: [u8]) needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.update_session(promise, sid, response) }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, ()>(id) {
+            mut x => {
+                if response == std.bytes.of_str("bad") {
+                    x.events.push(.Reject { promise, exception: 2, system_code: 0, message: "rejected license" })
+                } else {
+                    x.has_key = true
+                    x.events.push(.Keys { sid: sid.clone(), keys: [drm.KeyState { kid: FAKE_KID.to_vec(), status: 0 }] })
+                    x.events.push(.Resolve(promise))
+                }
+            }
+        }
+    }
+}
+
+pub fn Cdm.close_session(c: Cdm, promise: u32, sid: str) needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.close_session(promise, sid) }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, ()>(id) {
+            mut x => {
+                x.events.push(.Resolve(promise))
+                x.events.push(.Closed(sid.clone()))
+            }
+        }
+    }
+}
+
+pub fn Cdm.remove_session(c: Cdm, promise: u32, sid: str) needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.remove_session(promise, sid) }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, ()>(id) { mut x => x.events.push(.Resolve(promise)) }
+    }
+}
+
+pub fn Cdm.decrypt(c: Cdm, s: drm.EncryptedSample, mut out: Vec<u8>) -> drm.Decrypted needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.decrypt(s, mut out) }
+        .Fake(id) => {
+            let known = std.hot.with_box_mut<FakeCdm, bool>(id) {
+                mut x => {
+                    let ok = x.has_key && s.kid == FAKE_KID.to_vec()
+                    if ok { x.decrypts += 1 }
+                    ok
+                }
+            }
+            if !known { return .NoKey }
+            out = [b ^ FAKE_KEY for b in s.data]
+            .Done
+        }
+    }
+}
+
+pub fn Cdm.poll(c: Cdm) -> Vec<drm.CdmEvent> needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.poll() }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, Vec<drm.CdmEvent>>(id) { mut x => std.mem.take(mut x.events) }
+    }
+}
+
+pub fn Cdm.next_timer_ms(c: Cdm) -> Option<u64> needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => w.next_timer_ms() }
+        .Fake(id) => std.hot.with_box_mut<FakeCdm, Option<u64>>(id) { mut x => x.next_timer_ms }
+    }
+}
+
+@derive(std.Json)
+pub struct CdmStatus { pub version: str = "", pub logs: Vec<str> = [], pub error: Option<str> = .None }
+
+pub fn Cdm.describe(c: Cdm) -> CdmStatus needs { drm.Cdm } {
+    match c {
+        .Widevine(id) => widevine(id) { mut w => CdmStatus { version: w.version(), logs: w.logs() } }
+        .Fake(_) => CdmStatus { version: "fake" }
+    }
+}

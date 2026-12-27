@@ -1,0 +1,86 @@
+namespace bramley_dev
+
+priv const MAX_SECONDS: f64 = 86_400.0
+priv const NS_PER_SECOND: f64 = 1_000_000_000.0
+
+@derive(Eq, Show)
+pub struct BadFlag { pub why: str }
+
+pub struct Errand {
+    pub shot: Option<str> = .None
+    pub after: u64 = 0
+    pub route: Option<desk.Route> = .None
+    pub term: Option<str> = .None
+    pub scroll_end: Option<u64> = .None
+}
+
+pub struct Flags {
+    pub api_base: str = ""
+    pub musickit: str = ""
+    pub token_url: str = ""
+    pub plan: Errand = Errand {}
+    pub rest: Vec<str> = []
+}
+
+priv fn takes_value(flag: str) -> bool {
+    match flag {
+        "--status" | "--api-base" | "--musickit" | "--developer-token-url" | "--screenshot" | "--after" | "--route" | "--search" | "--scroll-end" => true,
+        _ => false,
+    }
+}
+
+pub fn Flags.read(args: [str]) -> Flags fails { BadFlag } {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() && takes_value(args[i]) {
+        if i + 1 >= args.len() { fail BadFlag { why: "${args[i]} needs a value" } }
+        f.take(args[i], args[i + 1])?
+        i += 2
+    }
+    for arg in args[i..] { f.rest.push(arg.clone()) }
+    if !f.musickit.is_empty() && f.api_base.is_empty() { fail BadFlag { why: "--musickit needs --api-base" } }
+    f
+}
+
+priv fn Flags.take(mut f: Flags, flag: str, value: str) fails { BadFlag } {
+    match flag {
+        "--status" => {
+            f.rest.push(flag.clone())
+            f.rest.push(value.clone())
+        }
+        "--api-base" => f.api_base = on_this_machine(flag, value)?,
+        "--musickit" => f.musickit = on_this_machine(flag, value)?,
+        "--developer-token-url" => {
+            if !token_address(value) { fail BadFlag { why: "$flag takes an https address, or http://127.0.0.1:PORT" } }
+            f.token_url = value.clone()
+        }
+        "--screenshot" => {
+            if value.is_empty() { fail BadFlag { why: "$flag needs a path" } }
+            f.plan.shot = .Some(value.clone())
+        }
+        "--after" => f.plan.after = seconds(flag, value)?,
+        "--scroll-end" => f.plan.scroll_end = .Some(seconds(flag, value)?),
+        "--search" => f.plan.term = .Some(value.clone()),
+        _ => {
+            let asked = try { desk.parse(["open", value.clone()])? } catch { desk.Usage { why } => fail BadFlag { why: "$flag: $why" } }
+            let .Go(route) = asked else { fail BadFlag { why: "$flag takes a view" } }
+            f.plan.route = .Some(route.clone())
+        }
+    }
+}
+
+priv fn on_this_machine(flag: str, value: str) -> str fails { BadFlag } {
+    if !local(value) { fail BadFlag { why: "$flag takes an address on this machine" } }
+    value.clone()
+}
+
+pub fn token_address(url: str) -> bool {
+    for i in 0..url.len() { if url.byte(i) <= ' ' || url.byte(i) > '~' { return false } }
+    local(url) || (url.starts_with("https://") && url.len() > "https://".len())
+}
+
+priv fn seconds(flag: str, value: str) -> u64 fails { BadFlag } {
+    let n = (try std.num.parse_f64(value)).ok() ?? -1.0
+    if !(n >= 0.0 && n <= MAX_SECONDS) { fail BadFlag { why: "$flag takes seconds, not ${std.json.encode(value.clone())}" } }
+    (n * NS_PER_SECOND).to_u64()
+}

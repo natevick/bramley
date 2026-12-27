@@ -1,0 +1,119 @@
+namespace combined
+
+priv const USAGE: str = "usage: combined --server ADDRESS --sink NAME --cdm FILE --playlist FILE [--seconds N] [--musickit] [--trim] [--one-driver] [--hold-all] [--sabotage-stop]"
+
+@derive(Copy, Eq)
+pub enum Sabotage { None, Stop }
+
+pub struct Options {
+    pub server: str = ""
+    pub sink: str = ""
+    pub cdm: str = ""
+    pub playlist: str = ""
+    pub seconds: f64 = 95.0
+    pub sabotage: Sabotage = .None
+    pub musickit: bool = false
+    pub trim: bool = false
+    pub one_driver: bool = false
+    pub plan: window.Plan = window.Plan {}
+}
+
+pub fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at].clone()
+        at += 1
+        match flag {
+            "--musickit" => { o.musickit = true; continue }
+            "--trim" => { o.trim = true; continue }
+            "--one-driver" => { o.one_driver = true; continue }
+            "--hold-all" => { o.plan.hold_all = true; continue }
+            "--sabotage-stop" => { o.sabotage = .Stop; continue }
+            _ => {}
+        }
+        if at == args.len() { return .None }
+        let value = args[at].clone()
+        at += 1
+        match flag {
+            "--server" => o.server = value
+            "--sink" => o.sink = value
+            "--cdm" => o.cdm = value
+            "--playlist" => o.playlist = value
+            "--seconds" => o.seconds = std.num.parse_f64(value) ?? 0.0
+            _ => { return .None }
+        }
+    }
+    if o.server.is_empty() || o.sink.is_empty() || o.cdm.is_empty() || o.playlist.is_empty() || o.seconds <= 0.0 { return .None }
+    .Some(o)
+}
+
+pub extern service Heap {
+    fn trim(keep: u64) -> i32 = "malloc_trim"
+}
+
+extern service Drivers {
+    fn pick_one(drm: std.ffi.CStr) -> i32 = "bcomb_one_driver"
+}
+
+extern service Threads {
+    fn create(mut thread: u64, attributes: u64, run: std.ffi.CFn<fn(u64) -> u64>, state: u64) -> i32 = "pthread_create"
+    fn try_join(thread: u64, mut result: u64) -> i32 = "pthread_tryjoin_np"
+    fn join(thread: u64, mut result: u64) -> i32 = "pthread_join"
+    @c_symbol("bcomb_sound") fn sound() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bcomb_script") fn script() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+@c_fn("bcomb_sound")
+pub fn sound(state: u64) -> u64 {
+    let _ = state
+    provide { std.sys.Host, std.tasks.PoolTasks, drm.Cdm, drm.Pulse, drm.PulseCallbacks, net.Curl, Heap } {
+        let .Some(a) = parse_args(std.os.args()) else { return 1 }
+        let result: Result<u64, Error> = try play(a)
+        match move result {
+            .Ok(failed) => failed
+            .Err(e) => {
+                std.sys.Stdio.eprintln("FAIL playback: ${e.text}")
+                1
+            }
+        }
+    }
+}
+
+@c_fn("bcomb_script")
+pub fn script(state: u64) -> u64 {
+    let _ = state
+    provide { std.sys.Host, js.Quick, js.OpSymbols, net.Curl } {
+        let .Some(a) = parse_args(std.os.args()) else { return 1 }
+        let held: Result<(), js.Error> = try hold_musickit(a.seconds)
+        if held is .Err(e) {
+            std.sys.Stdio.eprintln("MUSICKIT failed: ${e.text}")
+            return 1
+        }
+        0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(a) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { ui.WindowHost, Threads, Drivers } {
+        if a.one_driver { std.sys.Stdio.eprintln("ONE DRIVER ${Drivers.pick_one(c"/sys/class/drm")} (1 chosen, 0 left alone, -1 tried and undone)") }
+        let sound: u64 = 0
+        let script: u64 = 0
+        if Threads.create(mut sound, 0, Threads.sound(), 0) != 0 { return 3 }
+        if a.musickit && Threads.create(mut script, 0, Threads.script(), 0) != 0 { return 3 }
+        let failed: u64 = 1
+        let joined = false
+        let shown = window.scroll(a.plan) {
+            if !joined { joined = Threads.try_join(sound, mut failed) == 0 }
+            joined
+        }
+        if !joined { let _ = Threads.join(sound, mut failed) }
+        let silent: u64 = 0
+        if a.musickit { let _ = Threads.join(script, mut silent) }
+        if shown == 0 && failed == 0 { 0 } else { 1 }
+    }
+}

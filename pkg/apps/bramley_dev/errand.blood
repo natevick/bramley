@@ -1,0 +1,139 @@
+namespace bramley_dev
+
+priv const REPLY_NS: u64 = 10_000_000_000
+priv const WAITING: i32 = 0
+priv const TAKEN: i32 = 1
+
+extern service Snap {
+    fn want() = "bramley_snap_want"
+    fn arm() = "bramley_snap_arm"
+    fn state() -> i32 = "bramley_snap_state"
+    fn width() -> u32 = "bramley_snap_width"
+    fn height() -> u32 = "bramley_snap_height"
+    fn pixels(mut out: [u8]) -> i32 = "bramley_snap_pixels"
+}
+
+pub struct Drive { priv plan: Errand, priv born: u64, priv begun: bool }
+
+pub fn Drive.new(plan: Errand, born: u64) -> Drive { Drive { plan: plan.clone(), born, begun: false } }
+
+pub fn Drive.due(d: Drive, now: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for after in [d.plan.scroll_end, if d.plan.shot.is_some() { .Some(d.plan.after) } else { .None }] {
+        if after is .Some(ns) && d.born + ns > now { next = .Some(std.num.min(next ?? std.u64.MAX, d.born + ns)) }
+    }
+    next
+}
+
+pub fn Drive.step(mut d: Drive, mut a: bramley.App, at: bramley.Moment) -> bool {
+    if !d.begun {
+        d.begun = true
+        if d.plan.route is .Some(route) {
+            a.screens.shell.route = route.clone()
+            a.dirty = true
+        }
+        if d.plan.term is .Some(term) {
+            a.screens.shell.query = term.clone()
+            a.dirty = true
+        }
+    }
+    if a.model.signed_in && d.plan.term is .Some(term) {
+        a.screens.search.enter(term, at.now)
+        a.dirty = true
+        d.plan.term = .None
+    }
+    if d.plan.scroll_end is .Some(ns) && at.now >= d.born + ns {
+        a.screens.shell.apply(.Scroll(.End))
+        a.dirty = true
+        d.plan.scroll_end = .None
+    }
+    let shoot = d.plan.shot.is_some() && at.frames > 0 && at.now >= d.born + d.plan.after
+    if shoot { a.dirty = true }
+    shoot
+}
+
+priv fn let_go(move hub: Shared<Mutex<Drive>>) { Shared.release_with(move hub) { move m => let _ = Mutex.into_inner(move m) } }
+
+priv fn hold(plan: Errand, born: u64) -> Shared<Mutex<Drive>> { Shared.new_mutex<Drive>(Drive.new(plan, born)) }
+
+pub layer Driver(plan: Errand, born: u64): bramley.Extra needs { Snap, std.sys.Fs, std.sys.Stdio } {
+    let hub: Shared<Mutex<Drive>> = hold(plan, born)
+    defer let_go(move hub)
+    fn after_pass(mut a: bramley.App, at: bramley.Moment) -> bramley.Wish {
+        let (shoot, due) = Shared.with_mutex(hub, { mut d => (d.step(mut a, at), d.due(at.now)) })
+        if !shoot { return bramley.Wish { due } }
+        let state = Snap.state()
+        if state == WAITING {
+            Snap.arm()
+            return bramley.Wish { due }
+        }
+        let path = plan.shot ?? ""
+        if state != TAKEN || !kept(path) { std.sys.Stdio.eprintln("bramley: screenshot not written: $path") }
+        bramley.Wish { stop: true }
+    }
+}
+
+priv fn kept(path: str) -> bool needs { Snap, std.sys.Fs } {
+    let (w, h) = (Snap.width(), Snap.height())
+    let pixels: Vec<u8> = [0u8 for _ in 0..w.to_u64() * h.to_u64() * 4]
+    if Snap.pixels(mut pixels.items.slice_mut(0, pixels.len())) == 0 { return false }
+    let packed = try image.png_encode(image.Image { w, h, pixels: move pixels })
+    packed is .Ok(png) && (try std.sys.Fs.write(path, png)).is_ok()
+}
+
+pub fn answer_of(bytes: [u8]) -> api.Response fails { api.HttpError } {
+    let text = std.text.from_utf8_lossy(bytes)
+    let parts = try { std.text.split_once(text, "\r\n\r\n")? } catch { NotFound { .. } => fail .Transport("a broken answer") }
+    let words = std.text.split_whitespace(parts.before)
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.") { fail .Transport("a broken answer") }
+    let status = (try std.num.parse_u64(words[1])).ok() ?? 0
+    if status < 100 || status > 599 { fail .Transport("a broken answer") }
+    api.Response { status: status.to_u16(), headers: [], body: std.bytes.of_str(parts.after) }
+}
+
+priv fn talk(sock: std.os.Fd, ask: str, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let until = std.sync.wait_clock_ns() + REPLY_NS
+    std.sys.Net.set_nonblocking(sock, true)?
+    desk.send_all(sock, ask, until)?
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < limit {
+        if !desk.ready(sock, .Readable, .Some(until)) { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        if std.sys.Net.recv_upto(sock, mut reply, limit - reply.len())? == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move reply)
+}
+
+priv fn ask_here(url: str, limit: u64) -> api.Response needs { std.sys.Net, std.sys.Poll } fails { api.HttpError } {
+    let rest = url[BASE.len()..].clone()
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let port = (try std.num.parse_u64(rest[..slash])).ok() ?? 0
+    if port == 0 || port > 65_535 { fail .Transport("no such port") }
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let said = match move opened {
+        .Err(e) => fail .Transport("${e.kind}"),
+        .Ok(sock) => {
+            let got = try talk(sock, "GET $path HTTP/1.0\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n", limit)
+            std.sys.Net.close_quiet(move sock)
+            got
+        }
+    }
+    match said {
+        .Ok(bytes) => answer_of(bytes)?,
+        .Err(e) => fail .Transport("${e.kind}"),
+    }
+}
+
+pub layer TokenDoor(url: str): api.Http needs { api.Http, std.sys.Net, std.sys.Poll } {
+    fn send(request: api.Request) -> api.Response fails { api.HttpError } {
+        if request.url == url && local(url) { ask_here(url, request.limits.max_body)? } else { api.Http.send(request)? }
+    }
+}
+
+pub layer TokenFirst(keys: player.Keys): player.Spawner needs { api.Http, desk.Keyring, player.Spawner, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn spawn() -> player.Link {
+        let missing = keys.developer.with({ d => (try d.get()).is_err() })
+        if missing { std.sys.Stdio.eprintln("bramley: no developer token before the player started") }
+        player.Spawner.spawn()
+    }
+}

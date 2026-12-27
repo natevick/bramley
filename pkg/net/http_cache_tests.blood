@@ -1,0 +1,117 @@
+namespace net
+
+priv fn header(name: str, value: str) -> Header { Header { name: name.clone(), value: value.clone() } }
+
+priv fn get(url: str, headers: Vec<Header>) -> Request {
+    Request { url: url.clone(), headers: headers.clone(), timeout_ms: 1000, use_cache: true }
+}
+
+priv fn reply(headers: Vec<Header>) -> Response {
+    Response { status: 200, status_text: "OK", url: "u", headers: headers.clone(), body: std.bytes.of_str("#EXTM3U") }
+}
+
+priv const NOW: u64 = 5_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn network_calls(mut cache: Cache, r: Request, resp: Response, times: u64) -> u64 needs { std.test.Asserts } {
+    let calls: u64 = 0
+    for _ in 0..times {
+        match cache.lookup(r, NOW) {
+            .Some(hit) => { assert hit.body == resp.body }
+            .None => {
+                calls += 1
+                cache.store(r, resp, NOW)
+            }
+        }
+    }
+    calls
+}
+
+struct Case { name: str, request: Vec<Header>, response: Vec<Header>, calls: u64 }
+
+priv fn fresh() -> Vec<Header> { [header("Cache-Control", "public, max-age=600")] }
+
+priv fn private() -> Vec<Header> { [header("Cache-Control", "max-age=600")] }
+
+test "a fresh GET is served from the HTTP cache and everything else goes to the network" {
+    let cases: Vec<Case> = [
+        Case { name: "fresh max-age", request: [], response: fresh(), calls: 1 },
+        Case { name: "no-store", request: [], response: [header("Cache-Control", "no-store, max-age=600")], calls: 3 },
+        Case { name: "no-cache", request: [], response: [header("Cache-Control", "no-cache, max-age=600")], calls: 3 },
+        Case { name: "no max-age", request: [], response: [header("Cache-Control", "public")], calls: 3 },
+        Case { name: "Age uses up the lifetime", request: [], response: [header("Cache-Control", "max-age=600"), header("Age", "600")], calls: 3 },
+        Case { name: "Vary: *", request: [], response: [header("Cache-Control", "max-age=600"), header("Vary", "*")], calls: 3 },
+        Case { name: "range request", request: [header("Range", "bytes=0-9")], response: fresh(), calls: 3 },
+        Case { name: "authorization without public", request: [header("Authorization", "Bearer x")], response: private(), calls: 3 },
+        Case { name: "authorization with public", request: [header("Authorization", "Bearer x")], response: fresh(), calls: 1 },
+        Case { name: "a second Cache-Control line says no-store", request: [], response: [header("Cache-Control", "max-age=600"), header("Cache-Control", "no-store")], calls: 3 },
+        Case { name: "request no-cache", request: [header("Cache-Control", "no-cache")], response: fresh(), calls: 3 },
+        Case { name: "request no-store", request: [header("Cache-Control", "no-store")], response: fresh(), calls: 3 },
+        Case { name: "request max-age=0", request: [header("Cache-Control", "max-age=0")], response: fresh(), calls: 3 },
+        Case { name: "request Pragma: no-cache", request: [header("Pragma", "no-cache")], response: fresh(), calls: 3 },
+        Case { name: "conditional request", request: [header("If-None-Match", "\"x\"")], response: fresh(), calls: 3 },
+        Case { name: "music user token without public", request: [header("Music-User-Token", "t")], response: private(), calls: 3 },
+        Case { name: "x-apple music user token without public", request: [header("X-Apple-Music-User-Token", "t")], response: private(), calls: 3 },
+        Case { name: "media user token without public", request: [header("Media-User-Token", "t")], response: private(), calls: 3 },
+    ]
+    for c in cases {
+        let cache = Cache.new()
+        std.r#test.assert_eq(c.name, network_calls(mut cache, get("http://h/a", c.request), reply(c.response), 3), c.calls)
+    }
+    let cache = Cache.new()
+    let no_store_mode = Request { use_cache: false, ..get("http://h/a", []) }
+    std.r#test.assert_eq("fetch cache mode other than default", network_calls(mut cache, no_store_mode, reply(fresh()), 3), 3)
+    let partial = Response { status: 206, ..reply(fresh()) }
+    std.r#test.assert_eq("only 200 responses are stored", network_calls(mut cache, get("http://h/a", []), partial, 2), 2)
+    let post = Request { method: "POST", ..get("http://h/a", []) }
+    std.r#test.assert_eq("POST", network_calls(mut cache, post, reply(fresh()), 2), 2)
+}
+
+test "a Vary header keys the entry on the request header it names" {
+    let cache = Cache.new()
+    let resp = reply([header("Cache-Control", "max-age=600"), header("Vary", "Accept-Language")])
+    assert network_calls(mut cache, get("http://h/v", [header("Accept-Language", "en")]), resp, 2) == 1
+    assert network_calls(mut cache, get("http://h/v", [header("Accept-Language", "fr")]), resp, 1) == 1
+}
+
+test "a Vary split over two header lines still keys on every named header" {
+    let cache = Cache.new()
+    let resp = reply([header("Cache-Control", "public, max-age=600"), header("Vary", "Accept-Encoding"), header("Vary", "Media-User-Token")])
+    assert network_calls(mut cache, get("http://h/v2", [header("Media-User-Token", "user-a")]), resp, 2) == 1
+    assert network_calls(mut cache, get("http://h/v2", [header("Media-User-Token", "user-b")]), resp, 1) == 1
+}
+
+test "clearing empties the cache and the entry count and expiry are bounded" {
+    let cache = Cache.new()
+    for i in 0..300 { let _ = network_calls(mut cache, get("http://h/$i", []), reply(private()), 1) }
+    assert cache.len() == MAX_ENTRIES
+    assert cache.lookup(get("http://h/43", []), NOW).is_none()
+    assert cache.lookup(get("http://h/44", []), NOW).is_some()
+    cache.clear()
+    assert cache.held_bytes() == 0
+    assert network_calls(mut cache, get("http://h/299", []), reply(private()), 1) == 1
+    cache.clear()
+    let short = reply([header("Cache-Control", "max-age=601"), header("Age", "600")])
+    for i in 0..5 { let _ = network_calls(mut cache, get("http://h/short$i", []), short, 1) }
+    assert cache.lookup(get("http://h/short0", []), NOW + SECOND_NS - 1).is_some()
+    assert cache.lookup(get("http://h/short0", []), NOW + SECOND_NS).is_none()
+    cache.store(get("http://h/after", []), reply(private()), NOW + SECOND_NS)
+    assert cache.len() == 1
+}
+
+test "the cache holds at most 2 MiB and drops its oldest entries first" {
+    let cache = Cache.new()
+    let body: Vec<u8> = []
+    for _ in 0..MAX_ENTRY_BYTES { body.push(7) }
+    let big = Response { body: body.clone(), ..reply(private()) }
+    for i in 0..6 {
+        cache.store(get("http://h/$i", []), big, NOW)
+        assert cache.held_bytes() <= MAX_TOTAL_BYTES
+    }
+    assert cache.len() == 3
+    assert cache.lookup(get("http://h/2", []), NOW).is_none()
+    assert cache.lookup(get("http://h/3", []), NOW).is_some()
+    body.push(7)
+    cache.store(get("http://h/over", []), Response { body: body.clone(), ..reply(private()) }, NOW)
+    assert cache.lookup(get("http://h/over", []), NOW).is_none()
+}

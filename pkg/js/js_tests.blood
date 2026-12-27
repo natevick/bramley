@@ -1,0 +1,186 @@
+namespace js
+
+extern service TestSymbols {
+    @c_symbol("bjs_test_join") fn join() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_test_flip") fn flip() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+    @c_symbol("bjs_test_refuse") fn refuse() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> i32>
+}
+
+@target(os: "linux")
+@c_fn("bjs_test_join")
+pub fn test_join(frame: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick } {
+        let args = frame_args(frame)
+        let sent: Vec<Value> = [.Text("a"), .Number(2.0), .Bool(true), .Null, .Undefined]
+        if args == sent { answer(frame, .Text("all five arrived")) } else { throw(frame, "got $args") }
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_test_flip")
+pub fn test_flip(frame: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick } {
+        let args = frame_args(frame)
+        match args[0] {
+            .Buffer(bytes) => {
+                let out: Vec<u8> = []
+                for b in bytes { out.push(255 - b) }
+                answer(frame, .Buffer(out))
+            }
+            _ => throw(frame, "wanted an ArrayBuffer")
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("bjs_test_refuse")
+pub fn test_refuse(frame: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Quick } { throw(frame, "Blood says no") }
+}
+
+priv fn failure(r: Result<Value, Error>) -> str {
+    match r {
+        .Ok(v) => "no failure: $v"
+        .Err(e) => e.text.clone()
+    }
+}
+
+test "values cross from JS to Blood" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        assert e.eval("t.js", "'h\\u00e9llo'")? == .Text("héllo")
+        assert e.eval("t.js", "1.5")? == .Number(1.5)
+        assert e.eval("t.js", "1 < 2")? == .Bool(true)
+        assert e.eval("t.js", "null")? == .Null
+        assert e.eval("t.js", "undefined")? == .Undefined
+        assert e.eval("t.js", "new Uint8Array([1, 0, 255]).buffer")? == .Buffer([1, 0, 255])
+        assert e.eval("t.js", "new ArrayBuffer(0)")? == .Buffer([])
+        assert e.eval("t.js", "''")? == .Text("")
+        assert e.eval("t.js", "({})")? == .Object
+        assert e.eval("t.js", "(() => 1)")? == .Function
+    }
+}
+
+test "values cross from Blood to JS" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        let _ = e.eval("t.js", "globalThis.box = { show(...a) { return a.map(x => x instanceof ArrayBuffer ? 'buf:' + new Uint8Array(x).join() : typeof x + ':' + String(x)).join(' '); } };")?
+        let args: Vec<Value> = [.Text("é"), .Number(-0.25), .Bool(false), .Null, .Undefined, .Buffer([7, 0, 9])]
+        assert e.call("box", "show", args)? == .Text("string:é number:-0.25 boolean:false object:null undefined:undefined buf:7,0,9")
+    }
+}
+
+test "JS calls Blood functions and gets their answers" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        e.bind("join", TestSymbols.join())?
+        e.bind("flip", TestSymbols.flip())?
+        assert e.eval("t.js", "join('a', 2, true, null, undefined)")? == .Text("all five arrived")
+        assert e.eval("t.js", "new Uint8Array(flip(new Uint8Array([0, 1, 255]).buffer)).join()")? == .Text("255,254,0")
+        assert e.eval("t.js", "join.name")? == .Text("join")
+    }
+}
+
+test "a Blood failure is an Error that JS can catch" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        e.bind("refuse", TestSymbols.refuse())?
+        assert e.eval("t.js", "try { refuse(); 'nothing thrown' } catch (x) { (x instanceof Error) + ' ' + x.message }")? == .Text("true Blood says no")
+        assert failure(try e.eval("t.js", "refuse()")) == "Error: Blood says no"
+    }
+}
+
+test "a JS exception reaches Blood with its text and script name" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        let r: Result<Value, Error> = try e.eval("named.js", "\nnull.x")
+        let .Err(err) = r else { return std.r#test.fail_msg("null.x did not throw") }
+        assert err.text.starts_with("TypeError: ")
+        assert err.stack.contains("named.js:2")
+        assert failure(try e.eval("t.js", "throw 'plain'")) == "plain"
+        assert failure(try e.eval("t.js", "function (")).starts_with("SyntaxError: ")
+        assert failure(try e.eval("t.js", "throw Symbol('x')")) == "an exception that has no text"
+        assert e.eval("t.js", "1 + 1")? == .Number(2.0)
+    }
+}
+
+test "runaway recursion is a JS error and not a crash" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        assert failure(try e.eval("t.js", "(function f() { f(); })()")).starts_with("RangeError: ")
+    }
+}
+
+test "calling something that is not a function fails" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        assert failure(try e.call("nothing", "here", [])).starts_with("TypeError: ")
+        assert e.global("nothing")? == .Undefined
+    }
+}
+
+test "drain runs promise jobs and reports only unhandled rejections" {
+    provide { Quick, TestSymbols } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        let _ = e.eval("t.js", "globalThis.n = 0; Promise.resolve().then(() => { n++; }).then(() => { n++; }); Promise.reject(new Error('caught')).catch(() => { n++; });")?
+        assert e.global("n")? == .Number(0.0)
+        assert e.drain().is_empty()
+        assert e.global("n")? == .Number(3.0)
+        assert e.rejections().is_empty()
+        let _ = e.eval("t.js", "Promise.reject(new TypeError('lost')); 0")?
+        assert e.drain().is_empty()
+        let lost = e.rejections()
+        assert lost.len() == 1
+        assert lost[0].text == "TypeError: lost"
+        assert e.rejections().is_empty()
+    }
+}
+
+priv fn nested(depth: u64, padding: str) -> str {
+    let out = "'$padding'"
+    for _ in 0..depth { out = "(function () { return $out; })()" }
+    out
+}
+
+test "a function inside functions does not hold its own copy of the script" {
+    provide { Quick } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        let padding = ""
+        for _ in 0..5000 { padding.push("0123456789") }
+        let before = e.heap_bytes()
+        let _ = e.eval("t.js", "globalThis.kept = function () { return ${nested(20, padding)}; }; 0")?
+        let grown = e.heap_bytes() - before
+        assert grown < 250_000
+    }
+}
+
+test "every kind of function still prints its own source, after its script and a collection" {
+    provide { Quick } {
+        let e = Engine.new(0)?
+        defer Engine.free(move e)
+        let _ = e.eval("t.js", "var before = 'hé'; globalThis.held = [function outer(a) { return function inner(b) { return a + b; }; }, x => x + 1, class Box { constructor() { this.n = 1; } size() { return 'é'; } }, class Empty {}, async function* walk() { yield 1; }]; held.push(held[0]().constructor('q', 'return q'), held[0](1), Box => { return 2; }); 0")?
+        e.run_gc()
+        let _ = e.eval("t.js", "globalThis.made = eval('(function late() { return () => 3; })')")?
+        e.run_gc()
+        assert e.eval("t.js", "held[0].toString()")? == .Text("function outer(a) { return function inner(b) { return a + b; }; }")
+        assert e.eval("t.js", "held[1].toString()")? == .Text("x => x + 1")
+        assert e.eval("t.js", "held[2].toString()")? == .Text("class Box { constructor() { this.n = 1; } size() { return 'é'; } }")
+        assert e.eval("t.js", "new held[2]().size.toString()")? == .Text("size() { return 'é'; }")
+        assert e.eval("t.js", "held[3].toString()")? == .Text("class Empty {}")
+        assert e.eval("t.js", "held[4].toString()")? == .Text("async function* walk() { yield 1; }")
+        assert e.eval("t.js", "held[5].toString()")? == .Text("function anonymous(q\n) {\nreturn q\n}")
+        assert e.eval("t.js", "held[6].toString()")? == .Text("function inner(b) { return a + b; }")
+        assert e.eval("t.js", "held[7].toString()")? == .Text("Box => { return 2; }")
+        assert e.eval("t.js", "made.toString() + made().toString()")? == .Text("function late() { return () => 3; }() => 3")
+        assert e.eval("t.js", "try { eval('(function f() { return () => 1; } )(') } catch (x) { x.name }")? == .Text("SyntaxError")
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "js"
+    entry: "js.gate.main"
+    deps: [Dep { name: "net", caps: [.Clock], allow_ffi: true }]
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Net, .Process, .Scheduler]
+    ffi: Ffi {
+        symbols: ["bjs_*"]
+        linux: Link {
+            c_sources: ["vendor/quickjs/quickjs-amalgam.c", "c/js_shim.c"]
+            include_dirs: ["vendor/quickjs"]
+            c_flags: ["-std=gnu11", "-O2", "-DNDEBUG", "-w"]
+            libs: ["m", "pthread"]
+        }
+    }
+}

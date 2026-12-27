@@ -1,0 +1,125 @@
+namespace net
+
+priv enum Order {
+    Send { id: u64, request: Request }
+    Abort(u64)
+}
+
+priv struct Desk { orders: Vec<Order> = [], landed: Vec<Response> = [], closing: bool = false }
+
+@derive(Copy)
+priv struct Bells { orders: i32, landed: i32 }
+
+priv linear struct Errand { desk: Shared<std.sync.Mutex<Desk>>, bells: Bells, options: Options }
+
+priv linear struct Running { desk: Shared<std.sync.Mutex<Desk>>, bells: Bells, thread: u64, last_id: u64 = 0 }
+
+@derive(Copy)
+pub struct Line { priv running: u64 }
+
+@c_fn("bnet_line_thread")
+pub fn line_thread(state: u64) -> u64 {
+    provide { Curl, std.sys.Clock.Live } { drive(std.hot.box_into_inner<Errand>(state)) }
+    0
+}
+
+priv fn drive(move errand: Errand) needs { Curl, std.sys.Clock } {
+    let Errand { desk, bells, options } = move errand
+    let client = Client.new(options)
+    loop {
+        Curl.bell_answer(bells.orders)
+        let (orders, closing) = Shared.with_mutex(desk) { mut d => (std.mem.take(mut d.orders), d.closing) }
+        if closing { break }
+        for order in move orders {
+            match move order {
+                .Send { id, request } => client.start(id, move request)
+                .Abort(id) => client.abort(id)
+            }
+        }
+        let landed = client.pump()
+        if !landed.is_empty() {
+            Shared.with_mutex(desk) { mut d => d.landed.append_move(std.mem.take(mut landed)) }
+            Curl.bell_ring(bells.landed)
+        }
+        client.wait_or_ring(bells.orders)
+    }
+    Client.free(move client)
+    Shared.release_mutex(move desk)
+}
+
+pub fn Line.open(options: Options) -> Option<Line> needs { Curl } {
+    let bells = Bells { orders: Curl.bell_new(), landed: Curl.bell_new() }
+    let desk = Shared.new_mutex<Desk>(Desk {})
+    let thread: u64 = 0
+    if bells.orders < 0 || bells.landed < 0 || !set_off(desk, bells, options, mut thread) {
+        hang_up(move desk, bells)
+        return .None
+    }
+    match std.hot.try_box_new<Running>(Running { desk: move desk, bells, thread }) {
+        .Ok(running) => .Some(Line { running })
+        .Err(r) => {
+            end(move r)
+            .None
+        }
+    }
+}
+
+priv fn set_off(desk: Shared<std.sync.Mutex<Desk>>, bells: Bells, options: Options, mut thread: u64) -> bool needs { Curl } {
+    match std.hot.try_box_new_shared<Errand>(Errand { desk: desk.share(), bells, options }) {
+        .Ok(state) => {
+            if Curl.thread_start(mut thread, Curl.line_body(), state) == 0 { return true }
+            drop_errand(std.hot.box_into_inner<Errand>(state))
+        }
+        .Err(errand) => drop_errand(move errand)
+    }
+    false
+}
+
+priv fn drop_errand(move errand: Errand) {
+    let Errand { desk, .. } = move errand
+    Shared.release_mutex(move desk)
+}
+
+priv fn hang_up(move desk: Shared<std.sync.Mutex<Desk>>, bells: Bells) needs { Curl } {
+    Shared.release_mutex(move desk)
+    Curl.bell_close(bells.orders)
+    Curl.bell_close(bells.landed)
+}
+
+priv fn end(move r: Running) needs { Curl } {
+    let Running { desk, bells, thread, .. } = move r
+    Shared.with_mutex(desk) { mut d => d.closing = true }
+    Curl.bell_ring(bells.orders)
+    Curl.thread_join(thread)
+    hang_up(move desk, bells)
+}
+
+pub fn Line.close(l: Line) needs { Curl } { end(std.hot.box_into_inner<Running>(l.running)) }
+
+pub fn Line.send(l: Line, move request: Request) -> u64 needs { Curl } {
+    std.hot.with_box_mut<Running, u64>(l.running) { mut r =>
+        r.last_id += 1
+        r.order(.Send { id: r.last_id, request: request.clone() })
+        r.last_id
+    }
+}
+
+pub fn Line.abort(l: Line, id: u64) needs { Curl } {
+    std.hot.with_box<Running, ()>(l.running) { r => r.order(.Abort(id)) }
+}
+
+priv fn Running.order(r: Running, order: Order) needs { Curl } {
+    Shared.with_mutex(r.desk) { mut d => d.orders.push(order.clone()) }
+    Curl.bell_ring(r.bells.orders)
+}
+
+pub fn Line.receive(l: Line) -> Vec<Response> needs { Curl } {
+    std.hot.with_box<Running, Vec<Response>>(l.running) { r =>
+        Curl.bell_answer(r.bells.landed)
+        Shared.with_mutex(r.desk) { mut d => std.mem.take(mut d.landed) }
+    }
+}
+
+pub fn Line.wait(l: Line, ms: u64) needs { Curl } {
+    std.hot.with_box<Running, ()>(l.running) { r => Curl.bell_wait(r.bells.landed, std.num.min(ms, MAX_WAIT_MS).to_i32()) }
+}

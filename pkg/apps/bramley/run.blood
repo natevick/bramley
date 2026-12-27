@@ -1,0 +1,125 @@
+namespace bramley
+
+pub const WINDOW_W_PT: f32 = 1100.0
+pub const WINDOW_H_PT: f32 = 800.0
+priv const LONGEST_WAIT_MS: u64 = 1000
+priv const EVENTS: u64 = 32
+
+pub struct Screen {
+    pub sh: ui.Window
+    pub w: ui.Scene<Msg>
+    priv ev: buf<ui.engine.HostEvent>
+}
+
+pub fn shade(p: Palette) -> ui.tokens.Theme { if p.dark { .Dark } else { .Light } }
+
+pub fn Screen.open(a: App, mode: ui.SurfaceMode) -> Screen needs { ui.WindowHost } {
+    Screen {
+        sh: ui.Window.open(a.w, a.h, "Bramley", shade(a.palette), mode)
+        w: ui.Scene.open<Msg>(512, a.w, a.h)
+        ev: std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    }
+}
+
+pub fn Screen.recolour(mut s: Screen, mut a: App, p: Palette) needs { ui.WindowHost } {
+    a.palette = p
+    a.dirty = true
+    let _ = s.sh.set_theme(shade(p))
+}
+
+priv fn upload(mut sh: ui.Window, raw: u32, shot: Option<image.Image>) -> u32 needs { ui.WindowHost } {
+    let .Some(picture) = shot else {
+        sh.release_image(ui.ImageId { raw })
+        return 0
+    }
+    sh.replace_image(ui.ImageId { raw }, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64()).raw
+}
+
+fn scale_of(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    if sh.window_display() is .Some(d) && d.scale > 0.0 && std.f32.is_finite(d.scale) { d.scale } else { 1.0 }
+}
+
+pub fn ask_nobody(_lane: core.Lane, mut art: core.Art) { let _ = art.flush() }
+
+pub fn Screen.build(mut s: Screen, mut a: App, now: u64, picture: |app.Grid, u64| -> Option<image.Image> from { picture }, ask: |core.Lane, mut core.Art| -> ()) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    a.scale = scale_of(s.sh)
+    a.prepare(now)
+    a.sync_art(picture, { raw, shot => upload(mut s.sh, raw, shot) })
+    a.sync_covers(now, a.scale, ask, { raw, shot => upload(mut s.sh, raw, shot) })
+    s.w.invalidate()
+    let kind = s.w.step_host_with(a, mut s.sh, draw)
+    if a.screens.shell.focus_search && a.screens.shell.route is .Search {
+        a.screens.shell.focus_search = false
+        s.w.input_with(mut a, .Focus { id: spot_id(SEARCH_KEY) }, draw, on)
+        a.dirty = true
+    }
+    a.field = s.w.focused() == spot_id(SEARCH_KEY)
+    kind
+}
+
+pub fn Screen.show(mut s: Screen, mut a: App, now: u64, picture: |app.Grid, u64| -> Option<image.Image> from { picture }, ask: |core.Lane, mut core.Art| -> ()) needs { ui.WindowHost } {
+    let kind = s.build(mut a, now, picture, ask)
+    let moving = s.w.wants_frame()
+    let _ = s.sh.present(mut s.w, kind, moving)
+}
+
+pub fn Screen.repaint(mut s: Screen, a: App) needs { ui.WindowHost } {
+    let kind = s.w.step_host_with(a, mut s.sh, draw)
+    let moving = s.w.wants_frame()
+    let _ = s.sh.present(mut s.w, kind, moving)
+}
+
+pub fn Screen.wait_ms(s: Screen, a: App, now: u64) -> u64 {
+    if a.dirty || s.w.wants_frame() { return 0 }
+    let due = a.due() ?? std.u64.MAX
+    std.num.min(std.u64.saturating_sub(due, now) / 1_000_000 + 1, LONGEST_WAIT_MS)
+}
+
+priv struct Dragged { sh: ui.Window, w: ui.Scene<Msg>, a: App }
+
+@c_fn("bramley_drag")
+pub fn drag(_window: u64, ev: ui.engine.HostEvent, held: u64) -> u64 needs { ui.WindowHost } {
+    if held == 0 || ev.kind != ui.engine.EV_RESIZE { return 0 }
+    let h: Dragged = std.hot.box_take<Dragged>(held)
+    let s = Screen { sh: move h.sh, w: move h.w, ev: std.buf.filled<ui.engine.HostEvent>(1, ev) }
+    if s.take(mut h.a, ev) { s.show(mut h.a, std.perf.now_ns(), from_grid, { _lane, _art => {} }) }
+    let Screen { sh, w, ev: _ } = move s
+    h.sh = move sh
+    h.w = move w
+    std.hot.box_put<Dragged>(held, move h)
+    0
+}
+
+priv fn Screen.take(mut s: Screen, mut a: App, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    a.event(ev, std.perf.now_ns()) || s.sh.route_event_with(ev, mut s.w, mut a, draw, on)
+}
+
+priv fn Screen.wait_while_dragged(mut s: Screen, mut a: App, wait_ms: u64) -> u64 needs { Shell, ui.WindowHost } {
+    let window = s.sh.host_handle()
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut s.ev, 0, EVENTS)
+    let held = std.hot.box_new<Dragged>(Dragged { sh: move s.sh, w: move s.w, a: move a })
+    let n = ui.poll_live(window, wait_ms, mut into, Shell.drag_body(), held)
+    let Dragged { sh, w, a: app } = std.hot.box_into_inner<Dragged>(held)
+    s.sh = move sh
+    s.w = move w
+    a = move app
+    n
+}
+
+pub fn Screen.listen(mut s: Screen, mut a: App, wait_ms: u64) -> bool needs { Shell, ui.WindowHost } {
+    if s.w.quit { return false }
+    let n = if std.os.target() is .Linux {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut s.ev, 0, EVENTS)
+        s.sh.poll_window(wait_ms, mut into, mut s.w, ui.OutlineText {})
+    } else { s.wait_while_dragged(mut a, wait_ms) }
+    for i in 0..n {
+        let ev = s.ev[i]
+        if !s.take(mut a, ev) { return false }
+        if std.mem.replace(mut a.keys.leave_field, false) {
+            s.w.input_with(mut a, .Focus { id: ui.Id.none() }, draw, on)
+            a.dirty = true
+        }
+        a.field = s.w.focused() == spot_id(SEARCH_KEY)
+    }
+    true
+}

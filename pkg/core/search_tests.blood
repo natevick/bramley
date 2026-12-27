@@ -1,0 +1,158 @@
+namespace core
+
+priv struct Desk { s: Search, ids: Ids = Ids {} }
+
+priv fn Desk.new() -> Desk { Desk { s: Search.new(.Some(LOCAL)) } }
+
+priv fn Desk.ask(mut d: Desk, term: str, at: u64) -> api.Job fails { NotFound } {
+    d.s.enter(term, at)
+    d.s.tick(at, true, mut d.ids).get()?
+}
+
+priv fn Desk.find(mut d: Desk, term: str, at: u64, move results: api.SearchResults) needs { std.test.Asserts } fails { NotFound } {
+    let job = d.ask(term, at)?
+    assert_taken(d.s.receive(reply_to(job.id, .Ok(.Search(results))), at))
+}
+
+fn assert_taken(taken: bool) needs { std.test.Asserts } { if !taken { std.test.fail_msg("the answer was not taken") } }
+
+priv fn no_job(job: Option<api.Job>) -> bool { job.is_none() }
+
+test "three keystrokes within 300 ms send one trimmed search after the debounce" {
+    let d = Desk.new()
+    for (at, typed) in [(0u64, "b"), (100, "bo"), (200, " boh ")] {
+        d.s.edited(typed, at * MS)
+        assert no_job(d.s.tick(at * MS, true, mut d.ids))
+    }
+    assert no_job(d.s.tick(449 * MS, true, mut d.ids))
+    assert d.s.due() == .Some(450 * MS)
+    let job = d.s.tick(450 * MS, true, mut d.ids).get()?
+    assert job.call == .Search("boh") && job.supersedable && !job.revalidate && job.deadline > 450 * MS
+    for at in 451..460 { assert no_job(d.s.tick(at * MS, true, mut d.ids)) }
+}
+
+test "a superseded reply is never shown, whichever order they land" {
+    let d = Desk.new()
+    let old = d.ask("queen", 0)?
+    let new = d.ask("queen live", 10)?
+    assert !d.s.receive(reply_to(old.id, .Ok(.Search(found(["1"])))), 11) && d.s.state is .Loading(_)
+    assert d.s.receive(reply_to(new.id, .Ok(.Search(found(["2"])))), 12)
+    let stale = d.ask("x", 20)?
+    let fresh = d.ask("xy", 30)?
+    assert d.s.receive(reply_to(fresh.id, .Ok(.Search(found(["3"])))), 31)
+    assert !d.s.receive(reply_to(stale.id, .Ok(.Search(found(["4"])))), 32)
+    assert d.s.state == .Results(found(["3"])) && d.s.status().results == 1
+}
+
+test "results group artists, songs, albums and playlists in order" {
+    let d = Desk.new()
+    let r = api.SearchResults { songs: things(.Songs, ["1", "2"]), albums: things(.Albums, ["3"]), artists: things(.Artists, ["4"]), playlists: things(.Playlists, ["pl.5"]) }
+    assert groups(r) == [Group.Artists, .Songs, .Albums, .Playlists] && [in_group(r, g).len() for g in groups(r)] == [1u64, 2, 1, 1]
+    d.find("a", 0, r)?
+    let s = d.s.status()
+    assert s.state == "results" && [s.songs, s.albums, s.artists, s.playlists, s.results] == [2u64, 1, 1, 1, 5]
+    d.find("b", 1, api.SearchResults { artists: things(.Artists, ["4"]), ..found([]) })?
+    assert d.s.state is .Results(_)
+    d.find("c", 2, found([]))?
+    assert d.s.state == .Empty
+}
+
+test "a song click plays it, and albums, playlists and artists open" {
+    assert clicked(thing("1", .Songs)) == .Some(.Play(.PlaySong("1")))
+    assert clicked(thing("2", .Albums)) == .Some(.Open(.Album("2")))
+    assert clicked(thing("pl.3", .Playlists)) == .Some(.Open(.Playlist("pl.3")))
+    assert clicked(thing("4", .Artists)) == .Some(.Open(.Artist("4")))
+    assert clicked(thing("../5", .Songs)).is_none() && clicked(thing("6", .MusicVideos)).is_none()
+}
+
+test "art stays while shown and is dropped when the results are replaced" {
+    let d = Desk.new()
+    d.find("a", 0, found(["1"]))?
+    let song = thing("1", .Songs)
+    assert d.s.art.want(song, 40.0, 1.0, 0) == 0
+    let asked = d.s.art.flush()
+    assert asked.len() == 1 && asked[0].url == "$LOCAL/1/40x40bb.jpg"
+    assert d.s.art.receive(painted(asked[0], .Some(dot())), 1)
+    assert d.s.status().art == 1
+    let pictures = d.s.art.take_fresh()
+    assert pictures.len() == 1
+    d.s.art.placed(pictures[0].key, 7)
+    assert d.s.art.want(song, 40.0, 1.0, 1) == 7 && d.s.art.flush().is_empty()
+    assert art_key(thing("1", .Albums)) != art_key(thing("1", .Artists))
+    let next = d.ask("b", 2)?
+    assert d.s.art.take_dropped() == [7u32]
+    d.s.art.want(song, 40.0, 1.0, 3)
+    let _ = d.s.art.flush()
+    assert !d.s.art.receive(painted(asked[0], .Some(dot())), 3)
+    assert d.s.receive(reply_to(next.id, .Ok(.Search(found(["1"])))), 3)
+    assert d.s.status().art == 0
+}
+
+test "art is fetched only for the rows drawn of the current results" {
+    let d = Desk.new()
+    let names = ["$n" for n in 0..30]
+    d.find("a", 0, found(names))?
+    for n in 0..7 { d.s.art.want(thing("$n", .Songs), 40.0, 1.0, 0) }
+    assert d.s.art.flush().len() == 7
+    let _ = d.ask("b", 1)?
+    assert d.s.art.flush().is_empty()
+}
+
+test "signed out never searches and clears what was shown" {
+    let d = Desk.new()
+    d.find("a", 0, found(["1"]))?
+    d.s.enter("b", 1)
+    assert no_job(d.s.tick(2, false, mut d.ids))
+    assert d.s.state == .Idle && d.s.due().is_none() && no_job(d.s.tick(3, true, mut d.ids))
+}
+
+test "a search that never answers times out instead of loading forever" {
+    let d = Desk.new()
+    let job = d.ask("a", 0)?
+    assert no_job(d.s.tick(job.deadline, true, mut d.ids)) && d.s.state is .Loading(_)
+    assert no_job(d.s.tick(job.deadline + 1, true, mut d.ids))
+    assert !d.s.receive(reply_to(job.id, .Ok(.Search(found(["1"])))), job.deadline + 2)
+    assert d.s.state is .Failed { .. } && d.s.status().error == .Some("Timeout")
+}
+
+test "a command-line search never outlives the deadline its client was given" {
+    let d = Desk.new()
+    d.s.enter_by("queen", 0, 3_000 * MS)
+    let job = d.s.tick(0, true, mut d.ids).get()?
+    assert job.deadline == 3_000 * MS
+    assert no_job(d.s.tick(3_001 * MS, true, mut d.ids)) && d.s.state is .Loading(_)
+    assert d.ask("queen", 0)?.deadline == SEARCH_DEADLINE_NS
+}
+
+test "a failed search shows neither the term nor the wire detail" {
+    assert cause(.Network("GET https://x/search?term=bohemian: refused")) == "Apple Music could not be reached"
+    assert !cause(.Http { status: 500, why: "term bohemian" }).contains("bohemian")
+    let d = Desk.new()
+    let keyring = "the system keyring did not answer; unlock it"
+    let job = d.ask("bohemian", 0)?
+    assert d.s.receive(reply_to(job.id, .Err(.Config(keyring.clone()))), 1)
+    assert d.s.state == .Failed { why: keyring, kind: "Config" }
+    assert !std.json.encode(d.s.status()).contains("bohemian")
+}
+
+test "an empty search shows recently played albums, fetched once, and hides them while typing" {
+    let d = Desk.new()
+    assert no_job(d.s.recent_job(0, false, mut d.ids))
+    let job = d.s.recent_job(0, true, mut d.ids).get()?
+    assert job.call == .RecentlyPlayed && !job.revalidate && no_job(d.s.recent_job(0, true, mut d.ids))
+    let page = things(.Albums, ["10", "11"])
+    page.items.push(thing("pl.12", .Playlists))
+    assert d.s.receive(reply_to(job.id, .Ok(.Page(page))), 1)
+    assert no_job(d.s.recent_job(2, true, mut d.ids)) && d.s.status().recent == 2
+    assert [a.id.clone() for a in d.s.recents("")] == ["10", "11"]
+    assert d.s.recents("bea").is_empty() && d.s.recents("  ").len() == 2
+}
+
+test "a failed recent fetch is not retried until signing in again" {
+    let d = Desk.new()
+    let job = d.s.recent_job(0, true, mut d.ids).get()?
+    assert d.s.receive(reply_to(job.id, .Err(.Network("down"))), 1)
+    assert d.s.recents("").is_empty() && no_job(d.s.recent_job(2, true, mut d.ids))
+    assert no_job(d.s.tick(3, false, mut d.ids))
+    assert d.s.recent_job(4, true, mut d.ids).is_some()
+}

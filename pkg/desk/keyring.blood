@@ -1,0 +1,541 @@
+namespace desk
+
+pub shareable extern service Dbus {
+    priv fn bus_open(address: std.ffi.CStr, timeout_ms: i32, mut late: i32) -> Option<std.ffi.MutPtr<u8>> = "desk_bus_open"
+    priv fn bus_late(b: std.ffi.MutPtr<u8>) -> i32 = "desk_bus_late"
+    priv fn bus_close(b: std.ffi.MutPtr<u8>) = "desk_bus_close"
+    priv fn bus_call(b: std.ffi.MutPtr<u8>, m: std.ffi.MutPtr<u8>, timeout_ms: i32) -> Option<std.ffi.MutPtr<u8>> = "desk_bus_call"
+    priv fn bus_signal(b: std.ffi.MutPtr<u8>, sender: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr, timeout_ms: i32) -> Option<std.ffi.MutPtr<u8>> = "desk_bus_signal"
+    priv fn msg_call(dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "desk_msg_call"
+    priv fn msg_free(m: std.ffi.MutPtr<u8>) = "desk_msg_free"
+    priv fn put_text(m: std.ffi.MutPtr<u8>, kind: i32, v: [u8]) = "desk_put_text"
+    priv fn put_bool(m: std.ffi.MutPtr<u8>, v: i32) = "desk_put_bool"
+    priv fn put_open(m: std.ffi.MutPtr<u8>, kind: i32, signature: std.ffi.CStr) = "desk_put_open"
+    priv fn put_close(m: std.ffi.MutPtr<u8>) = "desk_put_close"
+    priv fn put_bytes(m: std.ffi.MutPtr<u8>, v: [u8]) = "desk_put_bytes"
+    priv fn kind(m: std.ffi.MutPtr<u8>) -> i32 = "desk_kind"
+    priv fn skip(m: std.ffi.MutPtr<u8>) = "desk_skip"
+    priv fn enter(m: std.ffi.MutPtr<u8>) -> i32 = "desk_enter"
+    priv fn leave(m: std.ffi.MutPtr<u8>) = "desk_leave"
+    priv fn size(m: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "desk_size"
+    priv fn copy(m: std.ffi.MutPtr<u8>, mut out: [u8]) = "desk_copy"
+    priv fn truth(m: std.ffi.MutPtr<u8>) -> i32 = "desk_truth"
+}
+
+pub shareable extern service Crypt {
+    priv fn dh_new() -> Option<std.ffi.MutPtr<u8>> = "desk_dh_new"
+    priv fn dh_free(d: std.ffi.MutPtr<u8>) = "desk_dh_free"
+    priv fn dh_public(d: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "desk_dh_public"
+    priv fn dh_key(d: std.ffi.MutPtr<u8>, peer: [u8], mut out: [u8]) -> i32 = "desk_dh_key"
+    priv fn random(mut out: [u8]) -> i32 = "desk_random"
+    priv fn cleanse(mut out: [u8]) = "desk_cleanse"
+    priv fn aes(encrypt: i32, key: [u8], iv: [u8], data: [u8], mut out: [u8]) -> i64 = "desk_aes"
+}
+
+priv const STRING: i32 = 115
+priv const OBJECT: i32 = 111
+priv const ARRAY: i32 = 97
+priv const VARIANT: i32 = 118
+priv const STRUCT: i32 = 114
+priv const ENTRY: i32 = 101
+
+priv const BUS: str = "org.freedesktop.DBus"
+priv const BUS_PATH: str = "/org/freedesktop/DBus"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+priv fn until_ms(wait_ms: u64) -> u64 { std.sync.wait_clock_ns() + wait_ms * NS_PER_MS }
+
+priv fn left_ms(until: u64) -> i32 {
+    let left = std.u64.saturating_sub(until, std.sync.wait_clock_ns()) / NS_PER_MS
+    std.num.min(left, 600_000).to_i32()
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { [0u8 for _ in 0..n] }
+
+pub linear struct Message { priv raw: std.ffi.MutPtr<u8> }
+
+priv fn c_str(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { KeyringError } {
+    try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => fail .Unreadable }
+}
+
+priv fn Message.to_bus(member: str) -> Message needs { Dbus } fails { KeyringError } {
+    provide { std.mem.Arena } {
+        let bus = c_str(BUS)?
+        made(Dbus.msg_call(bus, c_str(BUS_PATH)?, bus, c_str(member)?))?
+    }
+}
+
+priv fn Message.to_secrets(path: str, iface: str, member: str) -> Message needs { Dbus } fails { KeyringError } {
+    provide { std.mem.Arena } { made(Dbus.msg_call(c_str(SECRETS)?, c_str(path)?, c_str(iface)?, c_str(member)?))? }
+}
+
+priv fn made(created: Option<std.ffi.MutPtr<u8>>) -> Message fails { KeyringError } {
+    let .Some(raw) = created else { fail .Unreadable }
+    Message { raw }
+}
+
+priv fn Message.close(move m: Message) needs { Dbus } {
+    let Message { raw } = move m
+    Dbus.msg_free(raw)
+}
+
+priv fn Message.text(m: Message, kind: i32, v: str) needs { Dbus } { Dbus.put_text(m.raw, kind, std.bytes.of_str(v)) }
+
+priv fn Message.open(m: Message, kind: i32, signature: std.ffi.CStr) needs { Dbus } { Dbus.put_open(m.raw, kind, signature) }
+
+priv fn Message.shut(m: Message) needs { Dbus } { Dbus.put_close(m.raw) }
+
+priv fn Message.paths(m: Message, paths: [str]) needs { Dbus } {
+    m.open(ARRAY, c"o")
+    for path in paths { m.text(OBJECT, path) }
+    m.shut()
+}
+
+priv fn Message.dict(m: Message, pairs: [(str, str)]) needs { Dbus } {
+    m.open(ARRAY, c"{ss}")
+    for (key, value) in pairs {
+        m.open(ENTRY, c"")
+        m.text(STRING, key)
+        m.text(STRING, value)
+        m.shut()
+    }
+    m.shut()
+}
+
+priv fn Message.bytes(m: Message) -> Vec<u8> needs { Dbus } fails { KeyringError } {
+    if Dbus.kind(m.raw) != ARRAY { fail .Unreadable }
+    m.raw_bytes()
+}
+
+priv fn Message.raw_bytes(m: Message) -> Vec<u8> needs { Dbus } {
+    let out: Vec<u8> = zeros(Dbus.size(m.raw).to_u64())
+    Dbus.copy(m.raw, mut out)
+    Dbus.skip(m.raw)
+    out
+}
+
+priv fn Message.name(m: Message, kind: i32) -> str needs { Dbus } fails { KeyringError } {
+    if Dbus.kind(m.raw) != kind { fail .Unreadable }
+    std.text.from_utf8_lossy(m.raw_bytes())
+}
+
+priv fn Message.enter(m: Message, kind: i32) needs { Dbus } fails { KeyringError } {
+    if Dbus.kind(m.raw) != kind || Dbus.enter(m.raw) == 0 { fail .Unreadable }
+}
+
+priv fn Message.leave(m: Message) needs { Dbus } {
+    Dbus.leave(m.raw)
+    Dbus.skip(m.raw)
+}
+
+priv fn Message.names(m: Message, kind: i32) -> Vec<str> needs { Dbus } fails { KeyringError } {
+    m.enter(ARRAY)?
+    let found: Vec<str> = []
+    while Dbus.kind(m.raw) == kind { found.push(m.name(kind)?) }
+    m.leave()
+    found
+}
+
+priv fn Message.flag(m: Message) -> bool needs { Dbus } fails { KeyringError } {
+    match Dbus.truth(m.raw) {
+        0 => false,
+        1 => true,
+        _ => fail .Unreadable,
+    }
+}
+
+pub linear struct Link { priv raw: std.ffi.MutPtr<u8> }
+
+priv fn Link.connect(address: str, until: u64) -> Option<Link> needs { Dbus } fails { KeyringError } {
+    let late: i32 = 0
+    let raw = provide { std.mem.Arena } { Dbus.bus_open(c_str(address)?, left_ms(until), mut late) }
+    if late != 0 { fail .NoAnswer }
+    match raw {
+        .Some(raw) => .Some(Link { raw }),
+        .None => .None,
+    }
+}
+
+priv fn Link.close(move l: Link) needs { Dbus } {
+    let Link { raw } = move l
+    Dbus.bus_close(raw)
+}
+
+priv fn Link.call(l: Link, move m: Message, until: u64) -> Message needs { Dbus } fails { KeyringError } {
+    defer Message.close(move m)
+    let .Some(raw) = Dbus.bus_call(l.raw, m.raw, left_ms(until)) else {
+        fail if Dbus.bus_late(l.raw) != 0 { KeyringError.NoAnswer } else { KeyringError.Refused }
+    }
+    Message { raw }
+}
+
+priv fn Link.owned(l: Link, name: str, until: u64) -> bool needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_bus("NameHasOwner")?
+    ask.text(STRING, name)
+    let reply = l.call(move ask, until)?
+    defer Message.close(move reply)
+    reply.flag()?
+}
+
+priv fn Link.activatable(l: Link, name: str, until: u64) -> bool needs { Dbus } fails { KeyringError } {
+    let reply = l.call(Message.to_bus("ListActivatableNames")?, until)?
+    defer Message.close(move reply)
+    reply.names(STRING)?.contains(name)
+}
+
+priv fn Link.property(l: Link, path: str, iface: str, name: str, until: u64) -> bool needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_secrets(path, PROPERTIES, "Get")?
+    ask.text(STRING, iface)
+    ask.text(STRING, name)
+    let reply = l.call(move ask, until)?
+    defer Message.close(move reply)
+    reply.enter(VARIANT)?
+    reply.flag()?
+}
+
+priv const SECRETS: str = "org.freedesktop.secrets"
+priv const ROOT: str = "/org/freedesktop/secrets"
+priv const DEFAULT_ALIAS: str = "/org/freedesktop/secrets/aliases/default"
+priv const SERVICE_IFACE: str = "org.freedesktop.Secret.Service"
+priv const COLLECTION_IFACE: str = "org.freedesktop.Secret.Collection"
+priv const ITEM_IFACE: str = "org.freedesktop.Secret.Item"
+priv const PROMPT_IFACE: str = "org.freedesktop.Secret.Prompt"
+priv const ALGORITHM: str = "dh-ietf1024-sha256-aes128-cbc-pkcs7"
+priv const CONTENT_TYPE: str = "application/octet-stream"
+priv const NOWHERE: str = "/"
+priv const GROUP_LEN: u64 = 128
+priv const KEY_LEN: u64 = 16
+
+pub fn attributes(service_name: str) -> Vec<(str, str)> {
+    [("service", service_name.clone()), ("username", USER_TOKEN)]
+}
+
+pub fn label(service_name: str) -> str { "keyring:$USER_TOKEN@$service_name" }
+
+pub fn bus_address() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(address) && !address.is_empty() { return .Some(address.clone()) }
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    if dir.is_empty() { .None } else { .Some("unix:path=${std.path.join(dir, "bus")}") }
+}
+
+pub shareable service BusAddress { fn found() -> Option<str> }
+
+pub layer BusAddress.At(address: Option<str>): BusAddress { fn found() -> Option<str> { address.clone() } }
+
+priv fn session_bus(until: u64) -> Option<Link> needs { Dbus, BusAddress } fails { KeyringError } {
+    let .Some(address) = BusAddress.found() else { return .None }
+    Link.connect(address, until)?
+}
+
+priv fn on_bus(waits: Waits) -> Option<bool> needs { Dbus, BusAddress } {
+    (try secrets_present(until_ms(waits.open_ms))).ok()
+}
+
+priv fn secrets_present(until: u64) -> bool needs { Dbus, BusAddress } fails { KeyringError } {
+    match session_bus(until)? {
+        .None => false,
+        .Some(link) => {
+            defer Link.close(move link)
+            link.owned(SECRETS, until)? || link.activatable(SECRETS, until)?
+        }
+    }
+}
+
+priv fn default_locked(waits: Waits) -> Option<bool> needs { Dbus, BusAddress } {
+    let until = until_ms(waits.open_ms)
+    (try collection_locked(until)).ok()
+}
+
+priv fn collection_locked(until: u64) -> bool needs { Dbus, BusAddress } fails { KeyringError } {
+    match session_bus(until)? {
+        .None => fail .NoAnswer,
+        .Some(link) => {
+            defer Link.close(move link)
+            link.property(DEFAULT_ALIAS, COLLECTION_IFACE, "Locked", until)?
+        }
+    }
+}
+
+priv fn open_secrets(waits: Waits) -> Option<bool> needs { Dbus, Crypt, BusAddress } {
+    let present = on_bus(waits)
+    if present != .Some(true) { return present }
+    let opened: Result<Session, KeyringError> = try Session.open(until_ms(waits.open_ms))
+    match move opened {
+        .Ok(s) => {
+            Session.close(move s)
+            .Some(true)
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub linear struct Session { priv link: Link, priv path: str, priv key: Vec<u8>, priv until: u64 }
+
+priv fn Session.open(until: u64) -> Session needs { Dbus, Crypt, BusAddress } fails { KeyringError } {
+    match session_bus(until)? {
+        .None => fail .NoAnswer,
+        .Some(link) => {
+            errdefer Link.close(move link)
+            let (path, key) = agree(link, until)?
+            Session { link: move link, path, key, until }
+        }
+    }
+}
+
+priv fn agree(link: Link, until: u64) -> (str, Vec<u8>) needs { Dbus, Crypt } fails { KeyringError } {
+    let .Some(dh) = Crypt.dh_new() else { fail .Refused }
+    defer Crypt.dh_free(dh)
+    let public: Vec<u8> = zeros(GROUP_LEN)
+    let n = Crypt.dh_public(dh, mut public).to_u64()
+    let ask = Message.to_secrets(ROOT, SERVICE_IFACE, "OpenSession")?
+    ask.text(STRING, ALGORITHM)
+    ask.open(VARIANT, c"ay")
+    Dbus.put_bytes(ask.raw, public[..n])
+    ask.shut()
+    let reply = link.call(move ask, until)?
+    defer Message.close(move reply)
+    reply.enter(VARIANT)?
+    let peer = reply.bytes()?
+    reply.leave()
+    let path = reply.name(OBJECT)?
+    (path, shared_key(dh, peer)?)
+}
+
+priv fn shared_key(dh: std.ffi.MutPtr<u8>, peer: [u8]) -> Vec<u8> needs { Crypt } fails { KeyringError } {
+    let key = zeros(KEY_LEN)
+    if Crypt.dh_key(dh, peer, mut key) != 1 { fail .Refused }
+    key
+}
+
+priv fn Session.close(move s: Session) needs { Dbus, Crypt } {
+    let Session { link, path: _, key, until: _ } = move s
+    let gone = key
+    Crypt.cleanse(mut gone)
+    Link.close(move link)
+}
+
+priv fn Session.call(s: Session, move ask: Message) -> Message needs { Dbus } fails { KeyringError } {
+    s.link.call(move ask, s.until)?
+}
+
+priv fn Session.find(s: Session, service_name: str) -> Option<str> needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_secrets(ROOT, SERVICE_IFACE, "SearchItems")?
+    ask.dict(attributes(service_name))
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    let found = reply.names(OBJECT)?
+    let locked = reply.names(OBJECT)?
+    if locked.len() > 0 {
+        s.unlock(locked)?
+        for path in locked { found.push(path.clone()) }
+    }
+    match found.len() {
+        0 => .None,
+        1 => .Some(found[0].clone()),
+        _ => fail .Ambiguous,
+    }
+}
+
+priv fn Session.unlock(s: Session, paths: [str]) needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_secrets(ROOT, SERVICE_IFACE, "Unlock")?
+    ask.paths(paths)
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    let done = reply.names(OBJECT)?
+    let prompt = reply.name(OBJECT)?
+    if done.len() == 0 { s.prompt(prompt)? }
+}
+
+priv fn Session.owner(s: Session) -> str needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_bus("GetNameOwner")?
+    ask.text(STRING, SECRETS)
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    reply.name(STRING)?
+}
+
+priv fn Session.prompt(s: Session, path: str) needs { Dbus } fails { KeyringError } {
+    if path == NOWHERE { fail .Locked }
+    let owner = s.owner()?
+    let watch = Message.to_bus("AddMatch")?
+    watch.text(STRING, "type='signal',sender='$SECRETS',path='$path',interface='$PROMPT_IFACE',member='Completed'")
+    Message.close(s.call(move watch)?)
+    let ask = Message.to_secrets(path, PROMPT_IFACE, "Prompt")?
+    ask.text(STRING, "")
+    Message.close(s.call(move ask)?)
+    let done = provide { std.mem.Arena } {
+        Dbus.bus_signal(s.link.raw, c_str(owner)?, c_str(path)?, c_str(PROMPT_IFACE)?, c"Completed", left_ms(s.until))
+    }
+    let .Some(raw) = done else { fail .NoAnswer }
+    let signal = Message { raw }
+    defer Message.close(move signal)
+    if signal.flag()? { fail .Dismissed }
+}
+
+priv fn Session.secret_of(s: Session, item: str) -> std.Redacted<str> needs { Dbus, Crypt } fails { KeyringError } {
+    let ask = Message.to_secrets(item, ITEM_IFACE, "GetSecret")?
+    ask.text(OBJECT, s.path)
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    reply.enter(STRUCT)?
+    let _ = reply.name(OBJECT)?
+    let iv = reply.bytes()?
+    let sealed = reply.bytes()?
+    std.Redacted.new<str>(open_sealed(s.key, iv, sealed)?)
+}
+
+priv fn open_sealed(key: [u8], iv: [u8], sealed: [u8]) -> str needs { Crypt } fails { KeyringError } {
+    let plain: Vec<u8> = zeros(sealed.len() + KEY_LEN)
+    defer Crypt.cleanse(mut plain)
+    let n = Crypt.aes(0, key, iv, sealed, mut plain)
+    if n < 0 { fail .Unreadable }
+    try { std.text.from_utf8_slice(plain[..n.to_u64()])? } catch { std.Malformed { .. } => fail .Unreadable }
+}
+
+priv fn seal(key: [u8], secret: str) -> Sealed needs { Crypt } fails { KeyringError } {
+    let iv: Vec<u8> = zeros(KEY_LEN)
+    if Crypt.random(mut iv) != 1 { fail .Refused }
+    let out: Vec<u8> = zeros(secret.len() + KEY_LEN)
+    let n = Crypt.aes(1, key, iv, std.bytes.of_str(secret), mut out)
+    if n < 0 { fail .Refused }
+    Sealed { iv, bytes: [b for b in out[..n.to_u64()]] }
+}
+
+priv struct Sealed { iv: Vec<u8>, bytes: Vec<u8> }
+
+priv fn Session.put_secret(s: Session, m: Message, secret: Sealed) needs { Dbus } {
+    m.open(STRUCT, c"")
+    m.text(OBJECT, s.path)
+    Dbus.put_bytes(m.raw, secret.iv)
+    Dbus.put_bytes(m.raw, secret.bytes)
+    m.text(STRING, CONTENT_TYPE)
+    m.shut()
+}
+
+priv fn Session.default_collection(s: Session) -> str needs { Dbus } fails { KeyringError } {
+    let ask = Message.to_secrets(ROOT, SERVICE_IFACE, "ReadAlias")?
+    ask.text(STRING, "default")
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    let path = reply.name(OBJECT)?
+    if path == NOWHERE { fail .NoCollection }
+    path
+}
+
+priv fn Session.store(s: Session, service_name: str, secret: std.Redacted<str>) needs { Dbus, Crypt } fails { KeyringError } {
+    let sealed = seal(s.key, secret.expose())?
+    if s.find(service_name)? is .Some(item) {
+        let ask = Message.to_secrets(item, ITEM_IFACE, "SetSecret")?
+        s.put_secret(ask, sealed)
+        return Message.close(s.call(move ask)?)
+    }
+    let collection = s.default_collection()?
+    if s.link.property(collection, COLLECTION_IFACE, "Locked", s.until)? { s.unlock([collection.clone()])? }
+    let ask = Message.to_secrets(collection, COLLECTION_IFACE, "CreateItem")?
+    ask.open(ARRAY, c"{sv}")
+    ask.open(ENTRY, c"")
+    ask.text(STRING, "$ITEM_IFACE.Label")
+    ask.open(VARIANT, c"s")
+    ask.text(STRING, label(service_name))
+    ask.shut()
+    ask.shut()
+    ask.open(ENTRY, c"")
+    ask.text(STRING, "$ITEM_IFACE.Attributes")
+    ask.open(VARIANT, c"a{ss}")
+    ask.dict(attributes(service_name))
+    ask.shut()
+    ask.shut()
+    ask.shut()
+    s.put_secret(ask, sealed)
+    Dbus.put_bool(ask.raw, 1)
+    let reply = s.call(move ask)?
+    defer Message.close(move reply)
+    let item = reply.name(OBJECT)?
+    let prompt = reply.name(OBJECT)?
+    if item == NOWHERE { s.prompt(prompt)? }
+}
+
+priv fn Session.remove(s: Session, item: str) needs { Dbus } fails { KeyringError } {
+    if s.link.property(item, ITEM_IFACE, "Locked", s.until)? { fail .Locked }
+    let reply = s.call(Message.to_secrets(item, ITEM_IFACE, "Delete")?)?
+    defer Message.close(move reply)
+    let prompt = reply.name(OBJECT)?
+    if prompt != NOWHERE { s.prompt(prompt)? }
+}
+
+pub const USER_TOKEN: str = "music-user-token"
+
+@derive(Copy, Eq, Show)
+pub enum KeyringError { NoAnswer, Locked, Dismissed, NoCollection, Ambiguous, Refused, Unreadable }
+
+pub shareable service Keyring {
+    fn open() -> Option<bool>
+    fn read(service_name: str) -> Option<std.Redacted<str>> fails { KeyringError }
+    fn write(service_name: str, secret: std.Redacted<str>) fails { KeyringError }
+    fn delete(service_name: str) fails { KeyringError }
+    fn locked() -> bool
+    fn authorized() -> bool fails { NativeError } { fail .Absent }
+    fn consent() -> Option<str> { .Some(ACCESS_UNANSWERED) }
+    fn pair(_fresh: bool) -> Pair fails { NativeError } { fail .Absent }
+    fn renew_pair(_rejected: str) -> bool { false }
+    fn forget() {}
+}
+
+@derive(Copy)
+pub struct Waits {
+    pub open_ms: u64 = 5_000
+    pub work_ms: u64 = 60_000
+}
+
+pub layer Keyring.System(waits: Waits): Keyring needs { Dbus, Crypt, BusAddress } {
+    fn open() -> Option<bool> { open_secrets(waits) }
+    fn read(service_name: str) -> Option<std.Redacted<str>> fails { KeyringError } {
+        let s = Session.open(until_ms(waits.work_ms))?
+        defer Session.close(move s)
+        let .Some(item) = s.find(service_name)? else { return .None }
+        .Some(s.secret_of(item)?)
+    }
+    fn write(service_name: str, secret: std.Redacted<str>) fails { KeyringError } {
+        let s = Session.open(until_ms(waits.work_ms))?
+        defer Session.close(move s)
+        s.store(service_name, secret)?
+    }
+    fn delete(service_name: str) fails { KeyringError } {
+        let s = Session.open(until_ms(waits.work_ms))?
+        defer Session.close(move s)
+        let .Some(item) = s.find(service_name)? else { return }
+        s.remove(item)?
+    }
+    fn locked() -> bool {
+        locked_by(on_bus(waits)) { => default_locked(waits) }
+    }
+}
+
+pub fn locked_by(present: Option<bool>, collection: () -> Option<bool>) -> bool {
+    match present {
+        .Some(false) => false,
+        .Some(true) => collection() ?? true,
+        .None => true,
+    }
+}
+
+test "a peer key outside the group is refused and two sides agree on one key" {
+    provide { Crypt } {
+    let .Some(ours) = Crypt.dh_new() else { fail KeyringError.Refused }
+    defer Crypt.dh_free(ours)
+    let .Some(theirs) = Crypt.dh_new() else { fail KeyringError.Refused }
+    defer Crypt.dh_free(theirs)
+    let (a, b) = (zeros(GROUP_LEN), zeros(GROUP_LEN))
+    let a_len = Crypt.dh_public(ours, mut a).to_u64()
+    let b_len = Crypt.dh_public(theirs, mut b).to_u64()
+    let same = shared_key(ours, b[..b_len])? == shared_key(theirs, a[..a_len])?
+    assert same
+    let over: Vec<u8> = [0xffu8 for _ in 0..GROUP_LEN]
+    let long: Vec<u8> = [0x01u8 for _ in 0..GROUP_LEN + 1]
+    let one: Vec<u8> = [1u8]
+    let none: Vec<u8> = []
+    for peer in [zeros(1), one, none, over, long] {
+        assert (try shared_key(ours, peer)) is .Err(.Refused)
+    }
+    }
+}

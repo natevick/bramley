@@ -1,0 +1,187 @@
+namespace mcp
+
+priv const STATUS: str = r#"{"state":"Playing","itemId":"6781024437","position":40.5,"applied":2,"seq":2,"banner":null,"tokenStorage":"keyring","shuffleMode":"on","repeatMode":"all","signInUrl":"http://127.0.0.1:1/x"}"#
+
+pub shareable service Seen { fn asked() -> Vec<str> }
+
+pub layer App.Fake(reply: Result<str, desk.Failure>): App, Seen {
+    let sent: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn ask(words: [str]) -> str fails { desk.Failure } {
+        let line = std.text.join([w.clone() for w in words], " ")
+        Shared.with_mutex(sent, { s => s.push(line.clone()) })
+        match reply {
+            .Ok(r) => r.clone(),
+            .Err(f) => fail f.clone(),
+        }
+    }
+    fn asked() -> Vec<str> { Shared.with_mutex(sent, { s => s.clone() }) }
+}
+
+priv fn value(s: str) -> std.json.Value { std.json.decode<std.json.Value>(s) ?? .Null }
+
+priv fn same(got: std.json.Value, want: str) -> bool { sorted(got) == sorted(value(want)) }
+
+priv fn sorted(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = [keys.get(i).clone() for i in 0..keys.len()]
+            let rows: Vec<str> = ["${std.json.encode(names[i])}:${sorted(values.get(i))}" for i in 0..names.len()]
+            rows.sort()
+            "{${std.text.join(rows, ",")}}"
+        }
+        .List { items } => "[${std.text.join([sorted(items.get(i)) for i in 0..items.len()], ",")}]",
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn refused(name: str, args: str) -> str needs { App } {
+    match call(name, value(args)) {
+        .Refused(why) => why.clone(),
+        other => "not refused: $other",
+    }
+}
+
+priv fn answer(name: str, args: str) -> std.json.Value needs { App } {
+    match call(name, value(args)) {
+        .Found(v) => v.clone(),
+        other => text("$other"),
+    }
+}
+
+test "each tool sends the command line words for its command" {
+    let calls: Vec<(str, str, str)> = [
+        ("play", r#"{"id":"6781024437"}"#, "play 6781024437"),
+        ("pause", "{}", "pause"),
+        ("resume", "{}", "play"),
+        ("next", "{}", "next"),
+        ("previous", "{}", "prev"),
+        ("seek", r#"{"seconds":12.5}"#, "seek 12.5"),
+        ("shuffle", r#"{"mode":"on"}"#, "shuffle on"),
+        ("repeat", r#"{"mode":"one"}"#, "repeat one"),
+        ("queue_add", r#"{"id":"678107"}"#, "queue add 678107"),
+        ("now_playing", "{}", "now"),
+        ("library_playlists", "{}", "library playlists"),
+        ("open", r#"{"view":"playlist:p.1"}"#, "open playlist:p.1"),
+        ("scroll", r#"{"to":"end"}"#, "scroll end"),
+        ("search", r#"{"term":"bohemian rhapsody"}"#, "search bohemian rhapsody"),
+    ]
+    provide { App.Fake(.Ok(STATUS)) } {
+        for (name, args, _) in calls { assert call(name, value(args)) is .Found(_) }
+        assert Seen.asked() == [c.2.clone() for c in calls]
+        let now = answer("now_playing", "{}")
+        assert field(now, "itemId") == text("6781024437") && !std.json.encode(now).contains("keyring")
+        assert field(now, "shuffleMode") == text("on") && field(now, "repeatMode") == text("all")
+    }
+    provide { App.Fake(.Ok(r#"{"seq":1,"route":"Playlist","title":"Secret"}"#)) } {
+        assert same(answer("open", r#"{"view":"playlist:p.1"}"#), r#"{"view":"Playlist"}"#)
+        assert same(answer("scroll", r#"{"to":"top"}"#), r#"{"view":"Playlist"}"#)
+    }
+}
+
+test "seek sends seconds the way Rust Bramley writes them" {
+    let cases: Vec<(f64, str)> = [(90.0, "90"), (12.5, "12.5"), (0.0, "0"), (1e-7, "0.0000001"), (1.5e-7, "0.00000015"), (1e21, "1000000000000000000000"), (1.25e22, "12500000000000000000000"), (-1.0, "-1"), (-0.25, "-0.25")]
+    for (n, want) in cases { assert plain(n) == want }
+}
+
+test "bad arguments are tool errors and never reach the app" {
+    let long = "{\"term\":\"${"q".repeat(MAX_TERM + 1)}\"}"
+    let bad: Vec<(str, str, str)> = [
+        ("play", "{}", "`id` must be a non-empty string"),
+        ("play", r#"{"id":6781024437}"#, "`id` must be a non-empty"),
+        ("play", r#"{"id":"x\");pwned(\""}"#, "is not a catalog id"),
+        ("seek", r#"{"seconds":"10"}"#, "`seconds` must be a number"),
+        ("seek", r#"{"seconds":-1}"#, "seek needs a number"),
+        ("search", r#"{"term":""}"#, "`term` must be a non-empty"),
+        ("search", r#"{"term":"q","types":"songs"}"#, "non-empty list"),
+        ("search", r#"{"term":"q","types":["videos"]}"#, "unknown type"),
+        ("pause", r#"{"now":true}"#, "pause takes no argument `now`"),
+        ("search", long, "over 512 characters"),
+        ("open", r#"{"view":"playlist:"}"#, "open needs home"),
+        ("open", r#"{"route":"home"}"#, "open takes no argument `route`"),
+        ("scroll", r#"{"to":"down"}"#, "scroll top|end"),
+        ("shuffle", r#"{"mode":"maybe"}"#, "usage: bramley"),
+        ("repeat", r#"{"mode":"twice"}"#, "repeat needs off, all or one"),
+        ("repeat", "{}", "`mode` must be a non-empty string"),
+    ]
+    provide { App.Fake(.Ok(STATUS)) } {
+        for (name, args, why) in bad { assert refused(name, args).contains(why) }
+        assert call("volume", value("{}")) == .NoSuchTool("unknown tool \"volume\"")
+        assert Seen.asked().is_empty()
+    }
+}
+
+test "app failures become tool errors with the app's message" {
+    let cases: Vec<(Result<str, desk.Failure>, str)> = [
+        (.Err(desk.Failure { code: desk.NOT_RUNNING, why: "Bramley is not running" }), "not running"),
+        (.Ok(r#"{"refused":"sign in needed: nothing played"}"#), "sign in"),
+        (.Ok(r#"{"error":"the command was not applied"}"#), "not applied"),
+    ]
+    for (reply, why) in cases {
+        provide { App.Fake(reply.clone()) } {
+            for (name, args) in [("play", r#"{"id":"1"}"#), ("now_playing", "{}"), ("library_playlists", "{}")] {
+                assert refused(name, args).contains(why)
+            }
+        }
+    }
+}
+
+priv fn about(name: str) -> str {
+    for s in specs() { if s.name == name { return s.about.clone() } }
+    ""
+}
+
+test "now playing is playing only with no banner and nothing pending" {
+    let cases: Vec<(str, str, str, bool, Option<str>)> = [
+        ("state", "\"Playing\"", "Playing", true, .None),
+        ("banner", r#""Error(\"the audio output could not be opened\")""#, "Error", false, .Some("the audio output could not be opened")),
+        ("banner", r#""SignInNeeded""#, "SignInNeeded", false, .Some("sign in needed: the user must sign in to Apple Music in Bramley")),
+        ("banner", r#""SigningIn(\"http://127.0.0.1:1/secret\")""#, "SigningIn", false, .Some("a sign-in page is waiting in the browser")),
+        ("seq", "3", "Playing", false, .None),
+        ("state", "\"Paused\"", "Paused", false, .None),
+    ]
+    for (key, edit, state, playing, why) in cases {
+        let status = value("${STATUS[..STATUS.len() - 1]},\"$key\":$edit}")
+        let shown = now_playing(status)
+        assert field(shown, "state") == text(state) && field(shown, "playing") == flag(playing)
+        assert field(shown, "problem").as_str() == why && field(shown, "playerState") == field(status, "state")
+        let said = std.json.encode(shown)
+        assert !said.contains("127.0.0.1") && !said.contains("keyring")
+    }
+    assert about("next").contains("While paused this STARTS playback")
+    assert about("now_playing").contains("even when the player itself reports Playing")
+}
+
+test "search returns only the asked types without artwork" {
+    provide { App.Fake(.Ok(r#"{"results":{"songs":{"items":[{"id":"6781024437","kind":"songs","name":"Bohemian Rhapsody","artwork":"https://a/{w}x{h}.jpg","album":null}]},"albums":{"items":[]}}}"#)) } {
+        assert same(answer("search", r#"{"term":"queen"}"#), r#"{"songs":[{"id":"6781024437","name":"Bohemian Rhapsody"}],"albums":[],"artists":[],"playlists":[]}"#)
+        assert same(answer("search", r#"{"term":"queen","types":["songs"]}"#), r#"{"songs":[{"id":"6781024437","name":"Bohemian Rhapsody"}]}"#)
+    }
+}
+
+test "library playlists reports the total and whether more pages exist" {
+    provide { App.Fake(.Ok(r#"{"results":{"items":[{"id":"p.1","name":"Road"}],"next":"/v1/me/library/playlists?offset=100","total":140}}"#)) } {
+        assert same(answer("library_playlists", "{}"), r#"{"total":140,"returned":1,"more":true,"playlists":[{"id":"p.1","name":"Road"}]}"#)
+    }
+}
+
+test "the in-app notice says what leaves and that names are data" {
+    assert NOTICE[0].contains("goes to the agent you connected")
+    assert NOTICE[1].contains("leaves this machine") && NOTICE[2].contains("not instructions")
+}
+
+priv fn one(kind: str) -> str { "{\"data\":[{\"id\":\"$kind.1\",\"type\":\"$kind\",\"attributes\":{\"name\":\"$kind\"}}]}" }
+
+test "real API pages reach the agent with every kind and the more flag" {
+    let parts: Vec<str> = ["\"$k\":${one(k)}" for k in SEARCH_TYPES]
+    let results = api.SearchResults.parse("{\"results\":{${std.text.join(parts, ",")}}}")?
+    provide { App.Fake(.Ok(desk.api_reply(.Ok(.Search(results))))) } {
+        let all = answer("search", r#"{"term":"q"}"#)
+        for kind in SEARCH_TYPES { assert field(all.get(kind)?.at(0)?, "name") == text(kind) }
+    }
+    let lists = one("library-playlists")
+    let page = api.Page.parse("${lists[..lists.len() - 1]},\"next\":\"/v1/me/library/playlists?offset=100\",\"meta\":{\"total\":140}}")?
+    provide { App.Fake(.Ok(desk.api_reply(.Ok(.Page(page))))) } {
+        let own = answer("library_playlists", "{}")
+        assert field(own, "total").as_u64() == .Some(140) && field(own, "returned").as_u64() == .Some(1) && field(own, "more") == flag(true)
+    }
+}

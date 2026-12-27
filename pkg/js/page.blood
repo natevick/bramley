@@ -1,0 +1,238 @@
+namespace js
+
+pub struct PageOptions {
+    pub net: net.Options = net.Options { https_only: true }
+    pub truncate_scripts: bool = false
+    pub redact: Vec<str> = []
+}
+
+pub struct Flight { pub ticket: u64, pub id: f64, pub script: Option<str> = .None, pub segment_since: Option<u64> = .None }
+
+pub struct ScriptLog {
+    pub url: str
+    pub fetched_bytes: u64 = 0
+    pub fetched_sha256: str = ""
+    pub evaluated_bytes: u64 = 0
+    pub evaluated_sha256: str = ""
+    pub error: str = ""
+}
+
+pub linear struct Page {
+    pub engine: Engine
+    priv host: u64
+    priv line: net.Line
+    priv options: PageOptions
+    priv log: Vec<ScriptLog>
+    priv errors: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct HttpCounts { pub count: u64 = 0, pub bytes: u64 = 0 }
+
+priv const RAN_ONE: f64 = -2.0
+priv const ACTIVE_WAIT_MS: f64 = 5.0
+
+pub fn Page.new(move options: PageOptions) -> Page needs { Quick, OpSymbols, net.Curl, std.sys.Clock } fails { Error } {
+    let p = Page.prepare(move options, 0)?
+    let started = try p.start()
+    if started is .Err(e) {
+        Page.free(move p)
+        fail e.clone()
+    }
+    p
+}
+
+pub fn Page.prepare(move options: PageOptions, extra: u64) -> Page needs { Quick, OpSymbols, net.Curl, std.sys.Clock } fails { Error } {
+    let .Some(line) = net.Line.open(options.net) else { fail Error { text: "no thread for the network", stack: "" } }
+    errdefer line.close()
+    let host = std.hot.box_new<Host>(Host {
+        start: std.sys.Clock.now(), line, flights: [], http: HttpCounts {}, redact: options.redact.clone(), unbuilt: [], extra,
+    })
+    errdefer std.hot.box_drop<Host>(host)
+    let engine = Engine.new(host)?
+    try { bind_ops(engine)? } catch {
+        e => {
+            Engine.free(move engine)
+            fail e
+        }
+    }
+    Page { engine: move engine, host, line, options: move options, log: [], errors: [] }
+}
+
+pub fn Page.start(mut p: Page) needs { Quick } fails { Error } {
+    let _ = p.engine.eval("platform.js", platform_source())?
+}
+
+pub fn Page.free(move p: Page) needs { Quick, net.Curl } {
+    let Page { engine, host, line, .. } = move p
+    line.close()
+    Engine.free(move engine)
+    std.hot.box_drop<Host>(host)
+}
+
+pub fn Page.run_script(mut p: Page, name: str, source: str) needs { Quick } fails { Error } {
+    let r = try p.engine.eval(name, std.bytes.of_str(source))
+    p.drain()
+    if r is .Err(e) { fail p.cleaned(e) }
+}
+
+pub fn Page.scripts(p: Page) -> Vec<ScriptLog> { p.log.clone() }
+
+pub fn Page.failures(p: Page) -> Vec<str> { p.errors.clone() }
+
+pub fn Page.unbuilt_calls(p: Page) -> Vec<str> {
+    std.hot.with_box<Host, Vec<str>>(p.host) { h => h.unbuilt.clone() }
+}
+
+pub fn Page.uncaught(p: Page) -> Vec<str> needs { Quick } fails { Error } {
+    let all = try p.all_errors()
+    match move all {
+        .Ok(texts) => {
+            let shown: Vec<str> = []
+            for t in texts { shown.push(redact(t, p.options.redact)) }
+            shown
+        }
+        .Err(e) => fail p.cleaned(e)
+    }
+}
+
+priv fn Page.cleaned(p: Page, e: Error) -> Error {
+    Error { text: redact(e.text, p.options.redact), stack: redact(e.stack, p.options.redact) }
+}
+
+priv fn Page.all_errors(p: Page) -> Vec<str> needs { Quick } fails { Error } {
+    let all = p.errors.clone()
+    let _ = p.engine.eval("uncaught", std.bytes.of_str("globalThis.__uncaught = JSON.parse(__platform.statusJson()).uncaught; 0"))?
+    let .Number(n) = p.engine.eval("uncaught", std.bytes.of_str("__uncaught.length"))? else { return all }
+    for i in 0..n.to_u64() {
+        if p.engine.eval("uncaught", std.bytes.of_str("__uncaught[$i]"))? is .Text(t) { all.push(t.clone()) }
+    }
+    let _ = p.engine.eval("uncaught", std.bytes.of_str("delete globalThis.__uncaught"))?
+    all
+}
+
+pub fn Page.tick(mut p: Page) -> Option<f64> needs { Quick, net.Curl } {
+    p.drain()
+    let _ = p.land()
+    let next = p.run_tasks().next_ms
+    if p.in_flight() == 0 { return next }
+    .Some(std.num.clamp(next ?? ACTIVE_WAIT_MS, 1.0, ACTIVE_WAIT_MS))
+}
+
+pub fn Page.settle(mut p: Page, max_ms: u64) needs { Quick, net.Curl, std.sys.Clock } {
+    let end = std.sys.Clock.now() + max_ms * 1_000_000
+    while p.tick() is .Some(wait_ms) {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        if p.in_flight() > 0 {
+            p.line.wait(wait_ms.to_u64())
+        } else {
+            let wait = std.num.max((wait_ms * 1_000_000.0).to_u64(), 100_000)
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(wait, end - now)))
+        }
+    }
+}
+
+pub fn Page.land(mut p: Page) -> bool needs { Quick, net.Curl } {
+    let landed = p.line.receive()
+    let any = !landed.is_empty()
+    deliver_all(mut p, move landed)
+    any
+}
+
+priv fn deliver_all(mut p: Page, move landed: Vec<net.Response>) needs { Quick } {
+    for r in move landed {
+        p.deliver(move r)
+        p.drain()
+        let _ = p.run_tasks()
+    }
+}
+
+pub fn Page.in_flight(p: Page) -> u64 { std.hot.with_box<Host, u64>(p.host) { h => h.flights.len() } }
+
+pub fn Page.http(p: Page) -> HttpCounts { std.hot.with_box<Host, HttpCounts>(p.host) { h => h.http } }
+
+pub fn Page.segment_in_flight_ns(p: Page, now: u64) -> Option<u64> {
+    let asked = std.hot.with_box<Host, Vec<u64>>(p.host) { h => [f.segment_since ?? now for f in h.flights if f.segment_since.is_some()] }
+    let longest: Option<u64> = .None
+    for t in asked { longest = .Some(std.num.max(std.u64.saturating_sub(now, t), longest ?? 0)) }
+    longest
+}
+
+pub fn Page.wait_for_net(p: Page, ms: u64) needs { net.Curl } { p.line.wait(ms) }
+
+@derive(std.Json)
+priv struct Meta { status: u64, statusText: str, url: str, headers: Vec<Vec<str>>, error: Option<str> }
+
+priv fn Page.deliver(mut p: Page, move r: net.Response) needs { Quick } {
+    let ticket = r.id
+    let found = std.hot.with_box_mut<Host, Option<Flight>>(p.host) { mut h => h.landed(ticket) }
+    let .Some(flight) = found else { return }
+    if flight.script is .Some(url) {
+        p.run_fetched(flight.id, url, move r)
+        return
+    }
+    let size = r.body.len()
+    std.hot.with_box_mut<Host, ()>(p.host) { mut h => h.http.bytes += size }
+    let headers: Vec<Vec<str>> = []
+    for h in r.headers { headers.push([h.name.clone(), h.value.clone()]) }
+    let net.Response { status, status_text, url, body, error, .. } = move r
+    let meta = std.json.encode(Meta { status, statusText: move status_text, url: move url, headers: move headers, error: move error })
+    let _ = p.platform("dispatchHttp", [.Number(flight.id), .Text(move meta), .Buffer(move body)])
+}
+
+pub fn Page.drain(mut p: Page) needs { Quick } {
+    for e in p.engine.drain() { p.note("job: ${e.text}\n${e.stack}") }
+    for e in p.engine.rejections() { p.note("unhandled rejection: ${e.text}\n${e.stack}") }
+}
+
+pub fn Page.platform(mut p: Page, name: str, args: [Value]) -> Value needs { Quick } {
+    try { p.engine.call("__platform", name, args)? } catch {
+        e => {
+            p.note("__platform.$name: ${e.text}")
+            .Undefined
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TaskRun { pub any: bool, pub next_ms: Option<f64> }
+
+pub fn Page.run_tasks(mut p: Page) -> TaskRun needs { Quick } {
+    for ran in 0..500 {
+        let next: f64 = if p.platform("runTimers", []) is .Number(n) { n } else { -1.0 }
+        p.drain()
+        if next != RAN_ONE { return TaskRun { any: ran > 0, next_ms: if next >= 0.0 { .Some(next) } else { .None } } }
+    }
+    TaskRun { any: true, next_ms: .Some(0.0) }
+}
+
+priv const MAX_ERRORS: u64 = 200
+
+priv fn Page.note(mut p: Page, text: str) {
+    if p.errors.len() < MAX_ERRORS { p.errors.push(redact(text, p.options.redact)) }
+}
+
+priv fn Page.run_fetched(mut p: Page, id: f64, url: str, move r: net.Response) needs { Quick } {
+    let net.Response { status, body, error, .. } = move r
+    let entry = ScriptLog { url: redact(url, p.options.redact) }
+    let failure: str = if error is .Some(text) { text.clone() } else if status < 200 || status > 299 { "HTTP $status" } else { "" }
+    if failure.is_empty() {
+        entry.fetched_bytes = body.len()
+        entry.fetched_sha256 = sha256_hex(body)
+        if p.options.truncate_scripts { body.truncate(body.len() / 2) }
+        entry.evaluated_bytes = body.len()
+        entry.evaluated_sha256 = sha256_hex(body)
+        let ran: Result<Value, Error> = try p.engine.eval(url, body)
+        if ran is .Err(e) { failure = e.text.clone() }
+    }
+    entry.error = redact(failure, p.options.redact)
+    let _ = p.platform("dispatchScript", [.Number(id), .Bool(failure.is_empty()), .Text(move failure)])
+    p.log.push(move entry)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(data) { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}

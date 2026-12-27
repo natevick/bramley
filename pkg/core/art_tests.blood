@@ -1,0 +1,134 @@
+namespace core
+
+priv fn arted(n: u64) -> api.Item { thing("i.$n", .LibrarySongs) }
+
+priv fn settle(mut a: Art, count: u64, now: u64) -> u64 {
+    for n in 0..count { a.want(arted(n), 40.0, 1.0, now) }
+    let asked = a.flush()
+    for w in asked { a.receive(painted(w, .Some(dot())), now) }
+    for p in a.take_fresh() { a.placed(p.key, 5) }
+    asked.len()
+}
+
+test "the art cache evicts the least recently used picture and hands back its handle" {
+    let a = Art.new(.Library, .Some(LOCAL))
+    for n in 0..ART_CAP + 10 {
+        a.want(arted(n), 40.0, 1.0, 0)
+        if n >= ART_CAP { a.want(arted(0), 40.0, 1.0, 0) }
+        for w in a.flush() { a.receive(painted(w, .Some(dot())), 0) }
+        for p in a.take_fresh() { a.placed(p.key, n.to_u32() + 1) }
+    }
+    assert a.held() == ART_CAP && a.take_dropped() == [n.to_u32() + 1 for n in 1u64..11]
+    assert a.want(arted(0), 40.0, 1.0, 0) == 1 && a.want(arted(1), 40.0, 1.0, 0) == 0
+}
+
+test "covers on screen are never evicted, so 135 visible settle without refetching" {
+    let a = Art.new(.Library, .Some(LOCAL))
+    assert [settle(mut a, 135, 0) for _ in 0..4] == [135u64, 0, 0, 0] && a.held() == 135
+}
+
+test "a failing cover is not asked for again until its retry time" {
+    let a = Art.new(.Library, .Some(LOCAL))
+    for n in 0..25 { a.want(arted(n), 40.0, 1.0, 0) }
+    let asked = a.flush()
+    assert asked.len() == 25
+    for w in asked { a.receive(painted(w, .None), 0) }
+    for now in [1u64, ART_RETRY_NS - 1] {
+        for n in 0..25 { a.want(arted(n), 40.0, 1.0, now) }
+        assert a.flush().is_empty()
+    }
+    for n in 0..25 { a.want(arted(n), 40.0, 1.0, ART_RETRY_NS) }
+    assert a.flush().len() == 25
+}
+
+test "a cover that lands after clearing, or after its row left, is never kept" {
+    let a = Art.new(.Library, .Some(LOCAL))
+    a.want(arted(1), 40.0, 1.0, 0)
+    let asked = a.flush()
+    a.clear()
+    a.want(arted(1), 40.0, 1.0, 0)
+    let again = a.flush()
+    assert !a.receive(painted(asked[0], .Some(dot())), 1) && a.held() == 0
+    let _ = a.flush()
+    assert !a.receive(painted(again[0], .Some(dot())), 1) && a.held() == 0
+}
+
+test "a picture placed after its row was cleared is handed straight back" {
+    let a = Art.new(.Search, .Some(LOCAL))
+    a.want(arted(1), 40.0, 1.0, 0)
+    for w in a.flush() { a.receive(painted(w, .Some(dot())), 0) }
+    let taken = a.take_fresh()
+    a.clear()
+    a.placed(taken[0].key, 9)
+    assert a.take_dropped() == [9u32] && a.held() == 0
+}
+
+test "only Apple's art host is asked, and at the pixels the row needs" {
+    let a = Art.new(.Library, .None)
+    a.want(arted(1), 40.0, 1.0, 0)
+    assert a.flush().is_empty()
+    let good = api.Item { artwork: .Some("https://a1.mzstatic.com/us/r/{w}x{h}bb.jpg"), ..arted(1) }
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        a.want(good, ROW_PT, scale, 0)
+        a.want(good, CELL_PT, scale, 0)
+        let sizes = [app.px(CELL_PT, scale), app.px(ROW_PT, scale)]
+        let asked = a.flush()
+        assert [w.px for w in asked] == sizes
+        for w in asked { assert w.url == "https://a1.mzstatic.com/us/r/${w.px}x${w.px}bb.jpg" }
+    }
+}
+
+priv fn asked_for(ids: [u64], seen: u64) -> Asked {
+    Asked { wants: [Want { lane: .Library, set: 1, key: "$n", url: "$LOCAL/$n", px: 8 } for n in ids], seen }
+}
+
+test "a screen's newest rows replace the ones it still waited for" {
+    let p = Painting {}
+    p.take(asked_for([1, 2, 3], 0))
+    assert p.next() is .Some(first) && first.key == "1"
+    p.took("1", 1)
+    p.take(asked_for([4, 3], 1))
+    let rest: Vec<str> = []
+    while p.next() is .Some(want) { rest.push(want.key.clone()) }
+    assert rest == ["4", "3"]
+}
+
+test "a cover that finished before the screen heard of it is not fetched twice" {
+    let p = Painting {}
+    p.take(asked_for([1, 2], 0))
+    let _ = p.next()
+    p.took("1", 1)
+    p.take(asked_for([1, 2], 0))
+    assert p.next() is .Some(want) && want.key == "2" && p.next().is_none()
+    p.took("2", 1)
+    p.take(asked_for([1], 2))
+    assert p.next().is_some()
+}
+
+test "row covers are fetched without a token and decoded off the window's thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, player.Sys, Gallery.Open } {
+        let asked: std.sync.Channel<Asked> = std.sync.Channel.unbounded()
+        let done: std.sync.Channel<Painted> = std.sync.Channel.unbounded()
+        let bell = player.Bell.new()
+        defer bell.close()
+        let a = Art.new(.Library, .Some(LOCAL))
+        for n in 1u64..4 { a.want(arted(n), 40.0, 1.0, 0) }
+        a.ask(asked)
+        a.want(arted(1), 40.0, 1.0, 0)
+        a.want(arted(9), 40.0, 1.0, 0)
+        a.ask(asked)
+        a.ask(asked)
+        for n in [9u64, 1] { a.want(arted(n), 40.0, 1.0, 0) }
+        a.ask(asked)
+        std.sync.Channel.close(asked)
+        paint(app.Tally.new(.None, .None), asked, done, bell)
+        assert bell.answer() == 2
+        while done.try_recv() is .Ok(p) { a.receive(move p, 0) }
+        assert Gallery.seen() == ["$LOCAL/i.1/40x40bb.jpg", "$LOCAL/i.9/40x40bb.jpg"]
+        let pictures = a.take_fresh()
+        assert pictures.len() == 1 && pictures[0].key == art_key(arted(1)) && pictures[0].image.w == 40
+        assert a.decoded() == 2
+        std.sync.Channel.release(move asked)
+        std.sync.Channel.release(move done)
+    }
+}

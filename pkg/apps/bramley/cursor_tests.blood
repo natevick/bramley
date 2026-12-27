@@ -1,0 +1,151 @@
+namespace bramley
+
+priv fn all(_n: u64) -> bool { true }
+
+priv fn Focus.walked(mut f: Focus, step: Step, len: u64, columns: u64) -> Option<u64> {
+    f.push(step)
+    let c = f.drive("list", .Content, len, columns, all)
+    f.settle()
+    c.at
+}
+
+test "steps move by row and column and stop at the edges" {
+    let f = Focus {}
+    f.seen("list", 3)
+    assert f.walked(.Down, 50, 10) == .Some(0)
+    assert f.walked(.Down, 50, 10) == .Some(10)
+    assert f.walked(.Right, 50, 10) == .Some(11)
+    assert f.walked(.Up, 50, 10) == .Some(1)
+    assert f.walked(.Up, 50, 10) == .Some(1)
+    assert f.walked(.Last, 50, 10) == .Some(49)
+    assert f.walked(.Down, 50, 10) == .Some(49)
+    assert f.walked(.PageUp, 50, 10) == .Some(19)
+    assert f.walked(.First, 50, 10) == .Some(0)
+    assert f.walked(.Left, 50, 10) == .Some(0)
+    assert f.walked(.Down, 12, 5) == .Some(5)
+    assert f.walked(.Right, 7, 5) == .Some(6)
+    assert f.walked(.Down, 0, 5).is_none()
+}
+
+test "a step skips rows that cannot be chosen" {
+    let f = Focus {}
+    f.push(.Down)
+    f.push(.Down)
+    let c = f.drive("list", .Content, 5, 1) { n => n % 2 == 1 }
+    assert c.at == .Some(3)
+}
+
+test "the last column steps onto the strip and left or escape leaves it" {
+    let f = Focus {}
+    assert f.walked(.First, 4, 1) == .Some(0)
+    assert f.spans("list", 3).is_none()
+    f.push(.Right)
+    f.push(.Down)
+    f.push(.Down)
+    f.push(.Down)
+    let c = f.drive("list", .Content, 4, 1, all)
+    assert c.strip == .Some(2) && c.at == .Some(0)
+    f.settle()
+    f.push(.Escape)
+    let c = f.drive("list", .Content, 4, 1, all)
+    assert c.strip.is_none() && c.moved && f.steps.is_empty()
+}
+
+test "tab cycles regions, skipping a closed queue and a hidden sidebar" {
+    let f = Focus {}
+    let seen: Vec<Region> = []
+    for _ in 0..3 {
+        let _ = f.cycle(false, Regions { sidebar: true, queue: false })
+        seen.push(f.area)
+    }
+    assert seen == [.Player, .Sidebar, .Content]
+    seen.clear()
+    for _ in 0..4 {
+        let _ = f.cycle(true, Regions { sidebar: true, queue: true })
+        seen.push(f.area)
+    }
+    assert seen == [.Sidebar, .Player, .Queue, .Content]
+    let _ = f.cycle(true, Regions { sidebar: false, queue: false })
+    assert f.area is .Player
+}
+
+test "tab first lands in the content's own list, then walks its lists, then leaves" {
+    let f = Focus {}
+    let _ = f.drive("a", .Content, 3, 1, all)
+    let _ = f.drive("b", .Content, 3, 1, all)
+    f.settle()
+    assert !f.cycle(false, Regions { sidebar: true, queue: false })
+    assert f.drive("a", .Content, 3, 1, all).at == .Some(0)
+    let _ = f.drive("b", .Content, 3, 1, all)
+    f.settle()
+    assert !f.cycle(false, Regions { sidebar: true, queue: false }) && f.area is .Content
+    f.push(.Down)
+    assert f.drive("a", .Content, 3, 1, all).at == .Some(0)
+    assert f.drive("b", .Content, 3, 1, all).at == .Some(0)
+    f.settle()
+    assert f.cycle(false, Regions { sidebar: true, queue: false }) && f.area is .Player
+}
+
+test "the sidebar and the player bar walk over what is enabled" {
+    let f = Focus { area: .Sidebar, spot: 0 }
+    f.push(.Down)
+    f.walk([true, false, true])
+    assert f.spot == 2 && f.lit
+    f.push(.Down)
+    f.walk([true, false, true])
+    assert f.spot == 2
+    f.push(.Left)
+    f.walk([true, false, true])
+    assert f.spot == 2 && !f.steps.is_empty()
+    f.settle()
+    f.area = .Player
+    f.push(.Left)
+    f.walk([true, false, true])
+    assert f.spot == 0
+}
+
+test "the queue ring stays on its entry as the queue advances" {
+    let f = Focus { area: .Queue }
+    for _ in 0..3 {
+        f.push(.Down)
+        let _ = f.drive("queue", .Queue, 39, 1, all)
+        f.settle()
+    }
+    f.shift("queue", 0, 1)
+    let c = f.drive("queue", .Queue, 38, 1, all)
+    assert c.at == .Some(1) && c.moved
+}
+
+test "a list that comes back on screen shows its ring where it was" {
+    let f = Focus {}
+    assert f.walked(.Last, 9, 1) == .Some(8)
+    f.settle()
+    f.settle()
+    let c = f.drive("list", .Content, 9, 1, all)
+    assert c.at == .Some(8) && c.moved
+}
+
+test "the focus ring floats outside the cover by a gap" {
+    let r = ring(ui.Rect.new(50.0, 50.0, 96.0, 96.0))
+    assert r.x + RING_PT + RING_GAP_PT == 50.0 && r.w == 96.0 + 2.0 * (RING_PT + RING_GAP_PT)
+}
+
+test "scrolling reveals a row with room for its ring and never leaves the content" {
+    let s = Scroller {}
+    s.fit(300.0, 1000.0)
+    s.reveal(400.0, 440.0)
+    assert s.offset == 146.0
+    s.reveal(420.0, 430.0)
+    assert s.offset == 146.0
+    s.reveal(100.0, 140.0)
+    assert s.offset == 94.0
+    s.by(99_999.0)
+    assert s.offset == 700.0
+    s.by(std.f32.NAN)
+    s.fit(300.0, 200.0)
+    assert s.offset == 0.0
+    s.fit(100.0, 1000.0)
+    s.by(250.0)
+    assert s.rows(50.0, 100.0, 9) == (2, 3)
+    assert s.rows(50.0, 0.0, 9) == (0, 0)
+}

@@ -1,0 +1,79 @@
+namespace core
+
+priv const TIDY_NS: u64 = 1_500_000_000
+priv const GRACE_NS: u64 = 400_000_000
+
+pub fn Office.work(o: Office, user: desk.Credentials, developer: desk.DeveloperToken)
+    needs {
+        api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Sys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    } {
+    provide { app.Tokens(developer, user, .None) } { o.staff(user, developer) }
+    o.empty.store(true, .SeqCst)
+    o.bell.ring()
+}
+
+priv fn Office.wait_for(o: Office, done: std.sync.Atomic<bool>, limit: u64) -> bool needs { player.Sys, std.sys.Clock, std.sys.Poll } {
+    let end = std.sys.Clock.now() + limit
+    loop {
+        let _ = o.bell.answer()
+        if done.load(.SeqCst) { return true }
+        if std.sys.Clock.now() >= end { return false }
+        rest(o.bell, .Some(end))
+    }
+}
+
+pub fn Office.settle(o: Office) -> bool needs { player.Sys, std.sys.Clock, std.sys.Poll } {
+    let _ = o.wait_for(o.tidy, TIDY_NS)
+    o.wait_for(o.empty, GRACE_NS)
+}
+
+priv fn Office.staff(o: Office, user: desk.Credentials, developer: desk.DeveloperToken)
+    needs {
+        api.Hooks, api.Http, desk.BusAddress, desk.BusPort, desk.Keyring, player.Sys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    } {
+    let client = api.Client.new(net.user_agent(), o.api_store(), .None)
+    defer api.Client.close(move client)
+    let paints = app.Tally.new(o.art_store(), .None)
+    let source = app.Source { api: o.setup.api.clone(), art_prefix: o.setup.art_prefix.clone(), developer, user, cache: o.api_store() }
+    let address = desk.BusAddress.found()
+    scope {
+        let files = fork { write_files(o) }
+        let keys = fork { keep_keys(o, user) }
+        let post = fork { pass_on(o) }
+        let pages = fork { serve_pages(o, user) }
+        let media = fork { hear_wishes(o, address, o.setup.media_keys) }
+        let door = fork { answer_door(o) }
+        let token = fork { fetch_token(o, developer) }
+        let calls = fork { api.serve(client, o.jobs, o.answers) }
+        let covers = fork { load_covers(o, source) }
+        let spare = fork { load_covers(o, source) }
+        let searches = fork { paint(paints, o.search_art, o.painted, o.bell) }
+        let recents = fork { paint(paints, o.recent_art, o.painted, o.bell) }
+        let details = fork { paint(paints, o.detail_art, o.painted, o.bell) }
+        let shelves = fork { paint(paints, o.library_art, o.painted, o.bell) }
+        std.tasks.Task.join_ok(move files)
+        std.tasks.Task.join_ok(move keys)
+        std.tasks.Task.join_ok(move post)
+        std.tasks.Task.join_ok(move pages)
+        std.tasks.Task.join_ok(move media)
+        o.tidy.store(true, .SeqCst)
+        o.bell.ring()
+        paints.cancel()
+        std.tasks.Task.cancel(move door)
+        std.tasks.Task.cancel(move token)
+        std.tasks.Task.cancel(move calls)
+        std.tasks.Task.cancel(move covers)
+        std.tasks.Task.cancel(move spare)
+        std.tasks.Task.cancel(move searches)
+        std.tasks.Task.cancel(move recents)
+        std.tasks.Task.cancel(move details)
+        std.tasks.Task.cancel(move shelves)
+    }
+}
+
+pub fn rest(bell: player.Bell, until: Option<u64>) needs { std.sys.Clock, std.sys.Poll } {
+    let fd = std.os.from_raw(bell.fd)
+    let deadline: Option<u64> = if until is .Some(at) { .Some(std.sync.wait_clock_ns() + std.u64.saturating_sub(at, std.sys.Clock.now())) } else { .None }
+    let _ = desk.ready(fd, .Readable, deadline)
+    let _ = std.os.into_raw(move fd)
+}

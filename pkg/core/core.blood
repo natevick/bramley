@@ -1,0 +1,565 @@
+namespace core
+
+pub const BEAT_NS: u64 = 1_000_000_000
+pub const COVER_REST_NS: u64 = 50_000_000
+pub const QUEUE_FIRST: str = "Play something first; the queue starts with it."
+pub const TOP_UP_FAILED: str = "More songs from your library could not be added to the queue."
+pub const NOT_A_LIST: str = "scroll works in a library list: open playlists, albums, songs, artists, a library playlist or an artist first"
+pub const STILL_CLEARING: str = "signed out here, but the stored sign-in is still being removed; run sign-out again to check"
+pub const SIGN_IN_FAILED: str = "the sign-in page could not start"
+
+priv const VOLUME_FILE: str = "volume"
+
+@derive(Copy, Eq, Show)
+pub struct Sight { pub hidden: bool = false, pub parked: bool = false }
+
+@derive(Copy, Eq, Show)
+pub struct Turn { pub repaint: bool, pub raise: bool, pub player_only: bool = false }
+
+priv struct Heard { player: bool, other: bool }
+
+priv linear struct Asking { id: u64, envelope: desk.Envelope }
+
+priv struct OpenPage { round: u64, url: str, done: bool }
+
+pub linear struct Core {
+    pub notice: Option<str>
+    pub agent_notice: bool
+    pub ids: Ids
+    priv playback: player.Playback
+    priv office: view Office
+    priv user: view desk.Credentials
+    priv developer: view desk.DeveloperToken
+    priv cache: Option<view api.Store>
+    priv art: Option<view api.Store>
+    priv feed: mpris.Feed
+    priv root: Option<str>
+    priv status_file: Option<str>
+    priv browser: bool
+    priv guarded: bool
+    priv pid: i64
+    priv scale: f32
+    priv kept_scale: Option<f32>
+    priv floor: u64
+    priv asking: Vec<Asking>
+    priv agent_asking: bool
+    priv checking: bool
+    priv clearing: bool
+    priv waiting: Vec<desk.Envelope>
+    priv page: Option<Porch>
+    priv open_page: Option<OpenPage>
+    priv pages: u64
+    priv storage: Option<str>
+    priv saved_volume: u64
+    priv status_at: Option<u64>
+    priv status_late: bool
+    priv covers_at: Option<u64>
+    priv sight: Sight
+    priv said: Vec<(str, str)>
+    priv again: bool
+    priv raise: bool
+    priv now: u64
+}
+
+pub fn percent(volume: f32) -> u64 { std.f32.to_u32_sat(volume * 100.0 + 0.5).to_u64() }
+
+priv fn disclosed(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(std.path.join(dir, mcp.DISCLOSED))) is .Ok(true) }
+
+priv fn load_volume(dir: str) -> f32 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, VOLUME_FILE))
+    let parsed: Option<u64> = try std.num.parse_u64((read ?? "").trim())
+    if parsed is .Some(p) && p <= 100 { p.to_f32() / 100.0 } else { 1.0 }
+}
+
+pub fn Core.open(office: view Office, user: view desk.Credentials, developer: view desk.DeveloperToken) -> Core from { office, user, developer } needs { player.Spawner, std.sys.Clock, std.sys.Fs } {
+    let setup = office.setup.clone()
+    let playback = player.Playback.new(setup.signed_out)
+    let volume = load_volume(user.dir())
+    let _ = playback.apply(.Volume(volume))
+    Core {
+        notice: .None, agent_notice: false, ids: Ids {}, playback, office, user, developer, cache: office.api_store(), art: office.art_store(), feed: mpris.feed(office.notes)
+        root: setup.cache_dir.clone(), status_file: setup.status_file.clone(), browser: setup.browser, guarded: office.guarded(), pid: std.sys.Fs.temp_seed("pid").0.to_i64()
+        scale: setup.scale, kept_scale: .None, floor: 0, asking: Vec.new_linear<Asking>(), agent_asking: false, checking: false, clearing: false
+        waiting: Vec.new_linear<desk.Envelope>(), page: .None, open_page: .None, pages: 0, storage: .None, saved_volume: percent(volume)
+        status_at: .None, status_late: false, covers_at: .None, sight: Sight {}, said: [], again: true, raise: false, now: std.sys.Clock.now()
+    }
+}
+
+pub fn Core.shown(c: Core) -> player.Snapshot { c.playback.shown() }
+pub fn Core.started(c: Core) -> bool { c.playback.started() }
+pub fn Core.volume(c: Core) -> u64 { percent(c.playback.volume()) }
+pub fn Core.signed_in(c: Core) -> bool { c.playback.banner() != .Some(.SignInNeeded) }
+pub fn Core.warning(c: Core) -> Option<str> { c.developer.warning() }
+
+fn Core.waiting_url(c: Core) -> Option<str> { if c.open_page is .Some(p) && !p.done { .Some(p.url.clone()) } else { .None } }
+
+pub fn Core.banner(c: Core, s: Screens) -> Option<player.Banner> needs { std.sys.Clock, std.sys.Fs } {
+    if c.waiting_url() is .Some(url) { return .Some(.SigningIn(url)) }
+    let banner = c.playback.banner()
+    if banner.is_none() || banner == .Some(.SignInNeeded) {
+        if s.covers.developer_rejected is .Some(token) && c.developer.peek() is .Some(current) && current.eq_str(token) {
+            banner = .Some(.Error(app.DEVELOPER_REJECTED))
+        }
+    }
+    if banner.is_none() && c.developer.missing() is .Some(why) { banner = .Some(.Error(why)) }
+    if c.checking && banner == .Some(.SignInNeeded) { .None } else { banner }
+}
+
+pub fn Core.media_keys(c: Core, on: bool) { c.feed.enable(on) }
+
+pub fn Core.look(mut c: Core, sight: Sight) {
+    if (c.sight.hidden && !sight.hidden) || (c.sight.parked && !sight.parked) { c.again = true }
+    c.sight = sight
+}
+
+pub fn Core.scaled(mut c: Core, scale: f32) needs { std.sys.Fs } {
+    if c.scale != scale { c.again = true }
+    c.scale = scale
+    if c.root is .Some(root) { app.remember_scale(root, scale, mut c.kept_scale) }
+}
+
+pub fn Core.nav(mut c: Core, mut s: Screens, nav: Nav) {
+    s.shell.apply(nav)
+    c.again = true
+}
+
+pub fn Core.act(mut c: Core, mut s: Screens, action: player.Action) needs { player.Spawner, std.sys.Clock } {
+    let queues = action is .PlayNext(_) || action is .QueueAdd(_)
+    let taken = c.playback.apply(action)
+    if c.started() && c.notice == .Some(QUEUE_FIRST) { c.notice = .None }
+    if !taken && queues { c.notice = .Some(QUEUE_FIRST) }
+    s.library.started(c.playback.generation())
+    c.again = true
+}
+
+pub fn Core.click(mut c: Core, mut s: Screens, click: Click) needs { player.Spawner, std.sys.Clock } {
+    match click {
+        .Play(action) => c.act(mut s, action),
+        .Open(route) => c.nav(mut s, .Go(route.clone())),
+    }
+}
+
+pub fn Core.drawn(mut c: Core, mut s: Screens) {
+    s.search.art.ask(c.office.search_art)
+    s.search.recent_art.ask(c.office.recent_art)
+    s.detail.art.ask(c.office.detail_art)
+    s.library.art.ask(c.office.library_art)
+}
+
+pub fn Core.dismiss_agent_notice(mut c: Core) needs { std.sys.Fs, std.sys.Stdio } {
+    match try mcp.record_disclosed(c.user.dir()) {
+        .Ok(_) => c.agent_notice = false,
+        .Err(e) => std.sys.Stdio.eprintln("bramley: the agent notice could not be recorded: ${e.kind}"),
+    }
+    c.again = true
+}
+
+priv fn Core.load(mut c: Core, step: app.Step) {
+    if step is .Keep { return }
+    let round = c.office.next_round()
+    if step is .Load(px) { let _ = c.office.loads.send(Load { round, px }) }
+}
+
+priv fn Core.reset_covers(mut c: Core, mut s: Screens) {
+    s.covers = app.Grid.new()
+    c.load(.Stop)
+}
+
+pub fn Core.check_sign_in(mut c: Core) {
+    c.playback.mark_signed_out("sign-in-check")
+    c.checking = true
+    let _ = c.office.chores.send(.Check(c.office.account()))
+}
+
+priv fn Core.leave_page(mut c: Core) needs { std.sys.Net } {
+    c.open_page = .None
+    let was: Option<Porch> = std.mem.replace(mut c.page, .None)
+    if move was is .Some(page) {
+        page.door.with { s => s.stop() }
+        Porch.free(move page)
+    }
+}
+
+priv fn Core.start_sign_in(mut c: Core) -> Result<(), str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if c.waiting_url().is_some() { return .Ok(()) }
+    if c.user.native() {
+        c.checking = true
+        c.notice = .None
+        let _ = c.office.chores.send(.Ask(c.office.account()))
+        return .Ok(())
+    }
+    let .Some(developer) = c.developer.peek() else { return .Err(app.NO_DEVELOPER_TOKEN) }
+    let opened: Result<app.SignIn, std.sys.IoError> = try app.SignIn.open(developer, app.SIGN_IN_LIFETIME_NS)
+    match move opened {
+        .Err(_) => return .Err(SIGN_IN_FAILED),
+        .Ok(server) => {
+            c.leave_page()
+            let url = server.url.clone()
+            let door = Shared.new(move server)
+            c.pages += 1
+            let generation = c.office.account()
+            let sent = c.office.pages.send(Porch { round: c.pages, generation, door: door.share() })
+            if move sent is .Err(back) {
+                match move back {
+                    .Closed { item } | .Full { item } => Porch.free(move item)
+                }
+            }
+            let was = std.mem.replace(mut c.page, .Some(Porch { round: c.pages, generation, door: move door }))
+            if move was is .Some(old) { Porch.free(move old) }
+            c.open_page = .Some(OpenPage { round: c.pages, url: url.clone(), done: false })
+            c.notice = .None
+            c.show_page(url)
+        }
+    }
+    .Ok(())
+}
+
+priv fn Core.show_page(c: Core, url: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !c.browser { return }
+    std.sys.Stdio.eprintln("bramley: sign in to Apple Music at $url")
+    if (try app.redirect_file(app.redirect_dir(c.user), url)) is .Ok(page) { app.open_browser(page) }
+}
+
+pub fn Core.sign_in(mut c: Core) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if c.start_sign_in() is .Err(why) {
+        std.sys.Stdio.eprintln("bramley: $why")
+        c.notice = .Some(why)
+    }
+    c.again = true
+}
+
+priv fn Core.wipe(c: Core) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.cache is .Some(store) && (try store.wipe()) is .Err(e) { std.sys.Stdio.eprintln("bramley: the cache could not be emptied: ${e.kind}") }
+}
+
+pub fn Core.sign_out(mut c: Core, mut s: Screens) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let generation = c.office.next_account()
+    c.floor = c.ids.last
+    while c.office.jobs.try_recv() is .Ok(_) {}
+    c.leave_page()
+    c.checking = false
+    c.notice = .None
+    c.playback.sign_out()
+    c.reset_covers(mut s)
+    s.library.reset()
+    let _ = s.search.tick(c.now, false, mut c.ids)
+    let _ = s.detail.tick(c.now, false, s.shell.route, mut c.ids)
+    c.refuse_asking()
+    c.wipe()
+    c.clearing = true
+    c.developer.forget()
+    let _ = c.office.chores.send(.Clear(generation))
+    c.again = true
+}
+
+priv fn Core.refuse_asking(mut c: Core) {
+    let asked = std.mem.replace(mut c.asking, Vec.new_linear<Asking>())
+    Vec.drain_with(move asked) { move a =>
+        let Asking { id: _, envelope } = move a
+        desk.Envelope.reply(move envelope, desk.api_reply(.Err(.SignInNeeded)))
+    }
+}
+
+priv fn Core.relay(mut c: Core, a: api.Answer) -> bool {
+    let hit = false
+    let kept = Vec.new_linear<Asking>()
+    while (try c.asking.pop_linear()) is .Ok(one) {
+        if one.id != a.id {
+            kept.push_linear(move one)
+            continue
+        }
+        let Asking { id: _, envelope } = move one
+        desk.Envelope.reply(move envelope, desk.api_reply(a.result))
+        hit = true
+    }
+    let empty = std.mem.replace(mut c.asking, move kept)
+    Vec.drain_with(move empty) { move one => c_drop(move one) }
+    hit
+}
+
+priv fn c_drop(move one: Asking) {
+    let Asking { id: _, envelope } = move one
+    desk.Envelope.reply(move envelope, "")
+}
+
+priv fn Core.give_up_asking(mut c: Core) {
+    let now = std.sync.wait_clock_ns()
+    let kept = Vec.new_linear<Asking>()
+    while (try c.asking.pop_linear()) is .Ok(one) {
+        if now <= one.envelope.deadline + desk.REPLY_MARGIN { kept.push_linear(move one) } else { c_drop(move one) }
+    }
+    let empty = std.mem.replace(mut c.asking, move kept)
+    Vec.drain_with(move empty) { move one => c_drop(move one) }
+}
+
+priv fn Core.take_mail(mut c: Core, mut s: Screens, now: u64) -> bool {
+    let any = false
+    while c.office.mail.try_recv() is .Ok(a) {
+        if a.id <= c.floor { continue }
+        any = true
+        if c.relay(a) || s.search.receive(a, now) || s.library.receive(a, now) { continue }
+        let _ = s.detail.receive(a, now)
+    }
+    while c.office.painted.try_recv() is .Ok(p) {
+        let shown = match p.lane {
+            .Search => s.search.art.receive(p, now),
+            .Recent => s.search.recent_art.receive(p, now),
+            .Detail => s.detail.art.receive(p, now),
+            .Library => s.library.art.receive(p, now),
+        }
+        any = shown || any
+    }
+    if c.covers_at is .Some(at) && now >= at && now < at + COVER_REST_NS { return any }
+    while c.office.loaded.try_recv() is .Ok(arrival) {
+        if arrival.round != c.office.current_round() { continue }
+        any = true
+        c.covers_at = .Some(now)
+        let Arrival { round: _, loaded } = move arrival
+        s.covers.receive(move loaded, now)
+    }
+    any
+}
+
+priv fn on_clock(deadline: u64, now: u64) -> u64 { std.u64.saturating_add(now, std.u64.saturating_sub(deadline, std.sync.wait_clock_ns())) }
+
+priv fn Core.hand_to_api(mut c: Core, move e: desk.Envelope, call: api.Call, now: u64) {
+    let id = c.ids.next()
+    let deadline = on_clock(e.deadline, now)
+    c.asking.push_linear(Asking { id, envelope: move e })
+    let _ = c.office.jobs.send(api.Job { id, call: call.clone(), deadline })
+}
+
+priv fn Core.take_requests(mut c: Core, mut s: Screens, now: u64) -> bool needs { player.Spawner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let any = false
+    while c.office.inbox.try_recv() is .Ok(e) {
+        any = true
+        c.take_request(mut s, move e, now)
+    }
+    any
+}
+
+priv fn Core.take_request(mut c: Core, mut s: Screens, move e: desk.Envelope, now: u64) needs { player.Spawner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if e.request is .Agent {
+        c.agent_asking = true
+        if !disclosed(c.user.dir()) { c.agent_notice = true }
+        desk.Envelope.reply(move e, "")
+        return
+    }
+    let from_agent = std.mem.replace(mut c.agent_asking, false)
+    if e.request is .Library(_) && !from_agent {
+        desk.Envelope.reply(move e, "{\"refused\":${std.json.encode(desk.LIBRARY_VIA_MCP)}}")
+        return
+    }
+    if e.expired() {
+        c.reply(s, move e, .Error(desk.LATE))
+        return
+    }
+    let request = e.request.clone()
+    if request is .Search(term) && !from_agent {
+        s.shell.apply(.Go(.Search))
+        s.shell.query = term.clone()
+        s.search.enter_by(term, now, on_clock(e.deadline + desk.REPLY_MARGIN, now))
+    }
+    if desk.api_call(request) is .Some(call) {
+        c.hand_to_api(move e, call, now)
+        return
+    }
+    let outcome: mcp.Outcome = match request {
+        .SignOut => {
+            c.sign_out(mut s)
+            c.waiting.push_linear(move e)
+            return
+        }
+        .SignIn => match c.start_sign_in() {
+            .Ok(_) => .Taken,
+            .Err(why) => .Error(why),
+        },
+        .Scroll(edge) => if lists(s.shell.route) {
+            s.shell.apply(.Scroll(edge))
+            .Taken
+        } else { .Error(NOT_A_LIST) },
+        .Go(route) => {
+            s.shell.apply(.Go(route.clone()))
+            .Taken
+        }
+        .Show => {
+            c.raise = true
+            .Taken
+        }
+        _ => {
+            let banner = c.playback.banner()
+            let state = c.playback.shown().state
+            mcp.command(request, e.deadline, state, { a => c.playback.apply(a) }, { => banner.clone() })
+        }
+    }
+    c.reply(s, move e, outcome)
+}
+
+priv fn Core.reply(c: Core, s: Screens, move e: desk.Envelope, outcome: mcp.Outcome) needs { std.sys.Clock, std.sys.Fs } { desk.Envelope.reply(move e, c.answer_text(s, outcome)) }
+
+priv fn Core.follow_news(mut c: Core, mut s: Screens) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let any = false
+    let cleared: Option<mcp.Outcome> = .None
+    while c.office.news.try_recv() is .Ok(news) {
+        any = true
+        let current = c.office.account()
+        match news {
+            .Checked { generation, found, storage } if c.checking && generation == current => {
+                c.checking = false
+                c.storage = storage.clone()
+                match found {
+                    .Ok(true) => c.playback.signed_in(),
+                    .Ok(false) => c.playback.relabel_signed_out("boot-no-token"),
+                    .Err(why) => {
+                        c.playback.relabel_signed_out("keyring-unavailable")
+                        c.notice = .Some(why.clone())
+                    }
+                }
+            }
+            .Cleared { generation, why, storage } if c.clearing && generation == current => {
+                c.clearing = false
+                c.storage = storage.clone()
+                c.wipe()
+                if why.is_some() { c.notice = why.clone() }
+                cleared = .Some(if why is .Some(text) { .Error(text.clone()) } else { .Taken })
+            }
+            .SignedIn { round, storage } if c.on_page(round) => {
+                c.storage = storage.clone()
+                c.checking = false
+                if c.page is .Some(p) { p.door.with { s => s.stop() } }
+                if c.open_page is .Some(p) { c.open_page = .Some(OpenPage { round, url: p.url.clone(), done: true }) }
+                c.playback.signed_in()
+                c.reset_covers(mut s)
+            }
+            .PageClosed(round) if c.on_page(round) => {
+                if c.waiting_url().is_some() { c.notice = .Some(app.SIGN_IN_EXPIRED) }
+                c.leave_page()
+            }
+            _ => {}
+        }
+    }
+    c.answer_waiting(s, cleared)
+    any
+}
+
+priv fn Core.on_page(c: Core, round: u64) -> bool { c.open_page is .Some(p) && p.round == round }
+
+priv fn Core.answer_waiting(mut c: Core, s: Screens, cleared: Option<mcp.Outcome>) needs { std.sys.Clock, std.sys.Fs } {
+    if c.waiting.is_empty() { return }
+    let kept = Vec.new_linear<desk.Envelope>()
+    while (try c.waiting.pop_linear()) is .Ok(e) {
+        if cleared is .Some(outcome) { c.reply(s, move e, outcome) } else if e.expired() { c.reply(s, move e, .Error(STILL_CLEARING)) } else { kept.push_linear(move e) }
+    }
+    let empty = std.mem.replace(mut c.waiting, move kept)
+    Vec.drain_with(move empty) { move e => desk.Envelope.reply(move e, "") }
+}
+
+priv fn Core.take_wishes(mut c: Core, mut s: Screens) -> bool needs { player.Spawner, std.sys.Clock } {
+    let any = false
+    while c.office.wishes.try_recv() is .Ok(wish) {
+        any = true
+        match wish {
+            .Do(action) => c.act(mut s, action),
+            .Raise => c.raise = true,
+        }
+    }
+    any
+}
+
+priv fn Core.pump(mut c: Core, mut s: Screens, now: u64) -> Heard needs { player.Spawner, player.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = c.office.bell.answer()
+    let player = c.playback.receive_at(now)
+    let changed = c.take_mail(mut s, now)
+    changed = c.take_requests(mut s, now) || changed
+    changed = c.follow_news(mut s) || changed
+    changed = c.take_wishes(mut s) || changed
+    c.give_up_asking()
+    c.save_volume()
+    Heard { player, other: changed }
+}
+
+priv fn Core.save_volume(mut c: Core) {
+    let now = c.volume()
+    if now == c.saved_volume { return }
+    c.saved_volume = now
+    let _ = c.office.files.send(Written { path: std.path.join(c.user.dir(), VOLUME_FILE), what: "volume", text: "$now\n" })
+}
+
+priv fn Core.write_status(mut c: Core, s: Screens, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(path) = c.status_file else { return }
+    let _ = c.office.files.send(Written { path: path.clone(), what: "status", text: c.status_for_file(s) })
+    c.status_at = .Some(now)
+    c.status_late = false
+}
+
+pub fn Core.status_behind(mut c: Core) { c.status_late = true }
+
+priv fn Core.send(c: Core, move job: api.Job) { let _ = c.office.jobs.send(move job) }
+
+pub fn Core.tick(mut c: Core, mut s: Screens, now: u64) -> Turn needs { player.Spawner, player.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let due = c.due_to_show(s)
+    let timed = due is .Some(at) && now >= at
+    c.now = now
+    let news = c.pump(mut s, now)
+    let changed = news.player || news.other
+    if s.covers.rejected { c.playback.mark_signed_out("covers-403") }
+    if s.library.denied { c.playback.mark_signed_out("library-denied") }
+    let allowed = c.signed_in()
+    let home = s.shell.route == .Home
+    c.load(s.covers.follow(allowed, app.home_px(c.scale)))
+    if !allowed { s.shell.scroll = .None }
+    c.load(s.covers.retry(now, home))
+    let browsing = s.shell.route == .Search && s.shell.query.trim().is_empty()
+    if s.search.tick(now, allowed, mut c.ids) is .Some(job) { c.send(job) }
+    if s.search.recent_job(now, allowed && browsing, mut c.ids) is .Some(job) { c.send(job) }
+    for job in s.library.tick(now, allowed, mut c.ids) { c.send(api.Job { call: job.call.clone(), ..job }) }
+    if s.detail.tick(now, allowed, s.shell.route, mut c.ids) is .Some(job) { c.send(job) }
+    let live = Player { generation: c.playback.generation(), settled: c.playback.background_settled() }
+    if s.library.top_up(c.playback.snapshot(), live, now) is .Some(more) { let _ = c.playback.apply(more) }
+    if std.mem.replace(mut s.library.top_up_failed, false) { c.notice = .Some(TOP_UP_FAILED) }
+    c.feed.show(mpris.Shown { snapshot: c.shown(), volume: c.playback.volume().to_f64(), signed_in: allowed })
+    let stale = if c.status_at is .Some(at) { now >= at + BEAT_NS } else { true }
+    if changed || stale { c.write_status(s, now) } else { c.status_late = true }
+    let repaint = changed || timed || c.again
+    let player_only = news.player && !news.other && !timed && !c.again
+    c.again = false
+    Turn { repaint, raise: std.mem.replace(mut c.raise, false), player_only }
+}
+
+priv fn Core.beat(c: Core) -> Option<u64> {
+    if c.sight.hidden { return .None }
+    if c.sight.parked { return if c.started() { .Some(c.now + player.WAKE_EVERY_NS) } else { .None } }
+    if c.playback.snapshot().state is .Playing | .Loading { .Some(c.now + BEAT_NS) } else { .None }
+}
+
+priv fn Core.due_to_show(c: Core, s: Screens) -> Option<u64> {
+    if c.again || s.library.queued(c.now, c.signed_in()) { return .Some(c.now) }
+    let due = c.beat()
+    for at in [c.playback.hold_ends(), s.covers.retry_due(s.shell.route == .Home), s.library.next_due(), s.detail.next_due(), s.search.next_due()] {
+        if at is .Some(t) && t >= c.now { due = earlier(due, at) }
+    }
+    due
+}
+
+pub fn Core.next_due(c: Core, s: Screens) -> Option<u64> needs { std.sys.Clock } {
+    let due = c.due_to_show(s)
+    if c.status_late && c.status_file.is_some() && c.status_at is .Some(at) { due = earlier(due, .Some(at + BEAT_NS)) }
+    for e in c.waiting { due = earlier(due, .Some(on_clock(e.deadline + 1, std.sys.Clock.now()))) }
+    if c.office.loaded.len() > 0 && c.covers_at is .Some(at) { due = earlier(due, .Some(at + COVER_REST_NS)) }
+    due
+}
+
+pub fn Core.close(move c: Core, s: Screens) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    c.save_volume()
+    c.playback.shutdown()
+    c.leave_page()
+    if c.status_late { c.write_status(s, std.sys.Clock.now()) }
+    while (try c.waiting.pop_linear()) is .Ok(e) { c.reply(s, move e, .Error(STILL_CLEARING)) }
+    let Core { asking, waiting, page, feed, office, .. } = move c
+    Vec.drain_with(move asking) { move one => c_drop(move one) }
+    Vec.drain_with(move waiting) { move e => desk.Envelope.reply(move e, "") }
+    if move page is .Some(left) { Porch.free(move left) }
+    feed.stop()
+    mpris.Feed.close(move feed)
+    office.shut()
+}

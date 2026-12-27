@@ -1,0 +1,180 @@
+namespace bramley
+
+pub const HINT_AFTER_NS: u64 = 500_000_000
+priv const MENU_W_PT: f32 = 140.0
+priv const MENU_ROW_PT: f32 = 28.0
+priv const MENU_PAD_PT: f32 = 4.0
+priv const HINT_LINE_PT: f32 = 18.0
+priv const HINT_WIDEST_PT: f32 = 500.0
+
+pub struct SongMenu { pub x: f32, pub y: f32, pub song: str }
+
+@derive(Copy, Eq, Show)
+pub enum Hint { Volume, Title, Artist, Name(Source, u64) }
+
+@derive(Copy)
+pub struct Hovered { pub hint: Hint, pub over: ui.Rect }
+
+pub fn is_song(source: Source, item: api.Item) -> bool {
+    match source {
+        .Found => item.kind is .Songs,
+        .List(list) => list == .Songs || list == .Tracks || list == .ArtistSongs,
+        _ => false,
+    }
+}
+
+pub fn App.menu_rect(a: App, m: SongMenu) -> ui.Rect {
+    let h = 2.0 * (MENU_ROW_PT + MENU_PAD_PT)
+    ui.Rect.new(std.f32.max(std.f32.min(m.x, a.w - MENU_W_PT), 0.0), std.f32.max(std.f32.min(m.y, a.h - h), 0.0), MENU_W_PT, h)
+}
+
+priv fn menu_row(r: ui.Rect, n: u64) -> ui.Rect { ui.Rect.new(r.x + MENU_PAD_PT, r.y + MENU_PAD_PT + n.to_f32() * MENU_ROW_PT, r.w - 2.0 * MENU_PAD_PT, MENU_ROW_PT) }
+
+priv fn App.covered(a: App, f: Frame) -> bool {
+    let under = f.queue is .Some(panel) && panel.contains(a.x, a.y)
+    under || a.popup || a.screens.shell.help_open || f.drawer.is_some()
+}
+
+priv fn App.item_under(a: App, label: bool) -> Option<(Source, u64, ui.Rect)> {
+    if !a.model.signed_in { return .None }
+    for p in a.page.panes {
+        if !p.rect.contains(a.x, a.y) { continue }
+        let (from, end) = p.items()
+        for n in from..end {
+            let cell = p.place(n, a.offset(p.slot))
+            let at = if label { ui.Rect.new(cell.x, cell.y + p.art() + 4.0, cell.w, 16.0) } else { cell }
+            if (!label || p.face is .Cell) && at.contains(a.x, a.y) { return .Some((p.source, n, at)) }
+        }
+    }
+    .None
+}
+
+fn App.open_menu(mut a: App) {
+    a.menu = .None
+    a.focus.dim()
+    a.unhover()
+    if a.covered(a.frame()) { return }
+    let .Some(under) = a.item_under(false) else { return }
+    let .Some(item) = a.item(under.0, under.1) else { return }
+    if is_song(under.0, item) { a.menu = .Some(SongMenu { x: a.x, y: a.y, song: item.id.clone() }) }
+}
+
+fn App.press_menu(mut a: App, last: bool) {
+    let .Some(m) = std.mem.replace(mut a.menu, .None) else { return }
+    a.act(if last { .QueueAdd(m.song.clone()) } else { .PlayNext(m.song.clone()) })
+}
+
+fn App.press_outside_menu(mut a: App, x: f32, y: f32) -> bool {
+    let .Some(m) = a.menu else { return false }
+    let r = a.menu_rect(m)
+    if r.contains(x, y) { return !menu_row(r, 0).contains(x, y) && !menu_row(r, 1).contains(x, y) }
+    a.menu = .None
+    false
+}
+
+priv fn App.hovered(a: App) -> Option<Hovered> {
+    if a.menu.is_some() { return .None }
+    let f = a.frame()
+    let bar = Bar.of(f)
+    if a.popup {
+        let r = popup_slider(bar.popup())
+        return if r.contains(a.x, a.y) { .Some(Hovered { hint: .Volume, over: r }) } else { .None }
+    }
+    if bar.volume is .Some(volume) && volume.control is .Volume && volume.rect.contains(a.x, a.y) { return .Some(Hovered { hint: .Volume, over: volume.rect }) }
+    if bar.title.contains(a.x, a.y) { return .Some(Hovered { hint: .Title, over: bar.title }) }
+    if bar.artist.contains(a.x, a.y) { return .Some(Hovered { hint: .Artist, over: bar.artist }) }
+    if a.covered(f) { return .None }
+    let .Some(under) = a.item_under(true) else { return .None }
+    .Some(Hovered { hint: .Name(under.0, under.1), over: under.2 })
+}
+
+fn App.unhover(mut a: App) {
+    a.still = .None
+    if a.hint.is_some() { a.dirty = true }
+    a.hint = .None
+}
+
+fn App.moved(mut a: App, now: u64) {
+    a.still = .Some(now)
+    if a.hint is .Some(was) && !was.over.contains(a.x, a.y) {
+        a.hint = .None
+        a.dirty = true
+    }
+}
+
+fn App.drive_hint(mut a: App, now: u64) {
+    let under = a.hovered()
+    if a.still is .Some(at) && now >= at + HINT_AFTER_NS {
+        a.still = .None
+        a.hint = under
+    }
+    let same = a.hint is .Some(was) && under is .Some(is) && was.hint == is.hint
+    if !same { a.hint = .None }
+}
+
+fn App.hint_due(a: App) -> Option<u64> {
+    let .Some(at) = a.still else { return .None }
+    if a.hint.is_some() || a.hovered().is_none() { .None } else { .Some(at + HINT_AFTER_NS) }
+}
+
+pub fn popup_slider(r: ui.Rect) -> ui.Rect { ui.Rect.new(r.x + 12.0, r.y + 8.0, 100.0, 28.0) }
+
+priv fn App.hint_text(a: App, hint: Hint) -> str {
+    match hint {
+        .Volume => "${a.volume_shown()}%",
+        .Title => one_line(a.model.shown.title ?? ""),
+        .Artist => one_line(a.model.shown.artist ?? ""),
+        .Name(source, n) => if a.item(source, n) is .Some(item) { one_line(item.name ?? "Untitled") } else { "" },
+    }
+}
+
+priv fn hint_font(hint: Hint) -> ui.Font {
+    match hint {
+        .Title => font(15.0, true),
+        .Name(_, _) => font(12.0, false),
+        _ => font(13.0, false),
+    }
+}
+
+priv fn folded(mut v: ui.View<Msg>, text: str, widest: f32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    let wide: f32 = 0.0
+    let space = v.measure_text("n n", font(13.0, false)) - v.measure_text("nn", font(13.0, false))
+    for word in text.split(" ") {
+        let w = v.measure_text(word, font(13.0, false))
+        if !line.is_empty() && wide + space + w > widest {
+            lines.push(std.mem.replace(mut line, word.clone()))
+            wide = w
+            continue
+        }
+        wide += if line.is_empty() { w } else { space + w }
+        line = if line.is_empty() { word.clone() } else { "$line $word" }
+    }
+    lines.push(line)
+    lines
+}
+
+fn draw_hint(a: App, mut v: ui.View<Msg>, h: Hovered) {
+    let text = a.hint_text(h.hint)
+    if text.is_empty() || (!(h.hint is .Volume) && v.measure_text(text, hint_font(h.hint)) <= h.over.w) { return }
+    let lines = folded(mut v, text, std.f32.min(HINT_WIDEST_PT, a.w - 32.0))
+    let wide: f32 = 0.0
+    for line in lines { wide = std.f32.max(wide, v.measure_text(line, font(13.0, false))) }
+    let (w, h_all) = (std.f32.min(std.f32.ceil(wide) + 18.0, a.w), lines.len().to_f32() * HINT_LINE_PT + 10.0)
+    let below = h.over.bottom() + 4.0
+    let y = if below + h_all <= a.h { below } else { std.f32.max(h.over.y - 4.0 - h_all, 0.0) }
+    let r = ui.Rect.new(std.f32.max(std.f32.min(h.over.x, a.w - w), 0.0), y, w, h_all)
+    fill(mut v, "tip-edge", r, a.palette.border, 4.0)
+    fill(mut v, "tip-face", ui.Rect.new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), a.palette.panel, 3.0)
+    for n in 0..lines.len() { words(mut v, "tip-$n", ui.Rect.new(r.x + 8.0, r.y + 5.0 + n.to_f32() * HINT_LINE_PT, r.w - 8.0, HINT_LINE_PT), lines[n], a.palette.text, 13.0, false, .Left) }
+}
+
+fn draw_menu(a: App, mut v: ui.View<Msg>, m: SongMenu) {
+    let r = a.menu_rect(m)
+    let look = Look { align: .Left, ..plain(a.palette) }
+    fill(mut v, "menu-edge", r, a.palette.border, 4.0)
+    fill(mut v, "menu-face", ui.Rect.new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), a.palette.panel, 3.0)
+    word_button(mut v, a.palette, "menu-next", menu_row(r, 0), "Play next", look, .Queued(false))
+    word_button(mut v, a.palette, "menu-last", menu_row(r, 1), "Add to queue", look, .Queued(true))
+}

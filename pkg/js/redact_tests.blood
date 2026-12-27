@@ -1,0 +1,51 @@
+namespace js
+
+test "redact removes known secrets and anything JWT shaped" {
+    let text = "a user-token-value b eyJhbGciOi.eyJpc3MiOiJYIn0.c2lnbmF0dXJl, eyJnot-a-jwt c"
+    assert redact(text, ["user-token-value", ""]) == "a <redacted> b <jwt>, eyJnot-a-jwt c"
+}
+
+test "redact catches cut and percent-encoded secrets" {
+    let secret = "abcdefghijklmnop+qrstu/vwxyz="
+    assert redact("tail ${secret[0..20]}", [secret.clone()]) == "tail <redacted>"
+    assert redact("q=abcdefghijklmnop%2Bqrstu%2Fvwxyz%3D&x", [secret.clone()]) == "q=<redacted>&x"
+    assert redact("$secret$secret", [secret.clone()]) == "<redacted><redacted>"
+    assert redact("h\u{e9}llo", ["h\u{e8}"]) == "h\u{e9}llo"
+}
+
+priv fn print_secrets() needs { Quick, OpSymbols, net.Curl, std.sys.Clock, std.sys.Stdio } {
+    let made: Result<Page, Error> = try Page.new(PageOptions { redact: ["s3cr3t-user-token"] })
+    match move made {
+        .Ok(p) => {
+            let ran: Result<(), Error> = try p.run_script("t.js", "console.log('plain words'); console.error('dev eyJhbGciOi.eyJpc3MiOiJYIn0.c2lnbmF0dXJl end'); console.warn({ user: 's3cr3t-user-token' }); throw new Error('x s3cr3t-user-token')")
+            if ran is .Err(e) { std.sys.Stdio.eprintln("${e.text} ${e.stack}") }
+            Page.free(move p)
+        }
+        .Err(e) => std.sys.Stdio.eprintln(e.text)
+    }
+}
+
+test "a token never reaches the output through print" {
+    provide { std.sys.Host, std.os.Libc, std.r#test.TrapChild, Quick, OpSymbols, net.Curl } {
+        let (status, text) = std.r#test.child_report() { print_secrets() }?
+        assert status == 0
+        assert text.contains("plain words") && text.contains("dev <jwt> end")
+        assert text.contains("<redacted>") && text.contains("Error: x <redacted>")
+        assert !text.contains("s3cr3t") && !text.contains("eyJ")
+    }
+}
+
+test "failing platform callbacks keep redacted errors" {
+    provide { std.sys.Host, Quick, OpSymbols, net.Curl } {
+        let p = Page.new(PageOptions { redact: ["s3cr3t-user-token"] })?
+        defer Page.free(move p)
+        p.run_script("t.js", "__platform.runTimers = () => { throw new Error('leaked s3cr3t-user-token'); }; Promise.reject(new Error('lost s3cr3t-user-token'));")?
+        let _ = p.tick()
+        let errors = p.uncaught()?
+        assert errors.len() == 2
+        assert errors[0].contains("lost <redacted>") && errors[1] == "__platform.runTimers: Error: leaked <redacted>"
+        p.run_script("t.js", "__platform.statusJson = () => { throw new Error('leaked s3cr3t-user-token'); };")?
+        let status: Result<Vec<str>, Error> = try p.uncaught()
+        assert status is .Err(e) && e.text.contains("leaked <redacted>") && !e.stack.contains("s3cr3t")
+    }
+}
